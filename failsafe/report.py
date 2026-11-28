@@ -123,6 +123,25 @@ def _cache_usage_block(entries, ok):
             "items": items}
 
 
+def cache_usage_evidence(scene=None):
+    """The canonical ``cache_disk_usage`` block from an INDEPENDENT safe enumeration,
+    for recording as child-side evidence that ANCHORS a certified report's
+    ``cache_disk_usage`` (review R36-1). Read-only.
+
+    Uses the exact same enumeration and honesty rules as the report's own block
+    (``_enumerate_caches`` -> ``_cache_usage_block``), but is captured separately —
+    inside the scan, before serialization. The certification gate then requires the
+    report's ``cache_disk_usage`` to EQUAL this evidence, so a report whose inventory
+    is swapped for an internally-consistent but fabricated one (e.g. an empty
+    ``items: []`` with ``total_bytes: 0``) after the scan no longer matches what the
+    caches actually were and is rejected. Because the scene is unchanged between the
+    scan and this call, an honest report's block and this evidence are identical;
+    only tampering makes them diverge. Legitimate zero / unknown / partial inventories
+    are reproduced faithfully (they match)."""
+    entries, ok = _enumerate_caches(scene)
+    return _cache_usage_block(entries, ok)
+
+
 def _cache_size_rows(entries):
     """(label, human_size, raw_bytes) for every cache that has a measured size."""
     from . import cache_inspect as ci
@@ -175,8 +194,9 @@ def build_text_report(results, entries=None):
     if rows or unmeasured:
         total = sum(b for _, _, b in rows)
         from . import cache_inspect as ci
-        lines.append("Cache disk usage")
-        lines.append("-" * len("Cache disk usage"))
+        _usage_title = "Cache disk usage (logical file size)"
+        lines.append(_usage_title)
+        lines.append("-" * len(_usage_title))
         for label, human, _ in sorted(rows, key=lambda r: r[2], reverse=True):
             lines.append("        %-40s %s" % (label, human))
         # Honest labelling (R30-1): when some caches couldn't be sized, the sum
@@ -188,6 +208,11 @@ def build_text_report(results, entries=None):
             lines.append("        %-40s %s"
                          % ("%d cache(s) of unknown size" % unmeasured,
                             "not included above"))
+        # R36-1 note: these are LOGICAL cache-file sizes (st_size), not a promise of
+        # physical blocks occupied or freed — a sparse/compressed/shared file can use
+        # fewer blocks than its logical length.
+        lines.append("        (logical cache-file sizes; actual disk blocks "
+                     "occupied or freed may be less)")
         lines.append("")
 
     lines.append("=" * 68)
@@ -331,7 +356,7 @@ def build_html_report(results, entries=None):
     if rows or unmeasured:
         from . import cache_inspect as ci
         total = sum(b for _, _, b in rows)
-        out.append('<h2>Cache disk usage</h2>')
+        out.append('<h2>Cache disk usage (logical file size)</h2>')
         out.append('<table class="usage"><tbody>')
         for label, human, _b in sorted(rows, key=lambda r: r[2], reverse=True):
             out.append('<tr><td>%s</td><td class="num">%s</td></tr>'
@@ -346,6 +371,10 @@ def build_html_report(results, entries=None):
                        '<td class="num">not included</td></tr>'
                        % unmeasured)
         out.append('</tbody></table>')
+        # R36-1: clarify these are LOGICAL cache-file sizes, not physical blocks.
+        out.append('<p class="note">Logical cache-file sizes (st_size); the actual '
+                   'disk blocks occupied or freed may be less for sparse, compressed '
+                   'or shared files.</p>')
 
     out.append('<p class="foot">Read-only tool. For disk-backed caches we verify the '
                'actual files frame by frame rather than trusting Blender’s '

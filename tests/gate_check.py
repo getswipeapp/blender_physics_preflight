@@ -416,6 +416,33 @@ def _norm_findings(rows):
                    for row in (rows or [])])
 
 
+def _norm_cache(block):
+    """Canonical, comparable form of a ``cache_disk_usage`` block, for anchoring the
+    report's inventory to the child's recorded evidence (R36-1). Returns None for a
+    non-dict. ``items`` is compared order-independently (by object/system/bytes); the
+    remaining summary fields (enumerated, measured, total_bytes, known_subtotal_bytes,
+    unmeasured, error, …) are compared exactly via a stable repr. So two inventories
+    match iff they report the same caches, the same per-cache byte values (null
+    included), and the same honesty summary — a fabricated empty or altered inventory
+    cannot equal the real one."""
+    if not isinstance(block, dict):
+        return None
+    rest = {}
+    items_norm = None
+    for k, v in block.items():
+        if k == "items":
+            if isinstance(v, list):
+                items_norm = sorted(
+                    (str(i.get("object")), str(i.get("system")), repr(i.get("bytes")))
+                    for i in v if isinstance(i, dict))
+            else:
+                items_norm = repr(v)
+        else:
+            rest[k] = repr(v)
+    return (tuple(sorted(rest.items())), tuple(items_norm)
+            if isinstance(items_norm, list) else items_norm)
+
+
 # Severity of a FINDING status, mirroring engine.SEVERITY, for rolling a check's
 # findings up to its per-check verdict (worst wins). A check with no findings is
 # NOT APPLICABLE. Used to DERIVE the verdicts a truthful report must show from the
@@ -450,7 +477,8 @@ def valid_cli_scan(returncode, text, invoked_ids, returned_findings, expected_id
                    allowed_codes=(0,), child_stderr="", declared_code=_UNSET,
                    required_ids=None, report_meta=None, require_meta=False,
                    provenance=None, expected_blender=None, expected_file=None,
-                   require_provenance=False, require_cache_verified=False):
+                   require_provenance=False, require_cache_verified=False,
+                   cache_evidence=None):
     """R24-1 / R25-1: certify a CLI scan from the SAME child's report AND that
     child's OWN recorded execution evidence — never from a second, independent
     scan.
@@ -500,6 +528,16 @@ def valid_cli_scan(returncode, text, invoked_ids, returned_findings, expected_id
         canonical path), not by basename, so a different file that merely shares
         the fixture's name (``/evil/win fixture.blend`` vs the real
         ``/good/win fixture.blend``) is rejected.
+      * cache anchoring (R36-1) — with ``require_cache_verified`` the report's
+        ``cache_disk_usage`` must EQUAL ``cache_evidence``, the inventory the child
+        recorded independently inside the same scan (``report.cache_usage_evidence()``,
+        captured before serialization). The internal-consistency checks below prove
+        the block is self-consistent but not that it reflects the caches actually
+        enumerated; the anchor closes that gap, so a report whose inventory was swapped
+        for an internally-consistent but fabricated one (e.g. an empty ``items: []``
+        with ``total_bytes: 0``) after the scan is rejected, while a legitimate zero/
+        unknown/partial inventory matches its evidence and certifies. Absent cache
+        evidence in certification mode is a hard failure, never a skipped check.
       * cache honesty (R28-2 / R29-2 / R30-1) — ``cache_disk_usage`` totals must add
         up, AND with ``require_cache_verified`` (certification mode) the cache
         INVENTORY enumeration must have succeeded (``enumerated`` True — a failure
@@ -710,6 +748,32 @@ def valid_cli_scan(returncode, text, invoked_ids, returned_findings, expected_id
         # could-not-enumerate reports ``enumerated: false`` with a null total; it is
         # never certified as a verified zero.
         cdu = jd.get("cache_disk_usage")
+        # R36-1: ANCHOR the inventory to evidence recorded INSIDE the child scan. The
+        # internal-consistency checks below prove cache_disk_usage is self-consistent,
+        # but NOT that it reflects the caches actually enumerated — a report could swap
+        # its real inventory for an internally-consistent but fabricated one (e.g.
+        # enumerated/measured true, total 0, items []) after the scan and pass. Unlike
+        # findings/metadata/provenance, the cache inventory had no recorded evidence to
+        # match. In certification mode the report's cache_disk_usage must now EQUAL the
+        # inventory the child recorded independently (report.cache_usage_evidence(),
+        # same enumeration the report used, captured before serialization), so a
+        # post-scan swap of only cache_disk_usage is caught. Legitimate zero/unknown/
+        # partial inventories match their evidence and still certify.
+        if require_cache_verified:
+            if cache_evidence is None:
+                reasons.append("no child-recorded cache inventory to anchor "
+                               "cache_disk_usage against; a certified report's cache "
+                               "figures must be proven against evidence captured "
+                               "inside the scan, not merely internally consistent "
+                               "(R36-1)")
+            else:
+                anchored = (_norm_cache(cdu) == _norm_cache(cache_evidence))
+                info["cache_anchored"] = anchored
+                if not anchored:
+                    reasons.append("report cache_disk_usage disagrees with the cache "
+                                   "inventory recorded inside the child scan — the "
+                                   "enumeration or sizes were altered or fabricated "
+                                   "after the scan (R36-1)")
         if isinstance(cdu, dict):
             enumerated = cdu.get("enumerated")
             measured = cdu.get("measured")

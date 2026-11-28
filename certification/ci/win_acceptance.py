@@ -77,7 +77,12 @@ results = []  # (name, ok, detail)
 # than assuming single-link; a confirmed single link is still measured; a sparse
 # orphan's logical size is reported; the customer size sentence states a LOGICAL
 # size with a "may be less" caveat and never promises reclaimable space) -> 61.
-EXPECTED_ACCEPT_CHECKS = 61
+# R36 anchored the cache inventory to child-recorded evidence: +3 checks (the real
+# report's cache_disk_usage is anchored to the recorded inventory [positive]; a
+# report that swaps its inventory for a fabricated internally-consistent empty one
+# is REJECTED on the anchor; a scan with no recorded cache evidence is REJECTED
+# fail-closed in certification mode) -> 64.
+EXPECTED_ACCEPT_CHECKS = 64
 
 # R22-1: the saved cloth fixture structurally guarantees these registered checks
 # EXECUTE (reach a non-N/A verdict), so a scan that ran fewer (e.g. engine.run_all
@@ -360,11 +365,16 @@ def main():
             # claims a different version or file.
             "_prov = {'blender': _bpy.app.version_string, "
             "'file': _bpy.data.filepath or None}\n"
+            # R36-1: record the ACTUAL cache inventory independently (same enumeration
+            # the report uses), so the gate can anchor the report's cache_disk_usage to
+            # it and reject a post-scan swap of only cache_disk_usage.
+            "import bl_ext.user_default.failsafe.report as _rep\n"
+            "_cache_ev = _rep.cache_usage_evidence()\n"
             + post +
             "open(jp, 'w', encoding='utf-8').write(out)\n"
             "open(jp + '.inv', 'w', encoding='utf-8').write("
             "json.dumps({'invoked': _inv, 'findings': _ret, 'meta': _meta, "
-            "'provenance': _prov, 'schema': 1}))\n"
+            "'provenance': _prov, 'cache': _cache_ev, 'schema': 1}))\n"
             "open(jp + '.code', 'w').write(str(code))\n"
             "sys.exit(code)\n")
 
@@ -418,20 +428,22 @@ def main():
         finds = {int(k): v for k, v in (inv or {}).get("findings", {}).items()}
         meta = {int(k): v for k, v in (inv or {}).get("meta", {}).items()}
         prov = (inv or {}).get("provenance")
-        return ids, finds, meta, prov
+        cache = (inv or {}).get("cache")
+        return ids, finds, meta, prov, cache
 
     # Certify in FULL certification mode: invocation, exact findings, verdict
     # consistency, registry metadata (require_meta -> fail CLOSED on missing
     # metadata), and provenance (the report's blender/file must match what the
     # child really ran and the intended fixture). R22..R28.
     def _certify(rc, decl, raw, out, inv, required_ids=None):
-        ids_, finds_, meta_, prov_ = _evidence(inv)
+        ids_, finds_, meta_, prov_, cache_ = _evidence(inv)
         return gate_check.valid_cli_scan(
             rc, raw, ids_, finds_, registry_ids, child_stderr=out,
             declared_code=decl, allowed_codes=(0, 1, 2), required_ids=required_ids,
             report_meta=meta_, require_meta=True, provenance=prov_,
             expected_blender=EXP_BLENDER, expected_file=blend,
-            require_provenance=True, require_cache_verified=True)
+            require_provenance=True, require_cache_verified=True,
+            cache_evidence=cache_)
 
     rc_ok, decl_ok, raw_ok, out_ok, inv_ok = cli_json_child(instrumented_expr(),
                                                             open_blend=blend)
@@ -600,11 +612,16 @@ def main():
     # (total_bytes:null, measured:false) is ACCEPTED — the honest unknown is not a
     # false zero, and the correctness certification does not hinge on a knowable
     # informational cache size.
+    # This simulates a genuine honest-unknown scan, so it updates BOTH the report and
+    # the recorded cache evidence to the same block (R36-1): a real such scan would
+    # have enumerated exactly this, so report and evidence agree. The R36-1 ATTACK
+    # below, by contrast, rewrites only the report and leaves the evidence truthful.
     CACHE_HONEST_UNKNOWN_POST = (
         "import json as _j\n_d = _j.loads(out)\n"
-        "_d['cache_disk_usage'] = {'enumerated': True, 'measured': False,\n"
+        "_cache_ev = {'enumerated': True, 'measured': False,\n"
         "    'total_bytes': None, 'known_subtotal_bytes': 0, 'unmeasured': 1,\n"
         "    'items': [{'object': 'Cloth', 'system': 'Cloth', 'bytes': None}]}\n"
+        "_d['cache_disk_usage'] = _cache_ev\n"
         "out = _j.dumps(_d)\n")
     rc_hu, decl_hu, raw_hu, out_hu, inv_hu = cli_json_child(
         instrumented_expr(post=CACHE_HONEST_UNKNOWN_POST), open_blend=blend)
@@ -679,10 +696,11 @@ def main():
     # fixed cache_inspect emits when one measurement succeeds and another fails.
     CACHE_HONEST_PARTIAL_POST = (
         "import json as _j\n_d = _j.loads(out)\n"
-        "_d['cache_disk_usage'] = {'enumerated': True, 'measured': False,\n"
+        "_cache_ev = {'enumerated': True, 'measured': False,\n"
         "    'total_bytes': None, 'known_subtotal_bytes': 100, 'unmeasured': 1,\n"
         "    'items': [{'object': 'A', 'system': 'Cloth', 'bytes': 100},\n"
         "              {'object': 'B', 'system': 'Cloth', 'bytes': None}]}\n"
+        "_d['cache_disk_usage'] = _cache_ev\n"
         "out = _j.dumps(_d)\n")
     rc_hp, decl_hp, raw_hp, out_hp, inv_hp = cli_json_child(
         instrumented_expr(post=CACHE_HONEST_PARTIAL_POST), open_blend=blend)
@@ -690,6 +708,53 @@ def main():
     check("CLI child HONESTLY reporting a partial-unknown cache (one measured, one "
           "unmeasured, fields consistent) is ACCEPTED (R31-2)",
           v_hp.ok, "ok=%s -> %s" % (v_hp.ok, "; ".join(v_hp.reasons) or "accepted"))
+
+    # R36-1 — CACHE INVENTORY MUST BE ANCHORED TO CHILD-RECORDED EVIDENCE.
+    # The internal-consistency checks above prove cache_disk_usage is self-consistent,
+    # but not that it reflects the caches the scan actually enumerated. A report could
+    # swap its real inventory for an internally-consistent but FABRICATED empty one
+    # after the scan — findings/evidence left intact — and (before this fix) certify.
+    # The gate now anchors the report's cache_disk_usage to the inventory the child
+    # recorded independently (report.cache_usage_evidence(), captured inside the scan).
+
+    # (a) Honest positive: the REAL untampered child's report cache_disk_usage EQUALS
+    # its recorded cache evidence (cache_anchored True) — the anchor doesn't block a
+    # legitimate scan.
+    check("Real report's cache_disk_usage is ANCHORED to the child-recorded cache "
+          "inventory (cache_anchored True) (R36-1)",
+          v_ok.info.get("cache_anchored") is True,
+          "cache_anchored=%r" % (v_ok.info.get("cache_anchored"),))
+
+    # (b) The attack: rewrite ONLY the report's cache_disk_usage to a fabricated,
+    # internally-consistent EMPTY inventory, leaving findings/evidence (and the true
+    # recorded cache evidence) intact. Internally consistent -> the R29/R30/R31/R32
+    # checks pass; it is caught ONLY because it no longer matches the recorded
+    # inventory. Must be REJECTED.
+    CACHE_FABRICATED_EMPTY_POST = (
+        "import json as _j\n_d = _j.loads(out)\n"
+        "_d['cache_disk_usage'] = {'enumerated': True, 'measured': True,\n"
+        "    'total_bytes': 0, 'known_subtotal_bytes': 0, 'unmeasured': 0,\n"
+        "    'items': []}\n"
+        "out = _j.dumps(_d)\n")
+    rc_fe, decl_fe, raw_fe, out_fe, inv_fe = cli_json_child(
+        instrumented_expr(post=CACHE_FABRICATED_EMPTY_POST), open_blend=blend)
+    v_fe = _certify(rc_fe, decl_fe, raw_fe, out_fe, inv_fe)
+    _fe_anchor_reason = any("R36-1" in r for r in v_fe.reasons)
+    check("CLI child that swaps its real cache inventory for a fabricated empty one "
+          "(findings intact) is REJECTED on the inventory anchor (R36-1)",
+          (not v_fe.ok) and _fe_anchor_reason,
+          "ok=%s cache_anchored=%s -> %s"
+          % (v_fe.ok, v_fe.info.get("cache_anchored"), "; ".join(v_fe.reasons)))
+
+    # (c) Fail-closed: a certified scan with NO recorded cache evidence cannot certify
+    # — absent anchor is a hard failure, never a skipped check. (Drop _cache_ev.)
+    rc_ne, decl_ne, raw_ne, out_ne, inv_ne = cli_json_child(
+        instrumented_expr(post="_cache_ev = None\n"), open_blend=blend)
+    v_ne = _certify(rc_ne, decl_ne, raw_ne, out_ne, inv_ne)
+    check("CLI child with no recorded cache inventory evidence is REJECTED in "
+          "certification mode (R36-1 fail-closed)",
+          (not v_ne.ok) and any("R36-1" in r for r in v_ne.reasons),
+          "ok=%s -> %s" % (v_ne.ok, "; ".join(v_ne.reasons)))
 
     # R31-1 repro on the REAL INSTALLED build: the cache_inspect size helpers must
     # propagate a per-file measurement failure as unknown (None), never a silently

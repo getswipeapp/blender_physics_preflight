@@ -5448,14 +5448,25 @@ def gate_selfcheck_tests():
     _CACHE_OK = {"enumerated": True, "measured": True, "total_bytes": 0,
                  "known_subtotal_bytes": 0, "unmeasured": 0, "items": []}
 
+    _CEV_UNSET = object()
+
     def _cert(rep, ev, meta, prov, expected_file=good_file,
-              require_provenance=True, require_cache_verified=False):
+              require_provenance=True, require_cache_verified=False,
+              cache_evidence=_CEV_UNSET):
+        # R36-1: the gate now anchors the report's cache_disk_usage to the child's
+        # recorded cache inventory. An HONEST report matches its own evidence, so by
+        # default the anchor is fed the report's own cache_disk_usage (the existing
+        # cache tests exercise internal consistency, not the anchor). The R36-1 tests
+        # pass a DIFFERENT evidence (or None) to exercise the anchor itself.
+        cev = (rep.get("cache_disk_usage") if cache_evidence is _CEV_UNSET
+               else cache_evidence)
         return gc.valid_cli_scan(2, _json.dumps(rep), full27, ev, full27,
                                  allowed_codes=(0, 1, 2), report_meta=meta,
                                  require_meta=True, provenance=prov,
                                  expected_blender=EXP_BL, expected_file=expected_file,
                                  require_provenance=require_provenance,
-                                 require_cache_verified=require_cache_verified).ok
+                                 require_cache_verified=require_cache_verified,
+                                 cache_evidence=cev).ok
 
     _prov = {"blender": EXP_BL, "file": good_file}
     r0, e0, m0 = _rep_full({1, 7, 8})
@@ -5984,6 +5995,50 @@ def gate_selfcheck_tests():
     res.append(("gate_check R32-2: the same report with an explicit matching unmeasured is ACCEPTED",
                 _cert(rC6, eC6, mC6, _prov, require_cache_verified=True) is True,
                 "accepted", "accepted"))
+
+    # ---- R36-1: the report's cache_disk_usage must be ANCHORED to the cache
+    # inventory the child recorded independently. Internal consistency alone let a
+    # fabricated-but-consistent inventory certify; the anchor compares against
+    # recorded evidence. A real enumerated inventory (one unmeasured Cloth cache):
+    _CACHE_REAL = {"enumerated": True, "measured": False, "total_bytes": None,
+                   "known_subtotal_bytes": 0, "unmeasured": 1,
+                   "items": [{"object": "Plane", "system": "Cloth", "bytes": None}]}
+    # (attack) report swaps its real inventory for an internally-consistent EMPTY one
+    # while the recorded evidence still shows the real cache -> REJECTED on the anchor.
+    rA1, eA1, mA1 = _rep_full({1, 7, 8})
+    rA1["blender"], rA1["file"] = EXP_BL, good_file
+    rA1["cache_disk_usage"] = dict(_CACHE_OK)   # fabricated empty, internally consistent
+    res.append(("gate_check R36-1: a report whose cache_disk_usage disagrees with the recorded inventory is REJECTED",
+                _cert(rA1, eA1, mA1, _prov, require_cache_verified=True,
+                      cache_evidence=dict(_CACHE_REAL)) is False,
+                "rejected", "rejected"))
+    # (positive) report matches its recorded evidence -> ACCEPTED (anchor doesn't
+    # block a legitimate, honest inventory).
+    rA2, eA2, mA2 = _rep_full({1, 7, 8})
+    rA2["blender"], rA2["file"] = EXP_BL, good_file
+    rA2["cache_disk_usage"] = dict(_CACHE_REAL)
+    res.append(("gate_check R36-1: a report whose cache_disk_usage matches the recorded inventory is ACCEPTED",
+                _cert(rA2, eA2, mA2, _prov, require_cache_verified=True,
+                      cache_evidence=dict(_CACHE_REAL)) is True,
+                "accepted", "accepted"))
+    # (fail-closed) no recorded cache evidence at all -> REJECTED in cert mode.
+    rA3, eA3, mA3 = _rep_full({1, 7, 8})
+    rA3["blender"], rA3["file"] = EXP_BL, good_file
+    rA3["cache_disk_usage"] = dict(_CACHE_REAL)
+    res.append(("gate_check R36-1: a certified report with NO recorded cache evidence is REJECTED (fail-closed)",
+                _cert(rA3, eA3, mA3, _prov, require_cache_verified=True,
+                      cache_evidence=None) is False,
+                "rejected", "rejected"))
+    # (legitimate zero preserved) a genuinely cache-free scene — report empty AND
+    # evidence empty, matching -> ACCEPTED (an empty inventory is fine when it is the
+    # truth, only a MISMATCH is rejected).
+    rA4, eA4, mA4 = _rep_full({1, 7, 8})
+    rA4["blender"], rA4["file"] = EXP_BL, good_file
+    rA4["cache_disk_usage"] = dict(_CACHE_OK)
+    res.append(("gate_check R36-1: a genuinely cache-free scene (report empty == evidence empty) is ACCEPTED",
+                _cert(rA4, eA4, mA4, _prov, require_cache_verified=True,
+                      cache_evidence=dict(_CACHE_OK)) is True,
+                "accepted", "accepted"))
     return res
 
 
@@ -6024,9 +6079,9 @@ EXPECTED_GROUP_COUNTS = {
     "hash_edge2_tests": 30,
     "hash_fluid_tests": 93,
     "hash_gn_tests": 75,
-    "gate_selfcheck_tests": 116,
+    "gate_selfcheck_tests": 120,
     "couldnt_verify_tests": 7,
-}  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 861
+}  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 865
 
 
 def main():
