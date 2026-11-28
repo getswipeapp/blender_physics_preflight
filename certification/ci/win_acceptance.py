@@ -72,7 +72,12 @@ results = []  # (name, ok, detail)
 # hardlinked-orphan reclaimable overpromise: +1 installed-build check (owned
 # point-cache symlink -> unknown, regular frame measured, hardlinked orphan
 # reclaimable unknown, forced os.link failure not fabricated) -> 60.
-EXPECTED_ACCEPT_CHECKS = 60
+# R35 stopped presenting logical bytes as guaranteed reclaimable space: +1
+# installed-build check (an unknown/zero hard-link count withholds the size rather
+# than assuming single-link; a confirmed single link is still measured; a sparse
+# orphan's logical size is reported; the customer size sentence states a LOGICAL
+# size with a "may be less" caveat and never promises reclaimable space) -> 61.
+EXPECTED_ACCEPT_CHECKS = 61
 
 # R22-1: the saved cloth fixture structurally guarantees these registered checks
 # EXECUTE (reach a non-N/A verdict), so a scan that ran fewer (e.g. engine.run_all
@@ -856,6 +861,60 @@ def main():
           "forced_link=%r pc_sym=%r pc_reg=%r hardlink_orphan=%r"
           % (_forced_hl, _pc_sym, _pc_reg,
              (_hlr[0]["bytes"], _hlr[0]["files"]) if _hlr else "UNTESTED"))
+
+    # R35-1 repro on the REAL INSTALLED build: a logical byte count is not guaranteed
+    # reclaimable physical space. An orphan whose hard-link count can't be CONFIRMED
+    # as exactly one (an unknown/zero count some FUSE/network mounts report) has its
+    # size withheld (None), not assumed single-link; a confirmed single link is still
+    # measured; a sparse orphan's LOGICAL size is reported; and the customer-facing
+    # size sentence states a LOGICAL size with a "may be less" caveat, never a bare
+    # reclaim promise. The nlink override proxies every other stat field to the real
+    # stat so os.path.isdir and the DirEntry size read still work.
+    class _NlinkOverride(object):
+        def __init__(s, real, nlink):
+            s._real = real
+            s.st_nlink = nlink
+        def __getattr__(s, name):
+            return getattr(s._real, name)
+    _real_osstat = os.stat
+    _r35d = tempfile.mkdtemp(prefix="acc_r35u_")
+    with open(os.path.join(_r35d, "AAAAAAAA_000004_00.bphys"), "wb") as _fh:
+        _fh.write(b"x" * 300)
+    try:
+        _ci.os.stat = lambda p, *a, **k: _NlinkOverride(_real_osstat(p, *a, **k), 0)
+        _r35_unk = _ci.scan_orphans_in_dir(_r35d, set())
+    finally:
+        _ci.os.stat = _real_osstat
+    try:
+        _ci.os.stat = lambda p, *a, **k: _NlinkOverride(_real_osstat(p, *a, **k), 1)
+        _r35_one = _ci.scan_orphans_in_dir(_r35d, set())
+    finally:
+        _ci.os.stat = _real_osstat
+    _r35sp = tempfile.mkdtemp(prefix="acc_r35s_")
+    _R35_LOGICAL = 32 * 1024 * 1024
+    with open(os.path.join(_r35sp, "CCCCCCCC_000001_00.bphys"), "wb") as _fh:
+        _fh.truncate(_R35_LOGICAL)
+    _r35_sparse = _ci.scan_orphans_in_dir(_r35sp, set())
+    _cc = _il.import_module(MOD + ".checks_cache")
+    _r35_lbl_m = _cc._orphan_size_sentence([300])
+    _r35_lbl_u = _cc._orphan_size_sentence([None, 5])
+    _r35_ok = (len(_r35_unk) == 1 and _r35_unk[0]["bytes"] is None
+               and _r35_unk[0]["files"] == 1
+               and len(_r35_one) == 1 and _r35_one[0]["bytes"] == 300
+               and len(_r35_sparse) == 1 and _r35_sparse[0]["bytes"] == _R35_LOGICAL
+               and "logical size" in _r35_lbl_m and "may be less" in _r35_lbl_m
+               and "reclaim" not in _r35_lbl_m.lower()
+               and "couldn't be measured" in _r35_lbl_u)
+    check("Installed cache_inspect/checks_cache logical-size honesty: unknown/zero "
+          "nlink withholds size (None), confirmed single link measured, sparse orphan "
+          "logical size reported, customer sentence states LOGICAL size with caveat "
+          "and never promises reclaimable space (R35-1)",
+          _r35_ok,
+          "unk=%r one=%r sparse=%r lbl_meas=%r lbl_unk=%r"
+          % ((_r35_unk[0]["bytes"], _r35_unk[0]["files"]) if _r35_unk else None,
+             _r35_one[0]["bytes"] if _r35_one else None,
+             _r35_sparse[0]["bytes"] if _r35_sparse else None,
+             _r35_lbl_m, _r35_lbl_u))
 
     # R32-2 repro: in certification mode a cache_disk_usage that carries items but
     # drops the unmeasured count to a non-integer (null) must be REJECTED — it can

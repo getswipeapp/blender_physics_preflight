@@ -701,24 +701,33 @@ def c25_orphan_files(ctx, mk):
                    "Every cache file in the project's blendcache folder belongs "
                    "to a simulation in this .blend.")]
     files = sum(o["files"] for o in orphans)
-    # Reclaimable size is best-effort. The orphans are DETECTED regardless of size
-    # (the warning stands), but if any orphan's size couldn't be read the total is
-    # unknown — never report a silently understated or false-0 reclaimable figure
-    # (review R32-1). A genuine 0-byte orphan stays a measured zero.
     sizes = [o["bytes"] for o in orphans]
-    if any(b is None for b in sizes):
-        size_label = ("unknown reclaimable size — some files are links or couldn't "
-                      "be measured, so the space they'd free can't be promised")
-    else:
-        size_label = ci.human_bytes(sum(sizes))
     return [mk(Status.WARNING,
-               "%d cache file%s (%s) in the blendcache folder aren't owned by "
-               "any simulation in this scene — likely left over from a renamed "
-               "or deleted object."
-               % (files, "" if files == 1 else "s", size_label),
-               hint="Safe to delete to reclaim space once you're sure no other "
-                    ".blend shares this folder. Failsafe never deletes them for "
-                    "you.")]
+               "%d cache file%s in the blendcache folder aren't owned by any "
+               "simulation in this scene — likely left over from a renamed or "
+               "deleted object. %s"
+               % (files, "" if files == 1 else "s", _orphan_size_sentence(sizes)),
+               hint="Safe to delete once you're sure no other .blend shares this "
+                    "folder; the space actually freed may be less than the logical "
+                    "size shown. Failsafe never deletes them for you.")]
+
+
+def _orphan_size_sentence(sizes):
+    """A plain-English size sentence for a set of orphan groups. ``sizes`` is each
+    group's ``bytes`` — an int LOGICAL size (``st_size``), or None when unknown.
+
+    Never promises guaranteed reclaimable physical space (review R35-1): a measured
+    total is stated as an explicit LOGICAL size whose real freed space may differ
+    (sparse, shared or compressed files report more logical bytes than deleting
+    frees). Any None makes the whole total unknown — the orphans are still DETECTED
+    and warned about, but no size is asserted when one couldn't be honestly measured
+    (reviews R32-1 / R33-1 / R34-2). A genuine 0-byte orphan stays a measured zero."""
+    if any(b is None for b in sizes):
+        return ("Their combined size couldn't be measured (some are links, shared, "
+                "or unreadable).")
+    return ("Their combined logical size is %s, though the space actually freed by "
+            "deleting may be less (sparse, shared or compressed files)."
+            % ci.human_bytes(sum(sizes)))
 
 
 # -------------------------------------------------------------------- 26 ----

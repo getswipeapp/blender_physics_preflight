@@ -449,23 +449,36 @@ def find_orphan_point_caches(scene, entries=None):
     return scan_orphans_in_dir(cache_dir, owned)
 
 
-def _orphan_reclaimable_bytes(de):
-    """Bytes that deleting this orphan file would ACTUALLY free, or None when that
-    can't be honestly promised. Read-only; no symlink followed, no traversal.
+def _orphan_logical_bytes(de):
+    """The LOGICAL size of this orphan file's own data (``st_size``), or None when
+    even a logical size can't be honestly attributed to it. Read-only; no symlink
+    followed, no traversal.
 
-    None (unknown reclaimable) when:
-      * the entry is a SYMLINK — deleting it frees only the link, not its (possibly
-        shared/external) target (review R33-1);
-      * the file has MORE THAN ONE hard link (``st_nlink`` > 1) — the data blocks
-        are shared, so deleting this name frees no blocks while another link
-        survives (review R34-2);
-      * ``stat`` raised, or the entry is not a regular file (a directory/other
-        can't be given a reclaimable size).
-    A plain regular file with a single link returns its ``st_size`` — a genuine
-    0-byte file returns 0, a measured zero. Distinct from ``_entry_file_bytes``
-    (used for OWNED-cache occupancy, where shared hardlinked blocks legitimately
-    count as occupied): reclaimable space is about what deletion frees, so a shared
-    link frees nothing and must not be promised."""
+    This is a LOGICAL byte count, NOT a promise of the physical disk space that
+    deleting the file would reclaim. For a sparse, compressed, cloned, deduplicated
+    or snapshotted file the bytes actually freed can be far less than the logical
+    length — a sparse 32 MiB ``.bphys`` allocates ~0 blocks yet ``st_size`` reads
+    32 MiB (review R35-1). The consumer therefore labels the summed total as a
+    LOGICAL size whose real freed space may differ, and never presents it as
+    guaranteed reclaimable space. Reliable physical accounting is not available
+    portably to do better: ``st_blocks`` is a POSIX-only field (``os.stat`` does not
+    populate it on Windows) and, even where present, ignores snapshots/clones/dedup,
+    so it cannot GUARANTEE recovery either — hence the honest-label approach.
+
+    None (no logical size can be attributed) when:
+      * the entry is a SYMLINK — its own bytes are just the link; the (possibly
+        shared/external) target's size is not this orphan's to claim (review R33-1);
+      * the link count is not CONFIRMED to be exactly one — more than one hard link
+        means the blocks are shared (deleting this name frees nothing while another
+        link survives, review R34-2), and an unknown/zero count (some FUSE or network
+        mounts report ``st_nlink`` 0) is unverified, not assumed single-link
+        (review R35-1 point 4);
+      * ``stat`` raised, or the entry is not a regular file (a directory/other has no
+        single-file logical size).
+    A plain regular file whose link count is confirmed to be exactly one returns its
+    ``st_size`` — a genuine 0-byte file returns 0, a measured zero. Distinct from
+    ``_entry_file_bytes`` (used for OWNED-cache occupancy, where shared hardlinked
+    blocks legitimately count as occupied)."""
     try:
         if de.is_symlink():
             return None
@@ -475,11 +488,16 @@ def _orphan_reclaimable_bytes(de):
         # Read the link count from a FULL os.stat, not the cached DirEntry.stat():
         # on Windows a DirEntry's stat comes from the directory-enumeration record
         # and does NOT populate st_nlink (it reads 0), so a hardlink would pass the
-        # check below and its shared blocks be wrongly promised as reclaimable.
-        # os.stat() opens the file and reports the real link count on NTFS and POSIX
-        # alike (review R34-2, surfaced by the Windows matrix).
-        nlink = getattr(os.stat(de.path, follow_symlinks=False), "st_nlink", 1)
-        if nlink > 1:
+        # check below and its shared blocks be wrongly treated as a single file's
+        # bytes. os.stat() opens the file and reports the real link count on NTFS and
+        # POSIX alike (review R34-2, surfaced by the Windows matrix).
+        nlink = getattr(os.stat(de.path, follow_symlinks=False), "st_nlink", 0)
+        # Require a CONFIRMED single link. Anything else — > 1 (shared blocks), or an
+        # unknown/zero count (some FUSE/network mounts don't report nlink; a missing
+        # attribute defaults to 0) — is unverified, so the logical size is withheld
+        # rather than guessed (review R35-1 point 4). The earlier ``nlink > 1`` test
+        # wrongly accepted a 0/unknown count as a safe single-link file.
+        if nlink != 1:
             return None
         return size
     except OSError:
@@ -495,18 +513,20 @@ def scan_orphans_in_dir(cache_dir, owned_identities):
 
     ``files`` (detection) is ALWAYS counted — an orphan is reported whether or not
     its size can be read, so detection never depends on size availability. ``bytes``
-    is the reclaimable size: it is ``None`` (unknown) the moment ANY file in that
-    orphan group can't be stat'd, never a silently understated partial or a false 0
-    — the customer-facing reclaimable figure must not read as measured when it was
-    not (review R32-1). A genuine 0-byte file stats fine (``st_size`` 0, no error)
-    and stays a measured zero. A symlinked .bphys voids the group's reclaimable size
-    to ``None``: deleting the link frees only the link itself, not its (possibly
-    shared or external) target, so no recoverable amount can be honestly promised
-    (review R33-1). A HARDLINKED .bphys (``st_nlink`` > 1) likewise voids the
-    group's reclaimable size: deleting this name frees no data blocks while another
-    hard link survives, so its logical bytes are not guaranteed reclaimable space
-    (review R34-2). In every such case the orphan is still DETECTED, only its size
-    is unknown."""
+    is the group's LOGICAL size (``st_size`` summed), which the consumer labels as a
+    logical figure whose actual freed space may differ — never as guaranteed
+    reclaimable physical space (review R35-1: a sparse file's logical length vastly
+    exceeds the blocks deleting it frees). It is ``None`` (unknown) the moment ANY
+    file in that orphan group can't have a logical size honestly attributed to it,
+    never a silently understated partial or a false 0 — the customer-facing figure
+    must not read as measured when it was not (review R32-1). A genuine 0-byte file
+    stats fine (``st_size`` 0, no error) and stays a measured zero. A symlinked
+    .bphys voids the group's size to ``None``: its own bytes are just the link, not
+    its (possibly shared or external) target (review R33-1). A .bphys whose link
+    count is not a CONFIRMED single link likewise voids the group's size — more than
+    one hard link means shared blocks (review R34-2), and an unknown/zero count is
+    unverified, not assumed single (review R35-1 point 4). In every such case the
+    orphan is still DETECTED, only its size is unknown."""
     if not cache_dir or not os.path.isdir(cache_dir):
         return []
     owned = {(str(p).upper(), int(i)) for (p, i) in owned_identities}
@@ -522,11 +542,12 @@ def scan_orphans_in_dir(cache_dir, owned_identities):
             rec = found.setdefault(key, {"prefix": key[0], "index": key[1],
                                          "files": 0, "bytes": 0})
             rec["files"] += 1
-            # Size is best-effort and must never OVERSTATE reclaimable space: once a
-            # file here can't be measured, is a link, or shares its blocks, the whole
-            # orphan group's reclaimable size is unknown.
+            # Size is best-effort and is a LOGICAL figure, not a reclaim promise: once
+            # a file here can't have a logical size attributed (unmeasurable, a link,
+            # shared blocks, or an unconfirmed link count) the whole orphan group's
+            # size is unknown.
             if rec["bytes"] is not None:
-                sz = _orphan_reclaimable_bytes(de)
+                sz = _orphan_logical_bytes(de)
                 if isinstance(sz, int):
                     rec["bytes"] += sz
                 else:

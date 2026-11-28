@@ -5893,6 +5893,71 @@ def gate_selfcheck_tests():
                 len(_ordr) == 1 and _ordr[0]["bytes"] == 170,
                 "bytes=170", "bytes=%r" % (_ordr[0]["bytes"],) if _ordr else "[]"))
 
+    # ---- R35-1: a logical byte count is NOT guaranteed reclaimable physical space.
+    # (point 4) An orphan whose hard-link count can't be CONFIRMED as exactly one —
+    # including an unknown/zero count some FUSE/network mounts report — is unverified,
+    # so its size is withheld (None), never assumed a safe single-link file. The old
+    # ``st_nlink > 1`` test wrongly accepted a 0/unknown count as single-link. The
+    # override proxies every other stat field to the real stat, so os.path.isdir and
+    # the size read (DirEntry.stat) still work; only the explicit nlink os.stat is
+    # forced.
+    class _NlinkOverride(object):
+        def __init__(s, real, nlink):
+            s._real = real
+            s.st_nlink = nlink
+        def __getattr__(s, name):
+            return getattr(s._real, name)
+    _real_osstat = os.stat
+    _unkdir = tempfile.mkdtemp(prefix="r35_unk_")
+    with open(os.path.join(_unkdir, "AAAAAAAA_000004_00.bphys"), "wb") as _fh:
+        _fh.write(b"x" * 300)
+    try:
+        _ci.os.stat = lambda p, *a, **k: _NlinkOverride(_real_osstat(p, *a, **k), 0)
+        _u0 = _ci.scan_orphans_in_dir(_unkdir, set())
+    finally:
+        _ci.os.stat = _real_osstat
+    res.append(("cache_inspect R35-1: an orphan with an unknown/zero hard-link count has its size withheld (bytes None), not assumed single-link",
+                len(_u0) == 1 and _u0[0]["bytes"] is None and _u0[0]["files"] == 1,
+                "bytes=None files=1",
+                "bytes=%r files=%r" % (_u0[0]["bytes"], _u0[0]["files"]) if _u0 else "[]"))
+    # Positive control: a CONFIRMED single link (st_nlink == 1) is still measured, so
+    # the gate requires == 1 rather than rejecting every orphan.
+    try:
+        _ci.os.stat = lambda p, *a, **k: _NlinkOverride(_real_osstat(p, *a, **k), 1)
+        _u1 = _ci.scan_orphans_in_dir(_unkdir, set())
+    finally:
+        _ci.os.stat = _real_osstat
+    res.append(("cache_inspect R35-1: a confirmed single-link orphan (st_nlink == 1) is still measured (positive control)",
+                len(_u1) == 1 and _u1[0]["bytes"] == 300,
+                "bytes=300", "bytes=%r" % (_u1[0]["bytes"],) if _u1 else "[]"))
+    # (points 2-3) A SPARSE orphan: its logical st_size is reported for detection, but
+    # it is a LOGICAL figure the consumer labels as such — a sparse file's logical
+    # length far exceeds the blocks deleting it frees. Confirm detection and that the
+    # reported bytes equal the logical length. Cross-platform: asserts logical
+    # reporting, not the platform-specific physical-block gap.
+    _spdir = tempfile.mkdtemp(prefix="r35_sparse_")
+    _R35_LOGICAL = 32 * 1024 * 1024
+    with open(os.path.join(_spdir, "CCCCCCCC_000001_00.bphys"), "wb") as _fh:
+        _fh.truncate(_R35_LOGICAL)
+    _sp = _ci.scan_orphans_in_dir(_spdir, set())
+    res.append(("cache_inspect R35-1: a sparse orphan is detected and its LOGICAL size reported (consumer labels it logical, not reclaimable)",
+                len(_sp) == 1 and _sp[0]["bytes"] == _R35_LOGICAL and _sp[0]["files"] == 1,
+                "bytes=%d files=1" % _R35_LOGICAL,
+                "bytes=%r files=%r" % (_sp[0]["bytes"], _sp[0]["files"]) if _sp else "[]"))
+    # (points 2-3, consumer label) The customer-facing size sentence must NOT promise
+    # guaranteed reclaimable space: a measured total is stated as an explicit LOGICAL
+    # size with a "may be less" caveat, never a bare reclaim figure; any None size
+    # makes the whole total unknown.
+    from failsafe import checks_cache as _cc
+    _lbl_meas = _cc._orphan_size_sentence([300])
+    res.append(("checks_cache R35-1: the orphan size sentence states a LOGICAL size and never promises guaranteed reclaimable space",
+                ("logical size" in _lbl_meas) and ("may be less" in _lbl_meas)
+                and ("reclaim" not in _lbl_meas.lower()),
+                "logical-size caveat, no reclaim promise", repr(_lbl_meas)))
+    _lbl_unk = _cc._orphan_size_sentence([None, 5])
+    res.append(("checks_cache R35-1: any unmeasurable orphan makes the whole size sentence unknown (not a partial figure)",
+                "couldn't be measured" in _lbl_unk, "unknown-size sentence", repr(_lbl_unk)))
+
     # ---- R32-2: in certification mode the cache_disk_usage summary must state an
     # explicit integer unmeasured count. A tampered/garbled report that drops the
     # field to null while still carrying null-byte items must NOT slip past the
@@ -5959,9 +6024,9 @@ EXPECTED_GROUP_COUNTS = {
     "hash_edge2_tests": 30,
     "hash_fluid_tests": 93,
     "hash_gn_tests": 75,
-    "gate_selfcheck_tests": 111,
+    "gate_selfcheck_tests": 116,
     "couldnt_verify_tests": 7,
-}  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 856
+}  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 861
 
 
 def main():
