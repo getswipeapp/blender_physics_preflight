@@ -1840,3 +1840,68 @@ PASS, verified in the downloaded log artifacts:
     succeeded (every gate step exited 0 = GATE PASS version-enforced).
 Independent review of commit 6128205 still required before certification is
 claimed restored. No merge, publication, or spending.
+
+
+================================================================================
+ROUND 36 — CACHE INVENTORY NOT ANCHORED TO CHILD EVIDENCE (R36-1)
+================================================================================
+BLOCKER (independent review of 6128205): the gate (valid_cli_scan) verified that
+cache_disk_usage was INTERNALLY consistent (R29-2/R30-1/R31-2/R32-2) but never
+that it reflected the caches the scan actually enumerated. Unlike findings,
+metadata and provenance — each matched against child-recorded evidence — the
+cache inventory had NO recorded evidence to anchor to. So a report could replace
+its real inventory with an internally-consistent but fabricated empty one
+(enumerated=true, measured=true, total_bytes=0, known_subtotal_bytes=0,
+unmeasured=0, items=[]) after the scan, leaving findings/evidence intact, and
+certify.
+
+REPRO ON REAL BLENDER 5.2.3 (before coding): built a saved scene with a Cloth
+disk cache (real inventory = one enumerated Cloth item). Ran all 27 checks with a
+recorder, built the real report, then swapped ONLY cache_disk_usage for the empty
+block. Current valid_cli_scan(require_cache_verified=True) produced NO cache
+rejection (tampered_cache_reasons=[]) — the fabricated empty inventory passed
+every existing cache check. Gap confirmed.
+
+FIX (commit 8b291e1):
+- report.py: new cache_usage_evidence() returns the canonical cache_disk_usage
+  block from an INDEPENDENT safe enumeration (same _enumerate_caches ->
+  _cache_usage_block path the report uses), to be recorded inside the scan.
+- win_acceptance instrumented child records that block to the .inv sidecar under
+  'cache'; _evidence() returns it; _certify() passes it as cache_evidence.
+- gate_check.valid_cli_scan: new cache_evidence param + _norm_cache (items
+  compared order-independently, summary fields by stable repr). In certification
+  mode the report's cache_disk_usage must EQUAL the recorded inventory, and ABSENT
+  cache evidence is a hard failure (fail-closed). The internal-consistency checks
+  stay as defence in depth.
+- report.py text + HTML: "Cache disk usage" -> "Cache disk usage (logical file
+  size)" with a note that logical bytes (st_size) are not physical blocks occupied
+  or freed (reviewer's secondary note; no portable physical estimator built).
+- The two honest-positive POSTs (unknown / partial) now set BOTH the report's
+  cache_disk_usage AND the recorded evidence to the same block — a consistent
+  honest scan — so they still certify; the R36-1 attack sets only the report.
+
+REGRESSIONS: gate_selfcheck 116 -> 120 (anchor mismatch rejected; match accepted;
+no-evidence fail-closed; cache-free empty==empty accepted); suite total 861 ->
+865. win_acceptance 61 -> 64 (installed anchored-positive, fabricated-empty
+reject, missing-evidence fail-closed). R17..R35 preserved.
+
+LOCAL 5.2.3: suite 865/0 GATE PASS (gate_selfcheck n=120); acceptance 64/64 GATE
+PASS, honest certify invoked=27 missing_ev=[] mismatch=[]; R36-1 installed checks
+all pass; honest unknown/partial still accepted. Mac four-version matrix NOT run
+(4.2.9/4.5.9/5.0.1 builds absent) — four-version coverage via Windows CI.
+
+RESULT — Windows CI run 46199832754 (headSha 7b4348b = fix 8b291e1 + push-trigger
+toggle). GENUINELY PASS, verified in the downloaded log artifacts:
+  * 4× SUITE_DONE version=<4.2.9|4.5.9|5.0.1|5.2.3> passed=865 failed=0 total=865
+    expected=865 ok=yes, each with GROUP_COUNT gate_selfcheck_tests n=120;
+  * all four R36-1 gate cases PASS on all four versions (mismatch rejected, match
+    accepted, no-evidence fail-closed, cache-free empty==empty accepted);
+  * ACCEPT_DONE version=5.2.3 passed=64 failed=0 total=64 expected=64 ok=yes;
+  * three R36-1 installed-build checks PASS (real report cache_anchored True;
+    fabricated empty swap rejected on the anchor; no-evidence rejected fail-closed);
+  * honest certify PASS (invoked=27 missing_ev=[] mismatch=[]); honest unknown +
+    honest partial inventories still ACCEPTED;
+  * real-batch "ALL CHECKS PASSED"; 0 genuine crash signatures; all four jobs
+    succeeded (every gate step exited 0 = GATE PASS version-enforced).
+Independent review of commit 8b291e1 still required before certification is
+claimed restored. No merge, publication, or spending.
