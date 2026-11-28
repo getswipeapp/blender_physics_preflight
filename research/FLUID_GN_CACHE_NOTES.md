@@ -1778,3 +1778,65 @@ is retained as evidence the matrix catches a real Windows-only gap):
     succeeded (every gate step exited 0 = GATE PASS version-enforced).
 Independent review of the corrected commit (4a4014d) still required before
 certification is claimed restored. No merge, publication, or spending.
+
+
+================================================================================
+ROUND 35 — LOGICAL SIZE ≠ GUARANTEED RECLAIMABLE PHYSICAL SPACE (R35-1)
+================================================================================
+BLOCKER (independent review of 4a4014d): _orphan_reclaimable_bytes() returned
+st_size (logical file length) as "reclaimable" space for a single-link regular
+file. st_size is NOT the physical space deleting the file frees: a sparse,
+compressed, cloned, deduplicated or snapshotted file allocates far fewer blocks
+than its logical length. c25_orphan_files presented that logical number to the
+customer as reclaimable.
+
+REPRO ON REAL BLENDER 5.2.3 (before coding), through the add-on's own
+scan_orphans_in_dir over a real sparse orphan .bphys:
+  logical st_size = 33,554,432 (32 MiB); st_blocks = 0 -> ~0 physical bytes;
+  scan_orphans reports bytes=33,554,432 -> add-on shows "32.0 MB" reclaimable
+  while deleting frees ≈0. Total overstatement.
+
+FIX (commit 6128205):
+- cache_inspect: _orphan_reclaimable_bytes -> renamed _orphan_logical_bytes. It
+  still returns st_size for a CONFIRMED single-link regular file, but the value
+  is documented and consumed as a LOGICAL size, never a reclaim promise.
+- Point 4: require a CONFIRMED single link (st_nlink == 1). An unknown/zero count
+  (some FUSE/network mounts report 0; a missing attribute now defaults to 0) is
+  unverified -> size withheld (None), not assumed single-link. Was `nlink > 1`
+  only, which accepted a 0/unknown count as a safe single file.
+- checks_cache.c25: new _orphan_size_sentence states "Their combined logical size
+  is X, though the space actually freed by deleting may be less (sparse, shared
+  or compressed files)."; any None size -> "couldn't be measured". The hint no
+  longer promises "reclaim space". Orphans are still DETECTED and warned about.
+- st_blocks was considered and rejected as the fix: it is POSIX-only (os.stat
+  omits it on Windows) and, even where present, ignores snapshots/clones/dedup,
+  so it cannot GUARANTEE recovery. The honest-label approach the reviewer
+  preferred is used instead. Symlink/hardlink -> None (R33-1/R34-2) preserved.
+  Owned-cache OCCUPANCY (disk_bytes) is a separate "occupied" claim, left as is.
+
+REGRESSIONS: gate_selfcheck 111 -> 116 (unknown/zero nlink -> None; confirmed
+single link measured [control]; sparse orphan logical size reported; size
+sentence states LOGICAL/never "reclaim"; any None -> unknown); suite total
+856 -> 861. win_acceptance 60 -> 61 (installed-build repro of all of the above).
+R17..R34 preserved.
+
+LOCAL 5.2.3: suite 861/0 GATE PASS (gate_selfcheck n=116); acceptance 61/61 GATE
+PASS, honest certify invoked=27 missing_ev=[] mismatch=[]; installed repro
+unk=(None,1) one=300 sparse=33554432. Mac four-version matrix NOT run
+(4.2.9/4.5.9/5.0.1 builds absent) — four-version coverage via Windows CI.
+
+RESULT — Windows CI run 46195691970 (headSha a831276 = R35 fix 6128205 + the
+push-trigger toggle; branch tip is the clean revert + these notes). GENUINELY
+PASS, verified in the downloaded log artifacts:
+  * 4× SUITE_DONE version=<4.2.9|4.5.9|5.0.1|5.2.3> passed=861 failed=0 total=861
+    expected=861 ok=yes, each with GROUP_COUNT gate_selfcheck_tests n=116;
+  * all five R35 cases PASS on all four versions (unknown/zero nlink -> None;
+    confirmed single link measured; sparse orphan logical size reported; size
+    sentence logical-with-caveat; any None -> unknown);
+  * ACCEPT_DONE version=5.2.3 passed=61 failed=0 total=61 expected=61 ok=yes;
+  * honest certify PASS (invoked=27 missing_ev=[] mismatch=[]); installed repro
+    unk=(None,1) one=300 sparse=33554432, logical-size customer sentence;
+  * real-batch "ALL CHECKS PASSED"; 0 genuine crash signatures; all four jobs
+    succeeded (every gate step exited 0 = GATE PASS version-enforced).
+Independent review of commit 6128205 still required before certification is
+claimed restored. No merge, publication, or spending.
