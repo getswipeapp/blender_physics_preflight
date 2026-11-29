@@ -6143,6 +6143,100 @@ def gate_selfcheck_tests():
                 _cert(rB8, eB8, mB8, _prov, require_cache_verified=True,
                       cache_evidence=dict(_ev_ordered)) is True,
                 "accepted", "accepted"))
+
+    # ---- R38-1: a NON-LIST cache_disk_usage.items (null, {}, "" or missing) must be
+    # REJECTED by the SCHEMA gate, INDEPENDENTLY of the R36-1 anchor. The gate once
+    # read ``items = cdu.get("items") or []``, coercing any non-list items to an empty
+    # list: the per-item validity loop ran zero times, and because _norm_cache
+    # normalises a non-list items identically in report and evidence, a report+evidence
+    # pair both carrying the SAME malformed items also passed the anchor — on a
+    # cache-free/fully-measured scene (unmeasured 0) that certified a malformed
+    # inventory with ZERO cache objections. Reproduced on real Blender 5.2.3 before the
+    # fix. These cases prove the schema gate and the anchor fire independently, and
+    # that honest shapes are never falsely rejected.
+    def _vrd(rep, ev, meta, prov, cache_evidence):
+        return gc.valid_cli_scan(2, _json.dumps(rep), full27, ev, full27,
+                                 allowed_codes=(0, 1, 2), report_meta=meta,
+                                 require_meta=True, provenance=prov,
+                                 expected_blender=EXP_BL, expected_file=good_file,
+                                 require_provenance=True, require_cache_verified=True,
+                                 cache_evidence=cache_evidence)
+    # (a) report-only: the report nulls items while the evidence stays an honest list
+    # -> REJECTED by the schema gate AND the anchor DISAGREES (report != evidence).
+    rC1, eC1, mC1 = _rep_full({1, 7, 8})
+    rC1["blender"], rC1["file"] = EXP_BL, good_file
+    _mal_free = {"enumerated": True, "measured": True, "total_bytes": 0,
+                 "known_subtotal_bytes": 0, "unmeasured": 0, "items": None}
+    rC1["cache_disk_usage"] = dict(_mal_free)
+    _v1 = _vrd(rC1, eC1, mC1, _prov, dict(_CACHE_OK))  # honest [] evidence
+    res.append(("gate_check R38-1: a report with a non-list items (evidence honest []) is REJECTED and the anchor disagrees",
+                (not _v1.ok) and any("R38-1" in r for r in _v1.reasons)
+                and _v1.info.get("cache_anchored") is False, "rejected", "rejected"))
+    # (b) matched-malformed: BOTH report and evidence null items -> the anchor MATCHES
+    # (cache_anchored True) yet the report is still REJECTED, by the schema gate alone.
+    # This is the reviewer's exact case; it proves the shape check is anchor-independent.
+    rC2, eC2, mC2 = _rep_full({1, 7, 8})
+    rC2["blender"], rC2["file"] = EXP_BL, good_file
+    rC2["cache_disk_usage"] = dict(_mal_free)
+    _v2 = _vrd(rC2, eC2, mC2, _prov, dict(_mal_free))  # SAME malformed evidence
+    res.append(("gate_check R38-1: a report+evidence pair both carrying a non-list items (anchor MATCHES) is still REJECTED by the schema gate",
+                (not _v2.ok) and any("R38-1" in r for r in _v2.reasons)
+                and _v2.info.get("cache_anchored") is True, "rejected", "rejected"))
+    # (c)/(d)/(e) the other non-list shapes ({}, "", missing field), matched in both
+    # report and evidence (anchor matches) -> each REJECTED by the schema gate.
+    for _bad, _label in (({}, "an empty object"), ("", "an empty string"),
+                         ("__MISSING__", "a missing items field")):
+        rCx, eCx, mCx = _rep_full({1, 7, 8})
+        rCx["blender"], rCx["file"] = EXP_BL, good_file
+        _blk = {"enumerated": True, "measured": True, "total_bytes": 0,
+                "known_subtotal_bytes": 0, "unmeasured": 0}
+        if _bad != "__MISSING__":
+            _blk["items"] = _bad
+        rCx["cache_disk_usage"] = dict(_blk)
+        _vx = _vrd(rCx, eCx, mCx, _prov, dict(_blk))
+        res.append(("gate_check R38-1: items as %s (matched in evidence) is REJECTED by the schema gate" % _label,
+                    (not _vx.ok) and any("R38-1" in r for r in _vx.reasons)
+                    and _vx.info.get("cache_anchored") is True, "rejected", "rejected"))
+    # (f) a NEGATIVE per-item byte count — self-consistent otherwise, matched in
+    # evidence (anchor matches) -> REJECTED (a byte size is a count, never negative).
+    rC6, eC6, mC6 = _rep_full({1, 7, 8})
+    rC6["blender"], rC6["file"] = EXP_BL, good_file
+    _neg = {"enumerated": True, "measured": True, "total_bytes": -5,
+            "known_subtotal_bytes": -5, "unmeasured": 0,
+            "items": [{"object": "a", "system": "Cloth", "bytes": -5}]}
+    rC6["cache_disk_usage"] = dict(_neg)
+    _v6 = _vrd(rC6, eC6, mC6, _prov, dict(_neg))
+    res.append(("gate_check R38-1: a negative per-item byte count is REJECTED even when evidence matches",
+                (not _v6.ok) and any("R38-1" in r for r in _v6.reasons)
+                and _v6.info.get("cache_anchored") is True, "rejected", "rejected"))
+    # (g) a non-bool measured flag (null total, so no R30-1) -> REJECTED on the flag.
+    rC7, eC7, mC7 = _rep_full({1, 7, 8})
+    rC7["blender"], rC7["file"] = EXP_BL, good_file
+    _mb = {"enumerated": True, "measured": "yes", "total_bytes": None,
+           "known_subtotal_bytes": 0, "unmeasured": 0, "items": []}
+    rC7["cache_disk_usage"] = dict(_mb)
+    _v7 = _vrd(rC7, eC7, mC7, _prov, dict(_mb))
+    res.append(("gate_check R38-1: a non-boolean measured flag is REJECTED",
+                (not _v7.ok) and any("R38-1" in r for r in _v7.reasons), "rejected", "rejected"))
+    # (h) a null unmeasured count on an EMPTY items list — the gap R32-2 misses (its
+    # check only fires when items is truthy) -> REJECTED by R38-1's summary-field gate.
+    rC8, eC8, mC8 = _rep_full({1, 7, 8})
+    rC8["blender"], rC8["file"] = EXP_BL, good_file
+    _nu = {"enumerated": True, "measured": True, "total_bytes": 0,
+           "known_subtotal_bytes": 0, "unmeasured": None, "items": []}
+    rC8["cache_disk_usage"] = dict(_nu)
+    _v8 = _vrd(rC8, eC8, mC8, _prov, dict(_nu))
+    res.append(("gate_check R38-1: a null unmeasured count on an empty items list (the R32-2 gap) is REJECTED",
+                (not _v8.ok) and any("R38-1" in r for r in _v8.reasons), "rejected", "rejected"))
+    # (i) HONEST POSITIVE: an explicit cache-free inventory (items [], measured True,
+    # unmeasured 0) matching its evidence -> ACCEPTED (the shape gate never false-rejects
+    # the honest empty inventory the production report emits).
+    rC9, eC9, mC9 = _rep_full({1, 7, 8})
+    rC9["blender"], rC9["file"] = EXP_BL, good_file
+    rC9["cache_disk_usage"] = dict(_CACHE_OK)
+    res.append(("gate_check R38-1: an honest explicit cache-free inventory (items [], measured True, unmeasured 0) is ACCEPTED",
+                _cert(rC9, eC9, mC9, _prov, require_cache_verified=True,
+                      cache_evidence=dict(_CACHE_OK)) is True, "accepted", "accepted"))
     return res
 
 
@@ -6183,9 +6277,9 @@ EXPECTED_GROUP_COUNTS = {
     "hash_edge2_tests": 30,
     "hash_fluid_tests": 93,
     "hash_gn_tests": 75,
-    "gate_selfcheck_tests": 128,
+    "gate_selfcheck_tests": 137,
     "couldnt_verify_tests": 7,
-}  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 873
+}  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 882
 
 
 def main():

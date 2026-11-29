@@ -570,6 +570,18 @@ def valid_cli_scan(returncode, text, invoked_ids, returned_findings, expected_id
         non-dict entries as distinct tokens and dict entries by complete content), and
         this explicit per-item validity gate fails any malformed entry even when the
         evidence happens to carry the same one.
+      * cache inventory shape (R38-1) — with ``require_cache_verified`` a certified,
+        successfully-enumerated inventory must present ``items`` as an EXPLICIT list
+        ([] for a genuinely cache-free scene) and state a boolean ``measured`` and a
+        non-negative integer ``unmeasured``. The earlier ``cdu.get("items") or []``
+        coerced a missing/null/{}/"" items field to an empty list, so the per-item
+        validity gate ran zero times and (because ``_norm_cache`` normalises a
+        non-list items identically in report and evidence) a report+evidence pair
+        both carrying the same malformed items also passed the anchor — on a
+        cache-free/fully-measured scene that certified a malformed inventory with no
+        objection. The shape is now validated independently of the anchor, so a
+        non-list items, a null/garbled summary field, or a NEGATIVE per-item byte
+        count fails certification even when report and evidence match.
       * cache honesty (R28-2 / R29-2 / R30-1) — ``cache_disk_usage`` totals must add
         up, AND with ``require_cache_verified`` (certification mode) the cache
         INVENTORY enumeration must have succeeded (``enumerated`` True — a failure
@@ -814,7 +826,63 @@ def valid_cli_scan(returncode, text, invoked_ids, returned_findings, expected_id
                                "failed/absent enumeration cannot certify as a zero "
                                "(R29-2)" % (enumerated,))
             if enumerated is not False:
-                items = cdu.get("items") or []
+                # R38-1: ``items`` MUST be an EXPLICIT list. The earlier
+                # ``cdu.get("items") or []`` coerced a missing, null, {} or ""
+                # items field to an empty list, so the per-item validity loop
+                # (R37-1) ran zero times and the measured/null sums read as a
+                # clean zero. Worse, _norm_cache normalises a non-list items the
+                # SAME way in the report and in the evidence, so a report+evidence
+                # pair both carrying the same malformed items also passed the
+                # R36-1 anchor — the schema hole and the anchor cancelled out, and
+                # on a cache-free/fully-measured scene (unmeasured 0) the malformed
+                # inventory certified with ZERO cache objections. Validate the
+                # SHAPE here, INDEPENDENTLY of the anchor: a certified inventory
+                # lists its items as an array — [] for a genuinely cache-free
+                # scene — never null, missing, an object or a string. (Non-cert
+                # callers keep the defensive [] so the sums below cannot crash.)
+                items_raw = cdu.get("items", _UNSET)
+                if isinstance(items_raw, list):
+                    items = items_raw
+                else:
+                    items = []
+                    if require_cache_verified:
+                        reasons.append(
+                            "cache_disk_usage.items is not an explicit list "
+                            "(items=%r); a certified inventory must present its "
+                            "items as an array ([] for a genuinely cache-free "
+                            "scene), never null, missing, an object or a string "
+                            "(R38-1)"
+                            % (None if items_raw is _UNSET else items_raw,))
+                # R38-1: on a certified, successfully-enumerated inventory the
+                # measured/unmeasured SUMMARY must be stated outright and correctly
+                # typed — ``measured`` a real bool, ``unmeasured`` a non-negative
+                # int — so a report cannot leave them null/garbled and still
+                # certify. An honest empty/unknown/partial inventory always states
+                # both (measured True + unmeasured 0 for a cache-free scene;
+                # measured False + unmeasured N for an unknown/partial one), so
+                # this rejects only malformed summaries, never an honest one. (The
+                # R31-2/R32-2 checks below additionally enforce that these values
+                # AGREE with the items; this check guarantees they EXIST and are
+                # the right type, closing the case where garbling them to null
+                # silently disables the agreement checks.)
+                if require_cache_verified:
+                    _measured_f = cdu.get("measured")
+                    if not isinstance(_measured_f, bool):
+                        reasons.append(
+                            "cache_disk_usage omits a boolean measured flag "
+                            "(measured=%r); a certified inventory must state "
+                            "whether every enumerated cache was measured (R38-1)"
+                            % (_measured_f,))
+                    _unmeas_f = cdu.get("unmeasured", _UNSET)
+                    if (_unmeas_f is _UNSET
+                            or isinstance(_unmeas_f, bool)
+                            or not isinstance(_unmeas_f, int)
+                            or _unmeas_f < 0):
+                        reasons.append(
+                            "cache_disk_usage omits a non-negative integer "
+                            "unmeasured count (unmeasured=%r) on a certified, "
+                            "enumerated inventory (R38-1)"
+                            % (None if _unmeas_f is _UNSET else _unmeas_f,))
                 # R37-1: in certification mode EVERY enumerated cache must be a
                 # well-formed item — a dict carrying a string ``object``, a string
                 # ``system`` and a ``bytes`` that is an integer or null. A non-dict
@@ -845,13 +913,19 @@ def valid_cli_scan(returncode, text, invoked_ids, returned_findings, expected_id
                                            "requires valid object and system names "
                                            "(R37-1)" % (i,))
                         b = i.get("bytes", _UNSET)
+                        # R38-1: a byte size is a COUNT — never negative. bytes is
+                        # a non-negative integer (a measured size, 0 included) or
+                        # null (genuinely unread); anything else — missing, a
+                        # bool, a float, a string, or a negative int — is rejected.
                         if b is _UNSET or not (b is None
                                                or (isinstance(b, int)
-                                                   and not isinstance(b, bool))):
-                            reasons.append("cache_disk_usage item has a missing or "
-                                           "non-integer bytes field (%r); bytes must be "
-                                           "an integer or null, nothing else (R37-1)"
-                                           % (i,))
+                                                   and not isinstance(b, bool)
+                                                   and b >= 0)):
+                            reasons.append("cache_disk_usage item has a missing, "
+                                           "negative or non-integer bytes field "
+                                           "(%r); bytes must be a non-negative "
+                                           "integer or null, nothing else "
+                                           "(R37-1/R38-1)" % (i,))
                 try:
                     # ``bytes`` is null for a cache whose size couldn't be read; it
                     # contributes to the KNOWN subtotal as unknown, not as 0.

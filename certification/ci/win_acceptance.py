@@ -86,7 +86,16 @@ results = []  # (name, ok, detail)
 # field) instead of silently dropping it: +2 checks (a child that appends a non-dict
 # item, and one that appends a string item, to cache_disk_usage.items after the scan
 # — evidence intact — are both REJECTED) -> 66.
-EXPECTED_ACCEPT_CHECKS = 66
+# R38 rejects a non-list cache_disk_usage.items (the gate once coerced null/{}/""/
+# missing to []) by SCHEMA, independently of the R36-1 anchor: +3 checks (a report
+# that nulls items with evidence intact is REJECTED and the anchor disagrees; a
+# report+evidence pair that BOTH null items — anchor MATCHES — is still REJECTED by
+# the schema gate; and an UNPINNED production CLI smoke confirms the real build emits
+# the certified shape and self-anchors without the harness pin) -> 69. (The R32-2
+# installed repro was also corrected to actually exercise the gate — it previously
+# crashed the child via a module-subscript typo and passed on the empty report — but
+# that fixes an existing check, it does not add one.)
+EXPECTED_ACCEPT_CHECKS = 69
 
 # R22-1: the saved cloth fixture structurally guarantees these registered checks
 # EXECUTE (reach a non-N/A verdict), so a scan that ran fewer (e.g. engine.run_all
@@ -810,6 +819,52 @@ def main():
           (not v_si.ok) and any("R37-1" in r for r in v_si.reasons),
           "ok=%s -> %s" % (v_si.ok, "; ".join(v_si.reasons)))
 
+    # R38-1 — a NON-LIST cache_disk_usage.items (null, {}, "" or a missing field)
+    # must be REJECTED by the SCHEMA gate, independently of the R36-1 anchor. The
+    # gate once read ``items = cdu.get("items") or []``, coercing any non-list items
+    # to an empty list: the per-item validity loop (R37-1) ran zero times, and
+    # because _norm_cache normalises a non-list items identically in the report and
+    # in the evidence, a report+evidence pair both carrying the SAME malformed items
+    # also passed the anchor — on a cache-free/fully-measured scene that certified a
+    # malformed inventory with no cache objection. Two REAL-child cases prove the
+    # schema gate and the anchor are independent:
+    # (f) report-only: the report's items is nulled AFTER the scan while the child's
+    #     recorded evidence stays an honest list -> REJECTED, and the anchor also
+    #     DISAGREES (the report no longer matches its evidence).
+    CACHE_NONLIST_REPORT_POST = (
+        "import json as _j\n_d = _j.loads(out)\n"
+        "_d['cache_disk_usage']['items'] = None\n"
+        "out = _j.dumps(_d)\n")
+    rc_nl, decl_nl, raw_nl, out_nl, inv_nl = cli_json_child(
+        instrumented_expr(post=CACHE_NONLIST_REPORT_POST), open_blend=blend)
+    v_nl = _certify(rc_nl, decl_nl, raw_nl, out_nl, inv_nl)
+    check("CLI child whose report nulls cache_disk_usage.items (evidence intact) is "
+          "REJECTED by the schema gate; the anchor also disagrees (R38-1)",
+          (not v_nl.ok) and any("R38-1" in r for r in v_nl.reasons)
+          and v_nl.info.get("cache_anchored") is False,
+          "ok=%s anchored=%s -> %s"
+          % (v_nl.ok, v_nl.info.get("cache_anchored"), "; ".join(v_nl.reasons)))
+    # (g) matched-malformed: BOTH the report's items AND the child's recorded
+    #     evidence are nulled, so the anchor MATCHES (cache_anchored True) — yet the
+    #     report is still REJECTED, by the schema gate alone. This is the exact case
+    #     the reviewer raised: a report+evidence pair sharing the same malformed
+    #     block. It proves the shape check fires independently of the anchor.
+    CACHE_NONLIST_MATCHED_POST = (
+        "import json as _j\n_d = _j.loads(out)\n"
+        "_d['cache_disk_usage']['items'] = None\n"
+        "out = _j.dumps(_d)\n"
+        "_cache_ev = dict(_cache_ev)\n_cache_ev['items'] = None\n")
+    rc_nm, decl_nm, raw_nm, out_nm, inv_nm = cli_json_child(
+        instrumented_expr(post=CACHE_NONLIST_MATCHED_POST), open_blend=blend)
+    v_nm = _certify(rc_nm, decl_nm, raw_nm, out_nm, inv_nm)
+    check("CLI child whose report AND recorded evidence BOTH null "
+          "cache_disk_usage.items (anchor MATCHES) is still REJECTED by the schema "
+          "gate — shape check independent of the anchor (R38-1)",
+          (not v_nm.ok) and any("R38-1" in r for r in v_nm.reasons)
+          and v_nm.info.get("cache_anchored") is True,
+          "ok=%s anchored=%s -> %s"
+          % (v_nm.ok, v_nm.info.get("cache_anchored"), "; ".join(v_nm.reasons)))
+
     # R31-1 repro on the REAL INSTALLED build: the cache_inspect size helpers must
     # propagate a per-file measurement failure as unknown (None), never a silently
     # understated partial or a false verified zero, while a genuine 0-byte file
@@ -1038,10 +1093,20 @@ def main():
     # R32-2 repro: in certification mode a cache_disk_usage that carries items but
     # drops the unmeasured count to a non-integer (null) must be REJECTED — it can
     # no longer dodge the R31-2 agreement check by garbling the summary.
+    # (Earlier this POST wrote ``_rep['cache_disk_usage'] = ...`` — but in the child
+    # ``_rep`` is the report MODULE, so the assignment raised TypeError and the child
+    # crashed BEFORE writing any report; the gate then rejected the EMPTY report, so
+    # the check passed without ever exercising the null-unmeasured path. Use the
+    # ``_d = _j.loads(out)`` convention of the sibling cache POSTs so the report's
+    # cache block is genuinely rewritten and the gate genuinely catches it (R32-2 on
+    # the garbled summary, plus R38-1 on the null unmeasured count and R36-1 on the
+    # now-divergent anchor).)
     CACHE_NULL_UNMEASURED_POST = (
-        "_rep['cache_disk_usage'] = {'enumerated': True, 'measured': False,\n"
+        "import json as _j\n_d = _j.loads(out)\n"
+        "_d['cache_disk_usage'] = {'enumerated': True, 'measured': False,\n"
         "    'total_bytes': None, 'known_subtotal_bytes': 0, 'unmeasured': None,\n"
-        "    'items': [{'object': 'a', 'system': 'Cloth', 'bytes': None}]}\n")
+        "    'items': [{'object': 'a', 'system': 'Cloth', 'bytes': None}]}\n"
+        "out = _j.dumps(_d)\n")
     _tamper(CACHE_NULL_UNMEASURED_POST, "overall_expected",
             "A certified cache_disk_usage with items but a null (non-integer) "
             "unmeasured count is REJECTED (R32-2)")
@@ -1206,6 +1271,49 @@ def main():
     check("a scan that SKIPS checks is caught by the invocation proof (R23-1)",
           not v_skip.ok, "invoked=%s -> %s"
           % (sorted(set(invoked_skip)), "; ".join(v_skip.reasons)))
+
+    # R37 NOTE (reviewer) / R38-1: UNPINNED end-to-end CLI smoke on the REAL build.
+    # The CLI-child certification pins ONE cache enumeration (instrumented_expr) so
+    # the report and the recorded evidence cannot diverge through a re-read. That pin
+    # is a test-harness device; it could in principle MASK a production enumeration
+    # regression — where the real double read (the report via cli._scan_current, the
+    # evidence via report.cache_usage_evidence) would legitimately differ. Guard
+    # against that by running the production CLI scan in THIS process with NO
+    # instrumentation and NO pin, exactly as a customer runs it, then confirm (a) the
+    # production cache block has the certified SHAPE the gate now requires — items an
+    # explicit list, measured a bool, unmeasured a non-negative int (R38-1) — and
+    # (b) it SELF-ANCHORS to an independently-called cache_usage_evidence() through
+    # the natural double enumeration on this stable scene (R36-1 / R37 reliability).
+    # No fail-open: any error FAILS the check, never fabricated to pass.
+    try:
+        _cli_sm = _il.import_module(MOD + ".cli")
+        _rep_sm = _il.import_module(MOD + ".report")
+        _code_sm, _out_sm = _cli_sm.run(['--json'])
+        _cdu_sm = json.loads(_out_sm).get("cache_disk_usage")
+        _ev_sm = _rep_sm.cache_usage_evidence()
+        _um = _cdu_sm.get("unmeasured") if isinstance(_cdu_sm, dict) else None
+        _shape_ok = (isinstance(_cdu_sm, dict)
+                     and isinstance(_cdu_sm.get("items"), list)
+                     and isinstance(_cdu_sm.get("measured"), bool)
+                     and isinstance(_um, int) and not isinstance(_um, bool)
+                     and _um >= 0)
+        _anchor_ok = (gate_check._norm_cache(_cdu_sm)
+                      == gate_check._norm_cache(_ev_sm))
+        _smoke_ok = bool(_shape_ok and _anchor_ok)
+        _smoke_detail = ("shape_ok=%s anchor_ok=%s items=%s measured=%r unmeasured=%r"
+                         % (_shape_ok, _anchor_ok,
+                            type(_cdu_sm.get("items")).__name__
+                            if isinstance(_cdu_sm, dict) else None,
+                            _cdu_sm.get("measured") if isinstance(_cdu_sm, dict) else None,
+                            _um))
+    except Exception as _exc_sm:
+        _smoke_ok = False
+        _smoke_detail = "UNPINNED smoke raised: %r" % (_exc_sm,)
+    check("UNPINNED production CLI scan (no pin, no instrumentation): the real cache "
+          "block has the certified shape (items a list, measured bool, unmeasured "
+          "non-negative int) AND self-anchors to a fresh independent evidence "
+          "enumeration (R38-1 / R37 reliability NOTE)",
+          _smoke_ok, _smoke_detail)
 
     _finish()
 
