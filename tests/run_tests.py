@@ -6039,6 +6039,110 @@ def gate_selfcheck_tests():
                 _cert(rA4, eA4, mA4, _prov, require_cache_verified=True,
                       cache_evidence=dict(_CACHE_OK)) is True,
                 "accepted", "accepted"))
+
+    # ---- R37-1: a MALFORMED cache item must be REJECTED, never silently dropped.
+    # The anchor normaliser and the consistency sums once filtered items with
+    # ``isinstance(i, dict)``, so a report could append a non-dict item (null, a
+    # string, any garbage) after the scan without changing its normalised inventory,
+    # totals or null count — the entry rode into the customer-facing report
+    # uncompared. The fix keeps every item in the comparison AND validates each one.
+    # (a) report appends a non-dict item, evidence is the clean real inventory ->
+    # REJECTED (the appended item is kept, so the anchor also disagrees).
+    rB1, eB1, mB1 = _rep_full({1, 7, 8})
+    rB1["blender"], rB1["file"] = EXP_BL, good_file
+    _real_items = [{"object": "Plane", "system": "Cloth", "bytes": None}]
+    rB1["cache_disk_usage"] = {"enumerated": True, "measured": False,
+                               "total_bytes": None, "known_subtotal_bytes": 0,
+                               "unmeasured": 1, "items": _real_items + [None]}
+    res.append(("gate_check R37-1: a report that appends a non-dict cache item is REJECTED",
+                _cert(rB1, eB1, mB1, _prov, require_cache_verified=True,
+                      cache_evidence=dict(_CACHE_REAL)) is False,
+                "rejected", "rejected"))
+    # (b) report appends a STRING item, evidence clean -> REJECTED.
+    rB2, eB2, mB2 = _rep_full({1, 7, 8})
+    rB2["blender"], rB2["file"] = EXP_BL, good_file
+    rB2["cache_disk_usage"] = {"enumerated": True, "measured": False,
+                               "total_bytes": None, "known_subtotal_bytes": 0,
+                               "unmeasured": 1,
+                               "items": _real_items + ["sneaky-extra-cache"]}
+    res.append(("gate_check R37-1: a report that appends a string cache item is REJECTED",
+                _cert(rB2, eB2, mB2, _prov, require_cache_verified=True,
+                      cache_evidence=dict(_CACHE_REAL)) is False,
+                "rejected", "rejected"))
+    # (c) INDEPENDENCE: even when the recorded evidence carries the SAME non-dict item
+    # (so the anchor matches), the explicit per-item validity gate still REJECTS — the
+    # defence does not rely solely on the anchor.
+    rB3, eB3, mB3 = _rep_full({1, 7, 8})
+    rB3["blender"], rB3["file"] = EXP_BL, good_file
+    _malformed_block = {"enumerated": True, "measured": False, "total_bytes": None,
+                        "known_subtotal_bytes": 0, "unmeasured": 1,
+                        "items": _real_items + [None]}
+    rB3["cache_disk_usage"] = dict(_malformed_block)
+    res.append(("gate_check R37-1: a non-dict item is REJECTED even when evidence carries the same one (independent of the anchor)",
+                _cert(rB3, eB3, mB3, _prov, require_cache_verified=True,
+                      cache_evidence=dict(_malformed_block)) is False,
+                "rejected", "rejected"))
+    # (d) a dict item MISSING its bytes field -> REJECTED (report == evidence).
+    rB4, eB4, mB4 = _rep_full({1, 7, 8})
+    rB4["blender"], rB4["file"] = EXP_BL, good_file
+    _missing_bytes = {"enumerated": True, "measured": False, "total_bytes": None,
+                      "known_subtotal_bytes": 0, "unmeasured": 1,
+                      "items": [{"object": "Plane", "system": "Cloth"}]}
+    rB4["cache_disk_usage"] = dict(_missing_bytes)
+    res.append(("gate_check R37-1: a cache item missing its bytes field is REJECTED",
+                _cert(rB4, eB4, mB4, _prov, require_cache_verified=True,
+                      cache_evidence=dict(_missing_bytes)) is False,
+                "rejected", "rejected"))
+    # (e) a dict item whose bytes is a STRING ('0') -> REJECTED (report == evidence);
+    # int('0') would not crash the sum, so the type gate is what catches it.
+    rB5, eB5, mB5 = _rep_full({1, 7, 8})
+    rB5["blender"], rB5["file"] = EXP_BL, good_file
+    _str_bytes = {"enumerated": True, "measured": True, "total_bytes": 0,
+                  "known_subtotal_bytes": 0, "unmeasured": 0,
+                  "items": [{"object": "Plane", "system": "Cloth", "bytes": "0"}]}
+    rB5["cache_disk_usage"] = dict(_str_bytes)
+    res.append(("gate_check R37-1: a cache item whose bytes is a string is REJECTED",
+                _cert(rB5, eB5, mB5, _prov, require_cache_verified=True,
+                      cache_evidence=dict(_str_bytes)) is False,
+                "rejected", "rejected"))
+    # (f) a dict item whose object is a non-string (123) -> REJECTED (report == evidence).
+    rB6, eB6, mB6 = _rep_full({1, 7, 8})
+    rB6["blender"], rB6["file"] = EXP_BL, good_file
+    _bad_object = {"enumerated": True, "measured": False, "total_bytes": None,
+                   "known_subtotal_bytes": 0, "unmeasured": 1,
+                   "items": [{"object": 123, "system": "Cloth", "bytes": None}]}
+    rB6["cache_disk_usage"] = dict(_bad_object)
+    res.append(("gate_check R37-1: a cache item whose object is not a string is REJECTED",
+                _cert(rB6, eB6, mB6, _prov, require_cache_verified=True,
+                      cache_evidence=dict(_bad_object)) is False,
+                "rejected", "rejected"))
+    # (g) POSITIVE: well-formed items, including a legitimate NULL byte size, with
+    # report == evidence -> ACCEPTED. The validity gate must not reject honest nulls.
+    rB7, eB7, mB7 = _rep_full({1, 7, 8})
+    rB7["blender"], rB7["file"] = EXP_BL, good_file
+    _honest_two = {"enumerated": True, "measured": False, "total_bytes": None,
+                   "known_subtotal_bytes": 100, "unmeasured": 1,
+                   "items": [{"object": "a", "system": "Cloth", "bytes": 100},
+                             {"object": "b", "system": "Cloth", "bytes": None}]}
+    rB7["cache_disk_usage"] = dict(_honest_two)
+    res.append(("gate_check R37-1: well-formed items with a legitimate null byte size are ACCEPTED",
+                _cert(rB7, eB7, mB7, _prov, require_cache_verified=True,
+                      cache_evidence=dict(_honest_two)) is True,
+                "accepted", "accepted"))
+    # (h) RELIABILITY / order-independence: the report lists the same two caches as the
+    # evidence but in the OPPOSITE order -> ACCEPTED (a different enumeration order must
+    # never false-reject an honest report; the anchor is order-independent).
+    rB8, eB8, mB8 = _rep_full({1, 7, 8})
+    rB8["blender"], rB8["file"] = EXP_BL, good_file
+    _ev_ordered = {"enumerated": True, "measured": False, "total_bytes": None,
+                   "known_subtotal_bytes": 100, "unmeasured": 1,
+                   "items": [{"object": "b", "system": "Cloth", "bytes": None},
+                             {"object": "a", "system": "Cloth", "bytes": 100}]}
+    rB8["cache_disk_usage"] = dict(_honest_two)   # same caches, reversed order
+    res.append(("gate_check R37-1: the same inventory in a different item order is ACCEPTED (no false reject)",
+                _cert(rB8, eB8, mB8, _prov, require_cache_verified=True,
+                      cache_evidence=dict(_ev_ordered)) is True,
+                "accepted", "accepted"))
     return res
 
 
@@ -6079,9 +6183,9 @@ EXPECTED_GROUP_COUNTS = {
     "hash_edge2_tests": 30,
     "hash_fluid_tests": 93,
     "hash_gn_tests": 75,
-    "gate_selfcheck_tests": 120,
+    "gate_selfcheck_tests": 128,
     "couldnt_verify_tests": 7,
-}  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 865
+}  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 873
 
 
 def main():

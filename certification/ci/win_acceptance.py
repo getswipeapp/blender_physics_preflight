@@ -82,7 +82,11 @@ results = []  # (name, ok, detail)
 # report that swaps its inventory for a fabricated internally-consistent empty one
 # is REJECTED on the anchor; a scan with no recorded cache evidence is REJECTED
 # fail-closed in certification mode) -> 64.
-EXPECTED_ACCEPT_CHECKS = 64
+# R37 rejects a malformed cache item (non-dict, or a dict with a missing/wrong-typed
+# field) instead of silently dropping it: +2 checks (a child that appends a non-dict
+# item, and one that appends a string item, to cache_disk_usage.items after the scan
+# — evidence intact — are both REJECTED) -> 66.
+EXPECTED_ACCEPT_CHECKS = 66
 
 # R22-1: the saved cloth fixture structurally guarantees these registered checks
 # EXECUTE (reach a non-N/A verdict), so a scan that ran fewer (e.g. engine.run_all
@@ -345,6 +349,23 @@ def main():
             "    return rec\n"
             "for _m in e.CHECKS:\n    _m.func = _wrap(_m.id, _m.func)\n"
             + attack +
+            # R37 reliability: pin ONE authoritative cache enumeration for BOTH the
+            # report and the recorded evidence. The report (via cli._scan_current) and
+            # the evidence (via report.cache_usage_evidence) each call
+            # cache_inspect.enumerate_caches independently; two separate enumerations
+            # could in principle diverge (a cache changing between them) and FALSELY
+            # reject an honest report. Enumerate once here, up front, and pin the
+            # function to return that single snapshot, so report and evidence are built
+            # from identical raw entries and can only differ through tampering — never a
+            # re-read. If enumeration genuinely FAILS (e.g. the CACHE_FAIL_ATTACK), the
+            # original raising function is left in place so the report still records the
+            # honest enumerated:false (never a false zero).
+            "import bl_ext.user_default.failsafe.cache_inspect as _cipin\n"
+            "try:\n"
+            "    _entries_once = list(_cipin.enumerate_caches(_bpy.context.scene))\n"
+            "    _cipin.enumerate_caches = (lambda *a, **k: list(_entries_once))\n"
+            "except Exception:\n"
+            "    pass\n"
             "import bl_ext.user_default.failsafe.cli as c\n"
             "jp = r'%s'\n"
             "code, out = c.run(['--json'])\n"
@@ -755,6 +776,39 @@ def main():
           "certification mode (R36-1 fail-closed)",
           (not v_ne.ok) and any("R36-1" in r for r in v_ne.reasons),
           "ok=%s -> %s" % (v_ne.ok, "; ".join(v_ne.reasons)))
+
+    # R37-1 — a MALFORMED cache item must be REJECTED, never silently dropped. The
+    # anchor normaliser and the consistency sums once filtered items with
+    # ``isinstance(i, dict)``, so a report could append a non-dict item (null, a
+    # string, any garbage) to cache_disk_usage.items AFTER the child recorded genuine
+    # evidence — without changing its normalised inventory, totals or null count — and
+    # carry that malformed entry into the customer-facing report uncompared. These
+    # post-scan tampers leave the recorded cache evidence (_cache_ev) truthful; the
+    # report must be rejected both by the per-item validity gate and by the anchor.
+    # (d) append a NON-DICT (null) item after the scan -> REJECTED.
+    CACHE_NONDICT_ITEM_POST = (
+        "import json as _j\n_d = _j.loads(out)\n"
+        "_d['cache_disk_usage'].setdefault('items', []).append(None)\n"
+        "out = _j.dumps(_d)\n")
+    rc_nd, decl_nd, raw_nd, out_nd, inv_nd = cli_json_child(
+        instrumented_expr(post=CACHE_NONDICT_ITEM_POST), open_blend=blend)
+    v_nd = _certify(rc_nd, decl_nd, raw_nd, out_nd, inv_nd)
+    check("CLI child that appends a non-dict cache item after the scan is REJECTED "
+          "(malformed entry not silently dropped) (R37-1)",
+          (not v_nd.ok) and any("R37-1" in r for r in v_nd.reasons),
+          "ok=%s -> %s" % (v_nd.ok, "; ".join(v_nd.reasons)))
+    # (e) append a STRING item after the scan -> REJECTED.
+    CACHE_STRING_ITEM_POST = (
+        "import json as _j\n_d = _j.loads(out)\n"
+        "_d['cache_disk_usage'].setdefault('items', []).append('sneaky-extra-cache')\n"
+        "out = _j.dumps(_d)\n")
+    rc_si, decl_si, raw_si, out_si, inv_si = cli_json_child(
+        instrumented_expr(post=CACHE_STRING_ITEM_POST), open_blend=blend)
+    v_si = _certify(rc_si, decl_si, raw_si, out_si, inv_si)
+    check("CLI child that appends a string cache item after the scan is REJECTED "
+          "(R37-1)",
+          (not v_si.ok) and any("R37-1" in r for r in v_si.reasons),
+          "ok=%s -> %s" % (v_si.ok, "; ".join(v_si.reasons)))
 
     # R31-1 repro on the REAL INSTALLED build: the cache_inspect size helpers must
     # propagate a per-file measurement failure as unknown (None), never a silently

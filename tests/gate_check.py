@@ -419,12 +419,24 @@ def _norm_findings(rows):
 def _norm_cache(block):
     """Canonical, comparable form of a ``cache_disk_usage`` block, for anchoring the
     report's inventory to the child's recorded evidence (R36-1). Returns None for a
-    non-dict. ``items`` is compared order-independently (by object/system/bytes); the
-    remaining summary fields (enumerated, measured, total_bytes, known_subtotal_bytes,
-    unmeasured, error, …) are compared exactly via a stable repr. So two inventories
-    match iff they report the same caches, the same per-cache byte values (null
-    included), and the same honesty summary — a fabricated empty or altered inventory
-    cannot equal the real one."""
+    non-dict. ``items`` is compared order-independently; the remaining summary fields
+    (enumerated, measured, total_bytes, known_subtotal_bytes, unmeasured, error, …)
+    are compared exactly via a stable repr. So two inventories match iff they report
+    the same caches, the same per-cache byte values (null included), and the same
+    honesty summary — a fabricated empty or altered inventory cannot equal the real
+    one.
+
+    R37-1: every item is represented in FULL and NONE is discarded. A dict item is
+    normalised by its COMPLETE key/value content (order-independent), not just
+    object/system/bytes, so an added, dropped or altered field changes the form. A
+    NON-dict item (null, a string, any garbage) is preserved as a distinct raw token
+    rather than silently skipped — so appending such an item to one inventory makes it
+    differ from an evidence block that lacks it, instead of normalising away. The
+    earlier form filtered items with ``isinstance(i, dict)``, which let a report append
+    a non-dict item after the scan without changing its normalised inventory (the item
+    rode into the customer-facing report uncompared). Malformed items are additionally
+    rejected outright in certification mode by ``valid_cli_scan`` (R37-1); this
+    normaliser's job is only to make sure no item ever vanishes from the comparison."""
     if not isinstance(block, dict):
         return None
     rest = {}
@@ -432,11 +444,19 @@ def _norm_cache(block):
     for k, v in block.items():
         if k == "items":
             if isinstance(v, list):
-                items_norm = sorted(
-                    (str(i.get("object")), str(i.get("system")), repr(i.get("bytes")))
-                    for i in v if isinstance(i, dict))
+                norm = []
+                for i in v:
+                    if isinstance(i, dict):
+                        # COMPLETE dict content, every key, order-independent.
+                        norm.append(("d", tuple(sorted(
+                            (str(kk), repr(vv)) for kk, vv in i.items()))))
+                    else:
+                        # A non-dict item is KEPT, not dropped, so it cannot slip the
+                        # comparison; the "x" tag keeps it from colliding with a dict.
+                        norm.append(("x", repr(i)))
+                items_norm = sorted(norm)
             else:
-                items_norm = repr(v)
+                items_norm = ("non-list", repr(v))
         else:
             rest[k] = repr(v)
     return (tuple(sorted(rest.items())), tuple(items_norm)
@@ -538,6 +558,18 @@ def valid_cli_scan(returncode, text, invoked_ids, returned_findings, expected_id
         with ``total_bytes: 0``) after the scan is rejected, while a legitimate zero/
         unknown/partial inventory matches its evidence and certifies. Absent cache
         evidence in certification mode is a hard failure, never a skipped check.
+      * cache item validity (R37-1) — with ``require_cache_verified`` EVERY enumerated
+        item must be a well-formed dict (string ``object``, string ``system``, and a
+        ``bytes`` that is an integer or null). A non-dict item, or a dict with a
+        missing/wrong-typed field, is rejected outright rather than silently skipped —
+        earlier code filtered items with ``isinstance(i, dict)`` in both the anchor
+        normaliser and the consistency sums, so a report could append a null/string/
+        garbage item after the scan without changing its totals, null count or
+        normalised inventory, carrying a malformed entry into the customer-facing
+        report uncompared. The anchor now keeps every item (``_norm_cache`` represents
+        non-dict entries as distinct tokens and dict entries by complete content), and
+        this explicit per-item validity gate fails any malformed entry even when the
+        evidence happens to carry the same one.
       * cache honesty (R28-2 / R29-2 / R30-1) — ``cache_disk_usage`` totals must add
         up, AND with ``require_cache_verified`` (certification mode) the cache
         INVENTORY enumeration must have succeeded (``enumerated`` True — a failure
@@ -783,6 +815,43 @@ def valid_cli_scan(returncode, text, invoked_ids, returned_findings, expected_id
                                "(R29-2)" % (enumerated,))
             if enumerated is not False:
                 items = cdu.get("items") or []
+                # R37-1: in certification mode EVERY enumerated cache must be a
+                # well-formed item — a dict carrying a string ``object``, a string
+                # ``system`` and a ``bytes`` that is an integer or null. A non-dict
+                # entry (null, a string, any garbage) or a dict with a missing/
+                # wrong-typed field is REJECTED outright, never silently skipped. The
+                # sum/null-count below (and the _norm_cache anchor) once filtered items
+                # with ``isinstance(i, dict)``, so a report could append a non-dict
+                # item after the scan without changing its totals, null count or
+                # normalised inventory — the malformed entry rode into the customer-
+                # facing report uncompared. This loop closes that at the gate: every
+                # item is validated in full, so an appended or coerced entry fails
+                # certification instead of passing. (Non-cert callers keep the
+                # defensive isinstance guards below so a malformed item cannot crash
+                # the sum.)
+                if require_cache_verified:
+                    for i in items:
+                        if not isinstance(i, dict):
+                            reasons.append("cache_disk_usage lists a non-dict item "
+                                           "(%r); every enumerated cache must be an "
+                                           "object with object/system/bytes fields — "
+                                           "malformed entries are rejected, not skipped "
+                                           "(R37-1)" % (i,))
+                            continue
+                        if not isinstance(i.get("object"), str) \
+                                or not isinstance(i.get("system"), str):
+                            reasons.append("cache_disk_usage item has a non-string "
+                                           "object/system field (%r); certification "
+                                           "requires valid object and system names "
+                                           "(R37-1)" % (i,))
+                        b = i.get("bytes", _UNSET)
+                        if b is _UNSET or not (b is None
+                                               or (isinstance(b, int)
+                                                   and not isinstance(b, bool))):
+                            reasons.append("cache_disk_usage item has a missing or "
+                                           "non-integer bytes field (%r); bytes must be "
+                                           "an integer or null, nothing else (R37-1)"
+                                           % (i,))
                 try:
                     # ``bytes`` is null for a cache whose size couldn't be read; it
                     # contributes to the KNOWN subtotal as unknown, not as 0.

@@ -137,7 +137,13 @@ def cache_usage_evidence(scene=None):
     caches actually were and is rejected. Because the scene is unchanged between the
     scan and this call, an honest report's block and this evidence are identical;
     only tampering makes them diverge. Legitimate zero / unknown / partial inventories
-    are reproduced faithfully (they match)."""
+    are reproduced faithfully (they match).
+
+    R37 reliability: the certification child pins a single authoritative cache
+    enumeration (it enumerates once and makes ``cache_inspect.enumerate_caches`` return
+    that snapshot), so the report's block and this evidence are built from identical
+    raw entries and cannot diverge through a second re-read of a changing cache — the
+    anchor rejects tampering, never an honest report."""
     entries, ok = _enumerate_caches(scene)
     return _cache_usage_block(entries, ok)
 
