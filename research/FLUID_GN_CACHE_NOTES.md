@@ -1905,3 +1905,80 @@ toggle). GENUINELY PASS, verified in the downloaded log artifacts:
     succeeded (every gate step exited 0 = GATE PASS version-enforced).
 Independent review of commit 8b291e1 still required before certification is
 claimed restored. No merge, publication, or spending.
+
+
+================================================================================
+ROUND 37 — MALFORMED CACHE ITEMS SILENTLY DROPPED (commit 7bf5fad)
+================================================================================
+
+BLOCKER R37-1 (reviewer, on commit 8b291e1). The cache-inventory anchor added in
+R36 compared the report's cache_disk_usage against the child-recorded evidence via
+gate_check._norm_cache, which filtered items with `isinstance(i, dict)`. The cache
+consistency sums (measured subtotal, null count) filtered the same way. So a report
+could append a non-dict item (null, a string, any garbage) to
+cache_disk_usage.items AFTER the child recorded genuine evidence: the normalised
+inventory, the totals and the null count were all unchanged, the anchor still
+matched, and the malformed entry rode into the customer-facing report uncompared.
+
+REPRO on real Blender 5.2.3 (bpy.app.version_string "5.2.3 LTS"), BEFORE coding:
+built a report whose cache_disk_usage equalled a real recorded inventory (one
+unmeasured Cloth cache), then appended None and "sneaky-extra-cache" to the
+report's items. _norm_cache(report) == _norm_cache(evidence) was True and
+valid_cli_scan(require_cache_verified=True) raised ZERO cache objections -> the
+malformed items slipped the gate. VULNERABLE confirmed.
+
+FIX (commit 7bf5fad):
+- gate_check._norm_cache: represent EVERY item and discard NONE. A dict item is
+  normalised by its COMPLETE key/value content (order-independent), not just
+  object/system/bytes; a non-dict item is kept as a distinct raw token. So an
+  appended/dropped/altered item changes the normalised form instead of vanishing.
+- gate_check.valid_cli_scan: in certification mode validate every enumerated item
+  outright — a non-dict entry, or a dict with a non-string object/system or a
+  missing/non-integer bytes, is REJECTED (R37-1), independent of the anchor (fires
+  even when the evidence carries the same malformed item). Legitimate null byte
+  sizes are preserved. Non-cert callers keep the defensive isinstance guards so a
+  malformed item cannot crash the sum.
+- RELIABILITY (reviewer's note, addressed): report.cache_usage_evidence()
+  re-enumerated after the report built its own block — two enumerations that could
+  in principle diverge and false-reject an honest report. The win_acceptance child
+  now pins ONE authoritative enumeration: it enumerates once up front and makes
+  cache_inspect.enumerate_caches return that snapshot, so cli._scan_current (the
+  report) and report.cache_usage_evidence (the evidence) build from identical raw
+  entries and can differ only through tampering. If enumeration genuinely FAILS
+  (CACHE_FAIL_ATTACK), the raising function is left in place so the report still
+  records the honest enumerated:false. A gate order-independence regression proves a
+  different item order never false-rejects.
+
+REGRESSIONS: gate_selfcheck 120 -> 128 (non-dict item rejected; string item
+rejected; non-dict rejected even when evidence carries the same one [anchor-
+independent]; missing-bytes rejected; string-bytes rejected; non-string-object
+rejected; well-formed null bytes accepted; same inventory in reversed order
+accepted); suite total 865 -> 873. win_acceptance 64 -> 66 (installed child that
+appends a non-dict item, and one that appends a string item, to
+cache_disk_usage.items after the scan — evidence intact — both REJECTED).
+R17..R36 preserved.
+
+LOCAL 5.2.3: suite 873/0 GATE PASS (gate_selfcheck n=128); acceptance 66/66 GATE
+PASS (isolated install), both R37-1 installed checks pass, honest certify
+invoked=27 missing_ev=[] mismatch=[], real report cache_anchored True, honest
+unknown accepted. Mac four-version matrix NOT run (4.2.9/4.5.9/5.0.1 builds absent)
+— four-version coverage via Windows CI.
+
+RESULT — Windows CI run 46224751539 (headSha 9c94302 = fix 7bf5fad + push-trigger
+toggle; branch tip is the clean revert + this doc). GENUINELY PASS, verified in the
+downloaded log artifacts:
+  * 4× SUITE_DONE version=<4.2.9|4.5.9|5.0.1|5.2.3> passed=873 failed=0 total=873
+    expected=873 ok=yes, each with GROUP_COUNT gate_selfcheck_tests n=128;
+  * all 8 R37-1 gate cases PASS on every version (non-dict rejected; string
+    rejected; non-dict rejected even when evidence carries the same one; missing-
+    bytes rejected; string-bytes rejected; non-string-object rejected; well-formed
+    null bytes accepted; reversed item order accepted), no R37-1 failure anywhere;
+  * ACCEPT_DONE version=5.2.3 passed=66 failed=0 total=66 expected=66 ok=yes;
+  * both R37-1 installed-build checks PASS (a child that appends a non-dict item,
+    and one that appends a string item, after the scan are REJECTED);
+  * honest certify PASS (invoked=27 missing_ev=[] mismatch=[]); real report
+    cache_anchored True; honest unknown inventory still ACCEPTED;
+  * real-batch "ALL CHECKS PASSED (real subprocesses)"; 0 crash signatures; all
+    four jobs succeeded (every gate step exited 0 = GATE PASS, version-enforced).
+Independent review of commit 7bf5fad still required before certification is claimed
+restored. No merge, publication, or spending.
