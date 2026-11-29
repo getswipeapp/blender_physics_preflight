@@ -1982,3 +1982,87 @@ downloaded log artifacts:
     four jobs succeeded (every gate step exited 0 = GATE PASS, version-enforced).
 Independent review of commit 7bf5fad still required before certification is claimed
 restored. No merge, publication, or spending.
+
+
+================================================================================
+ROUND 38 — MALFORMED (NON-LIST) CACHE INVENTORY ARRAY ACCEPTED (commit 06de7b1)
+================================================================================
+
+BLOCKER R38-1 (reviewer, on commit 7bf5fad). R37 rejects malformed individual
+items but the gate read `items = cdu.get("items") or []`, coercing a missing /
+null / {} / "" items field to an empty list. The per-item validity loop (R37-1)
+then ran zero times, the measured/null sums read as a clean zero, and — because
+gate_check._norm_cache normalises a non-list items identically in the report and
+in the recorded evidence — a report+evidence pair both carrying the SAME malformed
+items also passed the R36-1 anchor. The schema hole and the anchor cancelled out.
+
+REPRO (real Blender 5.2.3, before the fix; scratchpad/repro_r38.py). Built a real
+report + recorded evidence, set items to a non-list in BOTH:
+  * cloth scene (unmeasured=1): no R38 schema objection — caught only incidentally
+    by R31-2 (unmeasured 1 != 0 null items);
+  * cache-free scene (measured zero, unmeasured=0): anchored=True and ZERO cache
+    objections — a malformed inventory certified. Unambiguous fail-open.
+
+FIX (tests/gate_check.py, certification mode, INDEPENDENT of the anchor so a
+report+evidence pair sharing the same malformed block is still rejected):
+  * items MUST be an explicit list ([] for a genuinely cache-free scene); a null /
+    {} / "" / missing items field is rejected (R38-1);
+  * the summary must be stated and correctly typed: measured a bool, unmeasured a
+    non-negative int — closes the gap where garbling them to null disabled the
+    R31-2/R32-2 agreement checks (R32-2 only fired when items was truthy);
+  * a per-item bytes count must be non-negative (a byte size is a count); null
+    stays a legitimate unread size.
+Honest empty / unknown / partial inventories (always an explicit list + typed
+summary, as the production report emits) are unaffected. Post-fix the repro is
+caught on every case (None/{}/""/missing, cloth + cache-free), anchored=True yet
+R38-1 fires — the schema gate is independent of the anchor.
+
+RELIABILITY NOTE (reviewer): the R37 pin (one authoritative enumeration in the
+win_acceptance child) is a test-harness device that could MASK a production
+enumeration regression. Added an UNPINNED end-to-end production CLI smoke on the
+REAL installed build (no pin, no instrumentation): confirms the production cache
+block has the certified shape AND self-anchors to an independently-called
+cache_usage_evidence() through the natural double enumeration on a stable scene.
+
+ALSO FIXED (found while adding regressions): the R32-2 win_acceptance installed
+repro wrote `_rep['cache_disk_usage']=...` where `_rep` is the report MODULE, so
+the assignment raised TypeError and the child crashed BEFORE writing any report;
+the gate rejected the EMPTY report, so the check passed WITHOUT exercising the
+null-unmeasured path (a vacuous test). Switched to the `_d = _j.loads(out)`
+convention so it genuinely exercises the gate.
+
+REGRESSIONS. gate_selfcheck +9 (128 -> 137; suite total 873 -> 882): report-only
+non-list (evidence honest, anchor DISAGREES) rejected; report+evidence both
+non-list (anchor MATCHES) still rejected by the schema gate; {} / "" / missing
+matched variants rejected; negative per-item bytes rejected; non-bool measured
+rejected; null unmeasured on an EMPTY items list (the R32-2 gap) rejected; honest
+explicit cache-free inventory accepted. win_acceptance 66 -> 69 (report nulls its
+items with evidence intact -> REJECTED, anchor disagrees; report AND evidence both
+null items -> anchor MATCHES yet REJECTED by the schema gate; UNPINNED production
+smoke). R17..R37 preserved.
+
+LOCAL 5.2.3: suite 882/0 GATE PASS (gate_selfcheck n=137); acceptance 69/69 GATE
+PASS (isolated rebuild+install), all R38-1 installed checks pass, UNPINNED smoke
+shape_ok=True anchor_ok=True, honest certify invoked=27 missing_ev=[] mismatch=[],
+real report cache_anchored True, honest unknown accepted. Mac four-version matrix
+NOT run (4.2.9/4.5.9/5.0.1 builds absent) — four-version coverage via Windows CI.
+
+RESULT — Windows CI run 46231918640 (headSha e7bec45 = fix 06de7b1 + push-trigger
+toggle; branch tip is the clean revert + this doc). GENUINELY PASS, verified in the
+downloaded log artifacts:
+  * 4× SUITE_DONE version=<4.2.9|4.5.9|5.0.1|5.2.3> passed=882 failed=0 total=882
+    expected=882 ok=yes, each with GROUP_COUNT gate_selfcheck_tests n=137;
+  * all 9 R38-1 gate cases PASS on every version (0 failing), no FAIL anywhere;
+  * ACCEPT_DONE version=5.2.3 passed=69 failed=0 total=69 expected=69 ok=yes
+    (69 PASS / 0 FAIL);
+  * R38-1 installed checks PASS: report-only null items -> REJECTED, anchor
+    DISAGREES (anchored False); report+evidence both null items -> anchor MATCHES
+    (anchored True) yet REJECTED by the schema gate (shape check independent of the
+    anchor); corrected R32-2 repro now REJECTED via the gate; UNPINNED production
+    smoke shape_ok=True anchor_ok=True;
+  * honest certify PASS (invoked=27 missing_ev=[] mismatch=[]); real report
+    cache_anchored True; honest unknown inventory still ACCEPTED; R37-1 checks pass;
+  * real-batch "ALL CHECKS PASSED (real subprocesses)"; 0 crash signatures; all
+    four jobs succeeded (every gate step exited 0 = GATE PASS, version-enforced).
+Independent review of commit 06de7b1 still required before certification is claimed
+restored. No merge, publication, or spending.
