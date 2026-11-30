@@ -94,6 +94,21 @@ CHECK_INTERNAL_ERROR = "This check could not run (internal error)"
 _UNSET = object()
 
 
+def _nonneg_int(x):
+    """True iff ``x`` is a REAL non-negative integer — not a bool, a float, a
+    numeric string, or None.
+
+    Byte counts and summary totals are COUNTS: a certified figure must be an
+    actual non-negative ``int``, never a value that merely COERCES to one via
+    ``int()``. The old ``int(known) != s`` / ``int(tot) != s`` comparisons
+    accepted ``0.9`` (→0), ``-0.2`` (→0) and ``"0"`` (→0), so a garbled or
+    fabricated subtotal/total that happened to round to the item sum certified
+    (R39-1). Callers in certification mode compare against this predicate and
+    then test equality WITHOUT coercion. (``bool`` is an ``int`` subclass, so it
+    is excluded explicitly.)"""
+    return isinstance(x, int) and not isinstance(x, bool) and x >= 0
+
+
 def _same_file(a, b):
     """True iff paths ``a`` and ``b`` denote the SAME real file — not merely a
     matching basename (R29-1). Identity is by inode (``os.path.samefile``) when
@@ -970,20 +985,64 @@ def valid_cli_scan(returncode, text, invoked_ids, returned_findings, expected_id
                         reasons.append("cache_disk_usage claims measured=False yet every "
                                        "one of its %d item(s) has a measured byte size "
                                        "(R31-2)" % (len(items),))
-                    known = cdu.get("known_subtotal_bytes")
-                    if known is not None and int(known) != s:
-                        reasons.append("cache_disk_usage known_subtotal_bytes=%r != "
-                                       "sum of measured items %d (R30-1)"
-                                       % (known, s))
-                    tot = cdu.get("total_bytes")
-                    if tot is not None:
+                    # R39-1: ``known_subtotal_bytes`` and ``total_bytes`` are byte
+                    # COUNTS. The earlier ``int(known) != s`` / ``int(tot) != s``
+                    # coerced a float (0.9 → 0), a numeric string ("0" → 0) or a
+                    # negative (-0.2 → 0) into a value that could match the item sum,
+                    # so a garbled/fabricated subtotal or total certified (and a
+                    # MISSING known_subtotal_bytes skipped its comparison entirely).
+                    # In certification mode require the EXACT type — a real
+                    # non-negative int — and compare WITHOUT coercion; a non-cert
+                    # caller keeps the lenient (outer try/except-guarded) comparison.
+                    known = cdu.get("known_subtotal_bytes", _UNSET)
+                    if require_cache_verified:
+                        # The production report always emits the measured subtotal as
+                        # an integer (0 for a cache-free scene — see report.py
+                        # _cache_usage_block), so this rejects only a malformed/absent
+                        # subtotal, never an honest one.
+                        if not _nonneg_int(known):
+                            reasons.append("cache_disk_usage known_subtotal_bytes is "
+                                           "not a non-negative integer "
+                                           "(known_subtotal_bytes=%r); a certified "
+                                           "inventory states the measured subtotal as "
+                                           "an integer (0 for a cache-free scene), "
+                                           "never null, missing, a float, a string, a "
+                                           "bool or a negative (R39-1)"
+                                           % (None if known is _UNSET else known,))
+                        elif known != s:
+                            reasons.append("cache_disk_usage known_subtotal_bytes=%r "
+                                           "!= sum of measured items %d (R30-1)"
+                                           % (known, s))
+                    else:
+                        _k = None if known is _UNSET else known
+                        if _k is not None and int(_k) != s:
+                            reasons.append("cache_disk_usage known_subtotal_bytes=%r "
+                                           "!= sum of measured items %d (R30-1)"
+                                           % (_k, s))
+                    tot = cdu.get("total_bytes", _UNSET)
+                    # R39-1: in certification mode total_bytes is EITHER a real
+                    # non-negative int (a VERIFIED COMPLETE figure) OR null (an honest
+                    # unknown) — never a float, numeric string, bool, negative or
+                    # missing value that coerces to the item sum.
+                    if require_cache_verified and not (tot is None or _nonneg_int(tot)):
+                        reasons.append("cache_disk_usage total_bytes is neither a "
+                                       "non-negative integer nor null (total_bytes=%r); "
+                                       "a certified total is a measured integer (0 for "
+                                       "a cache-free scene) or null for a genuinely "
+                                       "unknown size, never a float, string, bool, "
+                                       "negative or missing value (R39-1)"
+                                       % (None if tot is _UNSET else tot,))
+                    elif tot is not _UNSET and tot is not None:
                         # A NON-NULL total_bytes claims a VERIFIED COMPLETE figure.
-                        # It must add up, nothing may have gone unmeasured behind it,
-                        # and (in certification mode) it must carry the measured=True
-                        # attestation — so a populated-but-unmeasured scan can never
-                        # launder an unknown size into a confident number or a
-                        # verified ZERO (R30-1 / R28-2).
-                        if int(tot) != s:
+                        # It must add up (compared without coercion in cert mode,
+                        # where the type is already validated), nothing may have gone
+                        # unmeasured behind it, and (in certification mode) it must
+                        # carry the measured=True attestation — so a populated-but-
+                        # unmeasured scan can never launder an unknown size into a
+                        # confident number or a verified ZERO (R30-1 / R28-2).
+                        _tot_sum_bad = (tot != s) if require_cache_verified \
+                            else (int(tot) != s)
+                        if _tot_sum_bad:
                             reasons.append("cache_disk_usage total_bytes=%r != sum of "
                                            "items %d (R28-2)" % (tot, s))
                         if unmeasured:
@@ -996,9 +1055,11 @@ def valid_cli_scan(returncode, text, invoked_ids, returned_findings, expected_id
                                            "(measured=%r) — an unverified figure "
                                            "cannot certify (R30-1)" % (tot, measured))
                     elif require_cache_verified and measured is True:
-                        # Null total WITH a measured=True claim is self-contradictory:
-                        # a fully-measured cache set has a real total (0 for a
-                        # genuinely cache-free scene), not a null.
+                        # Null (or absent) total WITH a measured=True claim is self-
+                        # contradictory: a fully-measured cache set has a real total
+                        # (0 for a genuinely cache-free scene), not a null. (A missing
+                        # total_bytes is already rejected by the R39-1 type gate above;
+                        # this keeps the explicit-null message for measured=True.)
                         reasons.append("cache_disk_usage claims measured=True yet "
                                        "reports total_bytes=null (R30-1)")
                     # A null total with measured not True is an HONEST unknown ("some

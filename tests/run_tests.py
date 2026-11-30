@@ -6237,6 +6237,75 @@ def gate_selfcheck_tests():
     res.append(("gate_check R38-1: an honest explicit cache-free inventory (items [], measured True, unmeasured 0) is ACCEPTED",
                 _cert(rC9, eC9, mC9, _prov, require_cache_verified=True,
                       cache_evidence=dict(_CACHE_OK)) is True, "accepted", "accepted"))
+
+    # ---- R39-1: a cache inventory whose summary TOTALS are not REAL non-negative
+    # integers (a float, a numeric string, a bool, a negative, or a MISSING
+    # known_subtotal_bytes) must be REJECTED by the SCHEMA gate — even when the SAME
+    # malformed numerics are present in the recorded evidence so the R36-1 anchor
+    # MATCHES. The gate once compared ``int(tot) != s`` / ``int(known) != s``, so 0.9,
+    # -0.2 and "0" all coerced to a matching 0 and certified (and a missing
+    # known_subtotal_bytes skipped its comparison). Reproduced on real Blender 5.2.3
+    # before the fix. Each matched-evidence case proves the numeric type gate is
+    # independent of the anchor; the report-only case proves the anchor also fires;
+    # the honest nonzero-measured and honest-partial cases prove no false rejection.
+    for _fld, _val, _desc in (
+            ("total_bytes", 0.9, "a float total_bytes (0.9)"),
+            ("total_bytes", -0.2, "a negative float total_bytes (-0.2)"),
+            ("total_bytes", "0", "a string total_bytes ('0')"),
+            ("total_bytes", True, "a bool total_bytes (True)"),
+            ("known_subtotal_bytes", "0", "a string known_subtotal_bytes ('0')"),
+            ("known_subtotal_bytes", 0.9, "a float known_subtotal_bytes (0.9)"),
+            ("known_subtotal_bytes", True, "a bool known_subtotal_bytes (True)"),
+            ("known_subtotal_bytes", "__MISSING__", "a missing known_subtotal_bytes")):
+        rDx, eDx, mDx = _rep_full({1, 7, 8})
+        rDx["blender"], rDx["file"] = EXP_BL, good_file
+        _blk = {"enumerated": True, "measured": True, "total_bytes": 0,
+                "known_subtotal_bytes": 0, "unmeasured": 0, "items": []}
+        if _val == "__MISSING__":
+            _blk.pop(_fld, None)
+        else:
+            _blk[_fld] = _val
+        rDx["cache_disk_usage"] = dict(_blk)
+        _vd = _vrd(rDx, eDx, mDx, _prov, dict(_blk))  # SAME malformed evidence
+        res.append(("gate_check R39-1: %s (matched in evidence, anchor MATCHES) is REJECTED by the schema gate" % _desc,
+                    (not _vd.ok) and any("R39-1" in r for r in _vd.reasons)
+                    and _vd.info.get("cache_anchored") is True, "rejected", "rejected"))
+    # report-only: a float total in the report while the evidence stays an honest
+    # integer -> REJECTED by R39-1 AND the anchor DISAGREES (report != evidence).
+    rD9, eD9, mD9 = _rep_full({1, 7, 8})
+    rD9["blender"], rD9["file"] = EXP_BL, good_file
+    rD9["cache_disk_usage"] = {"enumerated": True, "measured": True,
+                               "total_bytes": 0.9, "known_subtotal_bytes": 0,
+                               "unmeasured": 0, "items": []}
+    _vd9 = _vrd(rD9, eD9, mD9, _prov, dict(_CACHE_OK))  # honest integer evidence
+    res.append(("gate_check R39-1: a report-only float total (evidence honest int) is REJECTED and the anchor disagrees",
+                (not _vd9.ok) and any("R39-1" in r for r in _vd9.reasons)
+                and _vd9.info.get("cache_anchored") is False, "rejected", "rejected"))
+    # HONEST POSITIVE: a NONEMPTY fully-measured inventory with real integer totals
+    # (total_bytes 168, known 168, one item 168 bytes) -> ACCEPTED (the strict int
+    # gate accepts honest nonzero integers, not only the cache-free zero).
+    rD10, eD10, mD10 = _rep_full({1, 7, 8})
+    rD10["blender"], rD10["file"] = EXP_BL, good_file
+    _ne_blk = {"enumerated": True, "measured": True, "total_bytes": 168,
+               "known_subtotal_bytes": 168, "unmeasured": 0,
+               "items": [{"object": "Grid", "system": "Cloth", "bytes": 168}]}
+    rD10["cache_disk_usage"] = dict(_ne_blk)
+    res.append(("gate_check R39-1: an honest NONEMPTY measured inventory (integer total 168) is ACCEPTED",
+                _cert(rD10, eD10, mD10, _prov, require_cache_verified=True,
+                      cache_evidence=dict(_ne_blk)) is True, "accepted", "accepted"))
+    # HONEST PARTIAL: a null total with measured False and a real integer
+    # known_subtotal (100) over a measured + an unmeasured item -> ACCEPTED (the
+    # strict known_subtotal_bytes int requirement never rejects the honest partial).
+    rD11, eD11, mD11 = _rep_full({1, 7, 8})
+    rD11["blender"], rD11["file"] = EXP_BL, good_file
+    _pt_blk = {"enumerated": True, "measured": False, "total_bytes": None,
+               "known_subtotal_bytes": 100, "unmeasured": 1,
+               "items": [{"object": "A", "system": "Cloth", "bytes": 100},
+                         {"object": "B", "system": "Cloth", "bytes": None}]}
+    rD11["cache_disk_usage"] = dict(_pt_blk)
+    res.append(("gate_check R39-1: an honest partial inventory (null total, integer known subtotal 100) is ACCEPTED",
+                _cert(rD11, eD11, mD11, _prov, require_cache_verified=True,
+                      cache_evidence=dict(_pt_blk)) is True, "accepted", "accepted"))
     return res
 
 
@@ -6277,9 +6346,9 @@ EXPECTED_GROUP_COUNTS = {
     "hash_edge2_tests": 30,
     "hash_fluid_tests": 93,
     "hash_gn_tests": 75,
-    "gate_selfcheck_tests": 137,
+    "gate_selfcheck_tests": 148,
     "couldnt_verify_tests": 7,
-}  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 882
+}  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 893
 
 
 def main():

@@ -15,6 +15,7 @@ temp dir.
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -95,7 +96,18 @@ results = []  # (name, ok, detail)
 # installed repro was also corrected to actually exercise the gate — it previously
 # crashed the child via a module-subscript typo and passed on the empty report — but
 # that fixes an existing check, it does not add one.)
-EXPECTED_ACCEPT_CHECKS = 69
+# R39 adds: (a) FOUR R39-1 checks — a report+evidence pair both carrying a malformed
+# summary total (a float total_bytes 0.9 / -0.2, a string known_subtotal_bytes "0",
+# a missing known_subtotal_bytes), anchor MATCHING, is still REJECTED by the schema
+# gate (the gate once compared int(tot)/int(known), coercing these to a matching 0);
+# (b) THREE R39-2 self-tests of the hardened _tamper helper — a crashed child and an
+# unrelated rejection each FAIL a targeted negative test, while a correctly-targeted
+# tamper PASSES; (c) ONE nonempty-disk-backed-cache smoke strengthening the R39 NOTE
+# (the production sizer measures real .bphys bytes, two independent reads agree on the
+# nonzero figure, a float tamper breaks the anchor) -> 77. (Every prior _tamper call
+# is now also asserted to reject FOR ITS INTENDED RULE, not merely to reject — that
+# hardens existing checks, it does not add any.)
+EXPECTED_ACCEPT_CHECKS = 77
 
 # R22-1: the saved cloth fixture structurally guarantees these registered checks
 # EXECUTE (reach a non-N/A verdict), so a scan that ran fewer (e.g. engine.run_all
@@ -511,13 +523,79 @@ def main():
           not v_mi.ok, "missing_ev=%s -> %s"
           % (v_mi.info.get("evidence_missing"), "; ".join(v_mi.reasons)))
 
-    # Honest evidence, but one report field is tampered — each must be REJECTED.
-    def _tamper(post, info_key, label):
+    # Honest evidence, but one report field is tampered — each must be REJECTED
+    # FOR THE INTENDED REASON (R39-2).
+    #
+    # The old body was ``check(label, not v_.ok, ...)``: ANY rejection satisfied a
+    # targeted negative test, so a crashed child (empty/unparseable report), a
+    # missing report, or an UNRELATED gate rule all counted as success — the exact
+    # failure class that let the broken R32-2 test pass after its child crashed
+    # before writing a report. This hardened helper additionally proves, for every
+    # targeted negative test:
+    #   (1) the child COMPLETED and wrote a PARSEABLE JSON report — ``out`` is
+    #       non-empty and ``json.loads`` succeeds — so a crash cannot pass;
+    #   (2) the INTENDED gate rule fired — the ``Rnn-n`` id the label already ends
+    #       in appears verbatim in the rejection reasons. A no-op tamper would
+    #       CERTIFY (``v_.ok`` True) and fail here; an UNRELATED rejection carries a
+    #       different id and fails here. (The gate may ALSO cite other true reasons,
+    #       e.g. the R36-1 anchor when a cache tamper diverges from the evidence;
+    #       requiring the intended id among them is what makes the test specific.)
+    # ``_discriminates`` below proves on this very build that a crashed child and an
+    # unrelated rejection both FAIL this helper's acceptance condition.
+    def _tamper_outcome(post, label):
+        """Run one post-scan tamper; return (ok_for_right_reason, detail)."""
+        expect = (re.findall(r"R\d+-\d+", label) or [None])[-1]
         rc_, decl_, raw_, out_, inv_ = cli_json_child(
             instrumented_expr(post=post), open_blend=blend)
+        # ``raw_`` is the child's REPORT text (``out_`` is its stderr): a child that
+        # COMPLETED and wrote a parseable JSON report yields a non-empty, loadable
+        # ``raw_``; a crashed child leaves it empty/garbage.
+        try:
+            _parsed = json.loads(raw_) if (raw_ and raw_.strip()) else None
+        except Exception:
+            _parsed = None
         v_ = _certify(rc_, decl_, raw_, out_, inv_)
-        check(label, not v_.ok, "%s=%s -> %s"
-              % (info_key, v_.info.get(info_key), "; ".join(v_.reasons)))
+        hit = (expect is not None) and any(expect in r for r in v_.reasons)
+        ok = (_parsed is not None) and (not v_.ok) and hit
+        detail = ("parsed=%s %s_in_reasons=%s -> %s"
+                  % (_parsed is not None, expect, hit, "; ".join(v_.reasons)))
+        return ok, detail
+
+    def _tamper(post, info_key, label):
+        ok, detail = _tamper_outcome(post, label)
+        check(label, ok, detail)
+
+    # R39-2 DISCRIMINATING self-tests of the hardened helper, on THIS build: prove
+    # that the two vacuous-pass classes the old ``not v_.ok`` helper admitted now
+    # FAIL the targeted test, and that a correctly-targeted tamper still PASSES.
+    #  (a) a child that CRASHES before writing its report (the broken-R32-2 class):
+    #      no parseable report -> the targeted test must FAIL (ok is False), even
+    #      though the gate does "reject" the resulting empty report.
+    _crash_ok, _crash_det = _tamper_outcome(
+        "raise RuntimeError('boom before the report is written')\n",
+        "self-test: a crashed child must FAIL a targeted test (R26-1)")
+    check("R39-2: a child that CRASHES before writing a report does NOT satisfy a "
+          "targeted negative test (hardened _tamper rejects the vacuous pass)",
+          _crash_ok is False, _crash_det)
+    #  (b) an UNRELATED rejection: tamper the Blender version (trips R28-2) but target
+    #      an unrelated rule (R31-2). The report is parseable and rejected, yet the
+    #      intended rule did not fire -> the targeted test must FAIL (ok is False).
+    _unrel_ok, _unrel_det = _tamper_outcome(
+        "import json as _j\n_d = _j.loads(out)\n"
+        "_d['blender'] = '9.9.9'\nout = _j.dumps(_d)\n",
+        "self-test: an unrelated rejection must FAIL a targeted (R31-2) test")
+    check("R39-2: an UNRELATED gate rejection (R28-2 fired, R31-2 targeted) does NOT "
+          "satisfy the targeted test (hardened _tamper requires the INTENDED rule)",
+          _unrel_ok is False, _unrel_det)
+    #  (c) positive control: the SAME version tamper, correctly targeted at R28-2,
+    #      PASSES — the helper accepts a real, intended, parseable-report rejection.
+    _ctl_ok, _ctl_det = _tamper_outcome(
+        "import json as _j\n_d = _j.loads(out)\n"
+        "_d['blender'] = '9.9.9'\nout = _j.dumps(_d)\n",
+        "self-test: a correctly-targeted tamper must PASS (R28-2)")
+    check("R39-2: a correctly-targeted, parseable-report rejection PASSES the "
+          "hardened helper (positive control, R28-2)",
+          _ctl_ok is True, _ctl_det)
 
     _tamper(OVERALL_LIE, "overall_expected",
             "CLI child whose report lies overall=PASS (real WARNING) is REJECTED (R26-1)")
@@ -864,6 +942,40 @@ def main():
           and v_nm.info.get("cache_anchored") is True,
           "ok=%s anchored=%s -> %s"
           % (v_nm.ok, v_nm.info.get("cache_anchored"), "; ".join(v_nm.reasons)))
+
+    # R39-1 on the REAL INSTALLED build: a cache inventory whose summary TOTALS are
+    # not real non-negative integers (a float, a numeric string, a negative, or a
+    # missing known_subtotal_bytes) must be REJECTED by the SCHEMA gate, even when
+    # the SAME malformed numerics are present in the recorded evidence so the R36-1
+    # anchor MATCHES. The gate once compared ``int(tot) != s`` / ``int(known) != s``,
+    # so 0.9, -0.2 and "0" all coerced to a matching 0 and certified. Each case below
+    # tampers BOTH the report and the child's recorded evidence identically (anchor
+    # MATCHES, cache_anchored True) and asserts the R39-1 schema rule still fires —
+    # proving the numeric type gate is independent of the anchor.
+    for _mut, _desc in (
+            ("_d['cache_disk_usage']['total_bytes'] = 0.9\n"
+             "_cache_ev = dict(_cache_ev)\n_cache_ev['total_bytes'] = 0.9\n",
+             "a float total_bytes (0.9)"),
+            ("_d['cache_disk_usage']['total_bytes'] = -0.2\n"
+             "_cache_ev = dict(_cache_ev)\n_cache_ev['total_bytes'] = -0.2\n",
+             "a negative float total_bytes (-0.2)"),
+            ("_d['cache_disk_usage']['known_subtotal_bytes'] = '0'\n"
+             "_cache_ev = dict(_cache_ev)\n_cache_ev['known_subtotal_bytes'] = '0'\n",
+             "a string known_subtotal_bytes ('0')"),
+            ("del _d['cache_disk_usage']['known_subtotal_bytes']\n"
+             "_cache_ev = dict(_cache_ev)\n_cache_ev.pop('known_subtotal_bytes', None)\n",
+             "a missing known_subtotal_bytes")):
+        _post39 = ("import json as _j\n_d = _j.loads(out)\n" + _mut
+                   + "out = _j.dumps(_d)\n")
+        rc_39, decl_39, raw_39, out_39, inv_39 = cli_json_child(
+            instrumented_expr(post=_post39), open_blend=blend)
+        v_39 = _certify(rc_39, decl_39, raw_39, out_39, inv_39)
+        check("CLI child whose report AND recorded evidence both carry %s (anchor "
+              "MATCHES) is still REJECTED by the schema gate (R39-1)" % _desc,
+              (not v_39.ok) and any("R39-1" in r for r in v_39.reasons)
+              and v_39.info.get("cache_anchored") is True,
+              "ok=%s anchored=%s -> %s"
+              % (v_39.ok, v_39.info.get("cache_anchored"), "; ".join(v_39.reasons)))
 
     # R31-1 repro on the REAL INSTALLED build: the cache_inspect size helpers must
     # propagate a per-file measurement failure as unknown (None), never a silently
@@ -1314,6 +1426,73 @@ def main():
           "non-negative int) AND self-anchors to a fresh independent evidence "
           "enumeration (R38-1 / R37 reliability NOTE)",
           _smoke_ok, _smoke_detail)
+
+    # R39 NOTE (reviewer): the unpinned smoke above runs on a cache-FREE scene, so
+    # the report and evidence inventories it compares are both EMPTY — two empty
+    # inventories agree trivially, which would not catch a production SIZING or
+    # ENUMERATION regression. Strengthen it with a KNOWN NONEMPTY disk-backed cache.
+    #
+    # Blender will not persist a point-cache bake to disk in ``blender -b`` (the bake
+    # op reports success but writes no .bphys files, and a live point-cache datablock
+    # unbinds from on-disk files across save/reopen) — verified on 5.2.3 — so a live
+    # double read cannot be driven headless on a nonempty cache. Instead this drives
+    # the PRODUCTION sizing + build path over REAL planted .bphys files and performs
+    # TWO INDEPENDENT production sizer reads of the same on-disk state — the same
+    # independent-double-read property the report/evidence anchor relies on, but now
+    # on a NONEMPTY (168-byte) inventory: the two reads must agree on the nonzero
+    # figure, the production builder must turn it into a nonempty MEASURED block, and
+    # a float tamper (this round's R39-1 class) must BREAK the anchor — proving the
+    # nonempty agreement is discriminating, not trivially-equal-because-empty.
+    try:
+        _ci_ne = _il.import_module(MOD + ".cache_inspect")
+        _rep_ne = _il.import_module(MOD + ".report")
+        _ne_dir = tempfile.mkdtemp(prefix="acc_ne_cache_")
+        _blend_cache = os.path.join(_ne_dir, "blendcache_sim")
+        os.makedirs(_blend_cache)
+        _body = (b"BPHYSICS" + (2).to_bytes(4, "little")
+                 + (9).to_bytes(4, "little") + (1).to_bytes(4, "little")
+                 + b"\x11" * 64)
+        _prefix, _index, _frames = "ABCD1234", 0, (1, 2)
+        for _fr in _frames:
+            with open(os.path.join(_blend_cache,
+                                   "%s_%06d_%02d.bphys" % (_prefix, _fr, _index)),
+                      "wb") as _fh:
+                _fh.write(_body)
+        _expect_bytes = len(_body) * len(_frames)
+        # Two INDEPENDENT production sizer reads of the same on-disk cache.
+        _read1 = _ci_ne._point_cache_bytes(_blend_cache, _prefix, _index, set(_frames))
+        _read2 = _ci_ne._point_cache_bytes(_blend_cache, _prefix, _index, set(_frames))
+        _dir1 = _ci_ne._dir_size(_blend_cache)
+        _e1 = _ci_ne.CacheEntry("Grid", "Cloth", "point"); _e1.disk_bytes = _read1
+        _e2 = _ci_ne.CacheEntry("Grid", "Cloth", "point"); _e2.disk_bytes = _read2
+        _blk1 = _rep_ne._cache_usage_block([_e1], True)
+        _blk2 = _rep_ne._cache_usage_block([_e2], True)
+        _measured_nonzero = (_blk1.get("measured") is True
+                             and _blk1.get("total_bytes") == _expect_bytes
+                             and _expect_bytes > 0
+                             and len(_blk1.get("items") or []) == 1
+                             and _blk1["items"][0].get("bytes") == _expect_bytes)
+        _reads_agree = (_read1 == _read2 == _dir1 == _expect_bytes)
+        _anchor_nonempty = (gate_check._norm_cache(_blk1)
+                            == gate_check._norm_cache(_blk2))
+        _blk_tam = json.loads(json.dumps(_blk1))
+        _blk_tam["total_bytes"] = float(_expect_bytes) + 0.5
+        _tam_breaks = (gate_check._norm_cache(_blk_tam)
+                       != gate_check._norm_cache(_blk1))
+        _ne_ok = bool(_measured_nonzero and _reads_agree and _anchor_nonempty
+                      and _tam_breaks)
+        _ne_detail = ("reads=%r/%r dir=%r expect=%r measured_nonzero=%s "
+                      "agree=%s anchor=%s tam_breaks=%s"
+                      % (_read1, _read2, _dir1, _expect_bytes, _measured_nonzero,
+                         _reads_agree, _anchor_nonempty, _tam_breaks))
+    except Exception as _exc_ne:
+        _ne_ok = False
+        _ne_detail = "nonempty-cache smoke raised: %r" % (_exc_ne,)
+    check("NONEMPTY disk-backed cache: the production sizer measures real .bphys "
+          "files to the exact byte total, two independent reads AGREE on that "
+          "nonzero figure, the builder emits a measured block, and a float tamper "
+          "breaks the anchor (R39 NOTE — not two trivially-empty inventories)",
+          _ne_ok, _ne_detail)
 
     _finish()
 
