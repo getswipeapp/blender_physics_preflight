@@ -1985,6 +1985,100 @@ restored. No merge, publication, or spending.
 
 
 ================================================================================
+ROUND 40 — OTHER REPORT FIELDS STILL COERCE TYPES; NEGATIVE TEST NOT PROVEN COMPLETE (commit 90fb3bf)
+================================================================================
+
+BLOCKER R40-1 (reviewer, on commit 349cc0f). R39 closed the cache-TOTAL coercion,
+but the SAME class survived in other report fields. gate_check compared schema
+with `schema != 1` (True == 1, so JSON `true` passed), summed the summary with
+`int(v)` and defaulted a MISSING bucket to 0 (`rep_summary.get(k, 0)`), and
+compared check ids by Python set membership (hash(True) == hash(1), so `"id":
+true` stood in for integer id 1 in both the set comparison AND the per-id
+status/findings lookups).
+
+REPRO (real Blender 5.2.3, before the fix; scratchpad/repro_r40.py). A genuine
+instrumented CLI-child scan of a cloth fixture produced an honest 27-check report
++ recorded evidence that certified in full certification mode (invocation, exact
+findings, verdicts, metadata, provenance, cache anchor). Then, one field at a time
+with evidence preserved: schema=true, a check id=true, a DROPPED zero-valued FAIL
+bucket, a float WARNING count (2.0) and a string WARNING count ("2") — EACH still
+certified, anchored=True. Unambiguous fail-open, exactly as described.
+
+FIX (tests/gate_check.py; certification path, INDEPENDENT of the cache anchor):
+  * schema must be the ACTUAL integer 1 — `isinstance(int) and not bool and == 1`
+    — so `true`/"1"/1.0 are rejected.
+  * every check id must be a real int (bool excluded) — a non-int/bool id is
+    rejected outright, so `true` can no longer impersonate id 1.
+  * the summary must carry EXACTLY the five buckets (FAIL/WARNING/UNKNOWN/PASS/NOT
+    APPLICABLE), each a real non-negative int (bool/float/string excluded),
+    compared to the findings-derived counts WITHOUT coercion; a dropped bucket is
+    no longer defaulted to 0. valid_cli_report's non-N/A integrity sum is likewise
+    de-coerced.
+  Honest zero/nonzero reports still certify (the production report always emits
+  schema 1, integer ids and five integer buckets).
+
+AFTER THE FIX (same repro): the honest report still certifies; schema=true, id=true,
+dropped bucket, float count and string count are ALL rejected for R40-1, each with
+anchored=True (independent of the anchor).
+
+REGRESSIONS. +11 gate_selfcheck (148 -> 159; grand total 893 -> 904): schema
+true/"1"/1.0 rejected; check id true/"1"/1.0 rejected; a dropped zero bucket
+rejected; a float, numeric-string and bool (False == 0) summary count EQUAL by
+coercion to the honest value rejected; an honest schema=1/int-ids/five-int-buckets
+report ACCEPTED. +4 R40-1 installed-build tampers in win_acceptance (schema=true,
+id=true, float summary count, dropped zero bucket).
+
+BLOCKER R40-2 (reviewer, on commit 349cc0f). The R39 _tamper_outcome required only
+(parseable report + intended rule in reasons). A report broken in an UNRELATED way
+could therefore satisfy a targeted test vacuously: a child whose report has
+checks=[] AND blender="9.9.9", targeting R28-2, is rejected and the gate DOES cite
+R28-2 — but R28-2 is not what single-handedly disqualified the (0-check) report.
+
+FIX (certification/ci/win_acceptance.py). The hardened helper now requires every
+targeted negative test to prove: (1) the child completed and wrote a parseable
+report; (2) a valid process outcome with no crash signature; (3) a COMPLETE,
+otherwise-valid report — tool marker, a checks array of EXACTLY 27 dicts spanning
+the registry, a summary dict; (4) all 27 invocation/findings evidence present
+(none of the _tamper POSTs targets that evidence — the invoked-subset,
+status-swap and dropped-findings classes are proven by their own direct checks);
+(5) the intended rule among the rejection reasons. Because the honest baseline of
+the same scan certifies, a complete + evidence-complete report rejected citing the
+intended rule proves the mutation occurred and that rule is responsible. +1 R40-2
+discriminating self-test (checks=[] + blender=9.9.9 targeting R28-2 must FAIL, even
+though the gate cites R28-2). Acceptance 77 -> 82.
+
+NOTE (reviewer). The nonempty-cache smoke (168-byte planted .bphys files, two
+independent production-sizer reads, float-tamper anchor break) is a useful
+COMPONENT test but does NOT replace a live, nonempty Blender cache-enumeration
+test. COVERAGE LIMITATION (documented, unchanged from R39): a live point-cache
+bake does not persist to disk in `blender -b` on 5.2.3 (the bake op reports
+success but writes no .bphys; a live point-cache datablock unbinds from on-disk
+files across save/reopen), so a live nonempty double-read cannot be driven
+headless. What the component test does NOT cover: the enumerate_caches binding of a
+LIVE datablock to its on-disk files. A stronger end-to-end test would need a
+.blend fixture shipped with a real baked disk cache.
+
+LOCAL. 5.2.3 suite 904 passed / 0 failed (gate_selfcheck n=159, INVENTORY
+total=904, SUITE_DONE expected=904 ok=yes). win_acceptance on the rebuilt+installed
+extension 82/82 (ACCEPT_DONE expected=82 ok=yes). The local four-version Mac matrix
+could NOT run this round (4.2.9/4.5.9/5.0.1 builds absent; only 5.2.3). Four-version
+coverage comes from Windows CI.
+
+RESULT: verified on Windows CI run 46461931463 (headSha 0d11edd = commit
+90fb3bf plus a reverted push-trigger toggle; branch tip 892344c is the clean
+revert, functionally identical), confirmed by DOWNLOADING the log artifacts, not
+job status. All four jobs — 4.2.9 / 4.5.9 / 5.0.1 / 5.2.3 — SUITE_DONE 904 passed /
+0 failed, expected=904 ok=yes, gate_selfcheck n=159, INVENTORY total=904. On 5.2.3:
+ACCEPT_DONE 82/82 expected=82 ok=yes; the four R40-1 installed tampers REJECTED; the
+R40-2 discriminating self-test (checks=[] + blender=9.9.9 targeting R28-2) FAILS the
+targeted test while the gate still cites R28-2; the three R39-2 self-tests pass;
+honest certify invoked=27 missing_ev=[]; the NONEMPTY and UNPINNED cache smokes pass;
+real-batch ALL CHECKS PASSED (real subprocesses); zero genuine crash/FAIL signatures.
+
+Independent review of commit 90fb3bf still required before certification is claimed
+restored. No merge, publication, or spending.
+
+================================================================================
 ROUND 39 — INVALID CACHE TOTALS CERTIFY; NEGATIVE TESTS PASS VACUOUSLY (commit 349cc0f)
 ================================================================================
 
