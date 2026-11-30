@@ -107,7 +107,17 @@ results = []  # (name, ok, detail)
 # nonzero figure, a float tamper breaks the anchor) -> 77. (Every prior _tamper call
 # is now also asserted to reject FOR ITS INTENDED RULE, not merely to reject — that
 # hardens existing checks, it does not add any.)
-EXPECTED_ACCEPT_CHECKS = 77
+# R40 adds: (a) FOUR R40-1 checks — report fields OTHER than the cache totals are also
+# COUNTS/IDENTIFIERS that must be exact types: a schema=true (True == 1), a check
+# id=true (hash(True) == hash(1), impersonating id 1), a float summary count, and a
+# DROPPED zero-valued summary bucket (defaulted to 0) are each REJECTED for R40-1; and
+# (b) ONE R40-2 discriminating self-test — a child whose report has checks=[] AND
+# blender="9.9.9", targeting R28-2, does NOT satisfy the targeted test even though the
+# gate correctly cites R28-2, because the hardened _tamper now requires a COMPLETE,
+# otherwise-valid report (27 checks) + complete invocation/findings evidence, not merely
+# a parseable one -> 82. (The _tamper helper itself was hardened for R40-2; that
+# strengthens every existing _tamper call, it does not add any.)
+EXPECTED_ACCEPT_CHECKS = 82
 
 # R22-1: the saved cloth fixture structurally guarantees these registered checks
 # EXECUTE (reach a non-N/A verdict), so a scan that ran fewer (e.g. engine.run_all
@@ -540,25 +550,74 @@ def main():
     #       different id and fails here. (The gate may ALSO cite other true reasons,
     #       e.g. the R36-1 anchor when a cache tamper diverges from the evidence;
     #       requiring the intended id among them is what makes the test specific.)
-    # ``_discriminates`` below proves on this very build that a crashed child and an
-    # unrelated rejection both FAIL this helper's acceptance condition.
+    # The self-tests below prove on this very build that a crashed child, an
+    # unrelated rejection, AND a report broken in an unrelated way (R40-2) all FAIL
+    # this helper's acceptance condition.
+    #
+    # R40-2: requiring only (parseable + intended rule in reasons) still let a report
+    # broken in an UNRELATED way pass a targeted test — e.g. a child whose report has
+    # checks=[] AND blender="9.9.9", targeting R28-2: the gate correctly cites R28-2
+    # (the version lie), but the report is NOT a complete, otherwise-valid scan (it
+    # has zero checks), so R28-2 is not the thing that would single-handedly have
+    # caused the rejection. The hardened helper now additionally proves the negative
+    # test is COMPLETE:
+    #   (1) the child COMPLETED and wrote a PARSEABLE JSON report;
+    #   (2) a VALID process outcome — the real exit is an accepted verdict and the
+    #       child left no crash signature;
+    #   (3) a COMPLETE, otherwise-valid report — tool marker, a checks array of
+    #       EXACTLY 27 dicts whose ids are the full registry, and a summary dict — so
+    #       a report broken elsewhere (checks=[]) cannot vacuously satisfy a targeted
+    #       test (R40-2);
+    #   (4) ALL 27 invocation/findings evidence present — none of the _tamper POSTs
+    #       targets the invocation/findings evidence (those classes are proven by
+    #       their OWN direct checks: v_rd invoked-subset, v_su status-swap, v_mi
+    #       dropped-findings), so a tamper cannot pass while also crippling the
+    #       recorded scan;
+    #   (5) the INTENDED gate rule fired — the Rnn-n id the label ends in appears in
+    #       the rejection reasons. Because the honest baseline of this same scan
+    #       CERTIFIES (v_ok), a COMPLETE + evidence-COMPLETE report that is rejected
+    #       citing the intended rule proves the mutation occurred and that rule is
+    #       what is responsible. (The gate may ALSO cite a cascade reason, e.g. the
+    #       R36-1 anchor on a cache tamper; requiring the intended id among them is
+    #       what makes the test specific.)
     def _tamper_outcome(post, label):
         """Run one post-scan tamper; return (ok_for_right_reason, detail)."""
         expect = (re.findall(r"R\d+-\d+", label) or [None])[-1]
         rc_, decl_, raw_, out_, inv_ = cli_json_child(
             instrumented_expr(post=post), open_blend=blend)
-        # ``raw_`` is the child's REPORT text (``out_`` is its stderr): a child that
-        # COMPLETED and wrote a parseable JSON report yields a non-empty, loadable
-        # ``raw_``; a crashed child leaves it empty/garbage.
+        # (1) ``raw_`` is the child's REPORT text (``out_`` is its stderr): a child
+        # that COMPLETED and wrote a parseable JSON report yields a non-empty,
+        # loadable ``raw_``; a crashed child leaves it empty/garbage.
         try:
             _parsed = json.loads(raw_) if (raw_ and raw_.strip()) else None
         except Exception:
             _parsed = None
+        # (2) valid process outcome, no crash.
+        _no_crash = (rc_ in (0, 1, 2)
+                     and not any(sig in (out_ or "")
+                                 for sig in gate_check.CRASH_SIGNATURES))
+        # (3) complete, otherwise-valid report: 27 checks spanning the registry + a
+        # summary dict. checks=[] (the R40-2 discriminating case) fails here.
+        _chk = _parsed.get("checks") if isinstance(_parsed, dict) else None
+        _ids = ({c.get("id") for c in _chk if isinstance(c, dict)}
+                if isinstance(_chk, list) else set())
+        _report_complete = (isinstance(_parsed, dict)
+                            and _parsed.get("tool") == "failsafe"
+                            and isinstance(_chk, list) and len(_chk) == 27
+                            and _ids == set(registry_ids)
+                            and isinstance(_parsed.get("summary"), dict))
+        # (4) all 27 invocation/findings evidence present.
+        _ev_ids = set((inv_ or {}).get("invoked", []))
+        _find_ids = {int(k) for k in (inv_ or {}).get("findings", {})}
+        _evidence_complete = (_ev_ids == set(registry_ids)
+                              and _find_ids == set(registry_ids))
         v_ = _certify(rc_, decl_, raw_, out_, inv_)
         hit = (expect is not None) and any(expect in r for r in v_.reasons)
-        ok = (_parsed is not None) and (not v_.ok) and hit
-        detail = ("parsed=%s %s_in_reasons=%s -> %s"
-                  % (_parsed is not None, expect, hit, "; ".join(v_.reasons)))
+        ok = (_parsed is not None and _no_crash and _report_complete
+              and _evidence_complete and (not v_.ok) and hit)
+        detail = ("complete=%s no_crash=%s evid=%s parsed=%s %s_in_reasons=%s -> %s"
+                  % (_report_complete, _no_crash, _evidence_complete,
+                     _parsed is not None, expect, hit, "; ".join(v_.reasons)))
         return ok, detail
 
     def _tamper(post, info_key, label):
@@ -596,6 +655,25 @@ def main():
     check("R39-2: a correctly-targeted, parseable-report rejection PASSES the "
           "hardened helper (positive control, R28-2)",
           _ctl_ok is True, _ctl_det)
+    #  (d) R40-2 DISCRIMINATING self-test — the reviewer's exact case: a child whose
+    #      report has checks=[] AND blender="9.9.9", TARGETING R28-2. The gate
+    #      correctly cites R28-2 (the version lie), yet the report is NOT a complete,
+    #      otherwise-valid scan (zero checks), so the targeted test must FAIL (ok is
+    #      False). Proves the hardened helper requires a COMPLETE report, not merely a
+    #      parseable one that happens to trip the intended rule.
+    _R402_POST = ("import json as _j\n_d = _j.loads(out)\n"
+                  "_d['checks'] = []\n_d['blender'] = '9.9.9'\nout = _j.dumps(_d)\n")
+    _r402_ok, _r402_det = _tamper_outcome(
+        _R402_POST,
+        "self-test: a report broken elsewhere (checks=[]) must FAIL a targeted (R28-2) test")
+    _rc402, _dc402, _rw402, _ot402, _in402 = cli_json_child(
+        instrumented_expr(post=_R402_POST), open_blend=blend)
+    _r402_cites = any("R28-2" in r for r in
+                      _certify(_rc402, _dc402, _rw402, _ot402, _in402).reasons)
+    check("R40-2: a child whose report is broken elsewhere (checks=[]) does NOT "
+          "satisfy a targeted R28-2 test even though the gate correctly cites R28-2 "
+          "(hardened _tamper requires a COMPLETE, otherwise-valid report)",
+          _r402_ok is False and _r402_cites is True, _r402_det)
 
     _tamper(OVERALL_LIE, "overall_expected",
             "CLI child whose report lies overall=PASS (real WARNING) is REJECTED (R26-1)")
@@ -976,6 +1054,45 @@ def main():
               and v_39.info.get("cache_anchored") is True,
               "ok=%s anchored=%s -> %s"
               % (v_39.ok, v_39.info.get("cache_anchored"), "; ".join(v_39.reasons)))
+
+    # R40-1 on the REAL INSTALLED build: OTHER report fields are COUNTS/IDENTIFIERS
+    # that must be exact types, not merely coercible. The gate once compared
+    # ``schema != 1`` (``True == 1`` -> JSON true accepted), summed the summary with
+    # ``int(v)`` (a bool/float/string bucket coerced to a matching count), defaulted a
+    # MISSING summary bucket to 0, and compared check ids by Python set membership
+    # (``hash(True) == hash(1)`` -> ``"id": true`` impersonated id 1). Reproduced on
+    # real Blender 5.2.3 before the fix: an honest report certified, then schema=true,
+    # a check id=true, a dropped zero bucket and a float/string summary count each
+    # STILL certified. These report-field tampers keep the report COMPLETE and the
+    # recorded evidence intact — so the hardened _tamper (R40-2) accepts them as
+    # genuine targeted negatives — and each must now be REJECTED FOR R40-1.
+    SCHEMA_TRUE_LIE = ("import json as _j\n_d = _j.loads(out)\n"
+                       "_d['schema'] = True\nout = _j.dumps(_d)\n")
+    _tamper(SCHEMA_TRUE_LIE, "overall_expected",
+            "CLI child whose report sets schema=true (JSON true, == 1) is REJECTED "
+            "(R40-1)")
+    ID_TRUE_LIE = ("import json as _j\n_d = _j.loads(out)\n"
+                   "for _c in _d['checks']:\n"
+                   "    if _c.get('id') == 1:\n        _c['id'] = True\n        break\n"
+                   "out = _j.dumps(_d)\n")
+    _tamper(ID_TRUE_LIE, "overall_expected",
+            "CLI child whose report gives a check id=true (impersonating id 1) is "
+            "REJECTED (R40-1)")
+    SUMMARY_FLOAT_LIE = ("import json as _j\n_d = _j.loads(out)\n"
+                         "_s = _d['summary']\n"
+                         "_k = next((k for k in _s if _s[k]), 'NOT APPLICABLE')\n"
+                         "_s[_k] = float(_s[_k])\nout = _j.dumps(_d)\n")
+    _tamper(SUMMARY_FLOAT_LIE, "overall_expected",
+            "CLI child whose report gives a float summary count is REJECTED (R40-1)")
+    SUMMARY_DROP_LIE = ("import json as _j\n_d = _j.loads(out)\n"
+                        "_s = _d['summary']\n"
+                        "_z = next((k for k in _s if _s[k] == 0), None)\n"
+                        "if _z is not None:\n    _s.pop(_z)\n"
+                        "else:\n    _s['FAIL'] = _s.pop('FAIL', 0) + 999\n"
+                        "out = _j.dumps(_d)\n")
+    _tamper(SUMMARY_DROP_LIE, "overall_expected",
+            "CLI child whose report drops a zero-valued summary bucket (defaulting it "
+            "to 0) is REJECTED (R40-1)")
 
     # R31-1 repro on the REAL INSTALLED build: the cache_inspect size helpers must
     # propagate a per-file measurement failure as unknown (None), never a silently

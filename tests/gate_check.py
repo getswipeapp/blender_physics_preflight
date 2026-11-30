@@ -363,14 +363,21 @@ def valid_cli_report(returncode, text, expected_checks=27, min_executed=1,
         # Integrity: a report cannot claim execution in the summary that the
         # checks array denies (or vice versa).
         if isinstance(summary, dict):
-            try:
-                non_na = sum(int(v) for k, v in summary.items()
-                             if k != _NA_DISPLAY)
+            # R40-1: the summary buckets are COUNTS. The earlier ``int(v)`` coerced a
+            # bool/float/numeric-string to an integer, so a garbled bucket that
+            # happened to sum to the executed count passed this integrity check.
+            # Require every bucket value to be a REAL non-negative int (never a bool)
+            # and sum WITHOUT coercion. build_json_report always emits integer
+            # counts, so this rejects only a malformed summary, never an honest one.
+            bad_vals = {k: v for k, v in summary.items() if not _nonneg_int(v)}
+            if bad_vals:
+                reasons.append("summary bucket(s) are not non-negative integers: "
+                               "%r (R40-1)" % (bad_vals,))
+            else:
+                non_na = sum(v for k, v in summary.items() if k != _NA_DISPLAY)
                 if non_na != executed:
                     reasons.append("summary non-N/A total %d disagrees with %d "
                                    "executed checks (R21-2)" % (non_na, executed))
-            except (TypeError, ValueError):
-                reasons.append("summary counts are not integers")
         # R22-1: a count floor (min_executed) only proves SOME check ran, so a
         # 1-of-27 partial scan still passed. The fixture the caller scans is known
         # to exercise a specific SET of checks; require every one of them to have
@@ -689,18 +696,30 @@ def valid_cli_scan(returncode, text, invoked_ids, returned_findings, expected_id
             for cid in expected:
                 exp_summary[derived[cid]] = exp_summary.get(derived[cid], 0) + 1
             rep_summary = jd.get("summary") if isinstance(jd.get("summary"), dict) else {}
+            # R40-1: the summary's five buckets are COUNTS. The earlier
+            # ``int(rep_summary.get(k, 0))`` coerced a bool/float/string to a matching
+            # integer AND defaulted a MISSING bucket to 0, so a garbled or absent
+            # bucket that happened to equal the derived count certified. Require
+            # EXACTLY the five expected buckets, each a real non-negative int (never a
+            # bool/float/string), compared to the findings-derived counts WITHOUT
+            # coercion. build_json_report always emits all five as ints, so this
+            # rejects only a malformed summary, never an honest one.
+            if set(rep_summary) != set(exp_summary):
+                reasons.append("report summary buckets %s are not EXACTLY the five "
+                               "required %s (R40-1)"
+                               % (sorted(map(str, rep_summary)),
+                                  sorted(map(str, exp_summary))))
             summ_bad = {}
             for k, want in exp_summary.items():
-                try:
-                    got = int(rep_summary.get(k, 0))
-                except (TypeError, ValueError):
-                    got = None
-                if got != want:
+                got = rep_summary.get(k, _UNSET)
+                if not _nonneg_int(got):
+                    summ_bad[k] = ("missing" if got is _UNSET else got, want)
+                elif got != want:
                     summ_bad[k] = (got, want)
             if summ_bad:
-                reasons.append("report summary distribution disagrees with the "
-                               "findings (bucket: reported,derived)=%s (R26-1)"
-                               % summ_bad)
+                reasons.append("report summary distribution is malformed or disagrees "
+                               "with the findings (bucket: reported,derived)=%s "
+                               "(R26-1/R40-1)" % summ_bad)
             exp_overall = _derived_overall([derived[cid] for cid in expected])
             info["overall_expected"] = exp_overall
             if jd.get("overall") != exp_overall:
@@ -713,19 +732,33 @@ def valid_cli_scan(returncode, text, invoked_ids, returned_findings, expected_id
             # no check can be relabelled, and no duplicate/extra id or summary key
             # can smuggle a different story past the machine-verdict checks.
             ids_seen = [c.get("id") for c in checks if isinstance(c, dict)]
-            dups = sorted(i for i in set(ids_seen) if ids_seen.count(i) > 1)
+            # R40-1: every check id must be a REAL int — not a bool, float or string.
+            # ``True == 1`` and ``hash(True) == hash(1)``, so a check carrying
+            # ``"id": true`` satisfied BOTH the set-equality below AND the per-id dict
+            # lookups (status/findings) as if it were integer id 1; a float/string id
+            # could likewise slip the set comparison. Reject any non-int (or bool) id
+            # outright, so JSON ``true`` can never impersonate id 1.
+            bad_id_types = [c.get("id") for c in checks if isinstance(c, dict)
+                            and not (isinstance(c.get("id"), int)
+                                     and not isinstance(c.get("id"), bool))]
+            if bad_id_types:
+                reasons.append("report has non-integer check id(s) %r; an id must be "
+                               "a real int, never a bool/float/string (R40-1)"
+                               % (bad_id_types[:8],))
+            dups = sorted((i for i in set(ids_seen) if ids_seen.count(i) > 1),
+                          key=repr)
             if dups:
                 reasons.append("report has duplicate check ids %s (R27-1)" % dups)
             if set(ids_seen) != set(expected):
                 reasons.append("report check ids %s != registry %s (R27-1)"
-                               % (sorted(set(ids_seen)), expected))
-            if jd.get("schema") != 1:
-                reasons.append("report schema=%r != expected 1 (R27-1)"
-                               % jd.get("schema"))
-            extra_keys = sorted(k for k in rep_summary if k not in exp_summary)
-            if extra_keys:
-                reasons.append("report summary has unexpected keys %s (R27-1)"
-                               % extra_keys)
+                               % (sorted(set(ids_seen), key=repr), expected))
+            # R40-1: schema must be the ACTUAL integer 1 — not True (``True == 1``, so
+            # the old ``schema != 1`` accepted JSON ``true``), and not "1" or 1.0.
+            _schema = jd.get("schema")
+            if not (isinstance(_schema, int) and not isinstance(_schema, bool)
+                    and _schema == 1):
+                reasons.append("report schema=%r is not the integer 1 (R27-1/R40-1)"
+                               % (_schema,))
             # R28-1: in certification mode (``require_meta``) the canonical
             # metadata must be COMPLETE — a recorded {display,name,group} for every
             # registered id AND those fields present on every report check — so the

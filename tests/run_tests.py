@@ -6306,6 +6306,59 @@ def gate_selfcheck_tests():
     res.append(("gate_check R39-1: an honest partial inventory (null total, integer known subtotal 100) is ACCEPTED",
                 _cert(rD11, eD11, mD11, _prov, require_cache_verified=True,
                       cache_evidence=dict(_pt_blk)) is True, "accepted", "accepted"))
+
+    # ---- R40-1: report fields OTHER than the cache totals are COUNTS/IDENTIFIERS
+    # that must be EXACT types, never merely coercible. The gate once compared
+    # ``schema != 1`` (True == 1 -> JSON true accepted), summed the summary with
+    # ``int(v)`` and DEFAULTED a missing bucket to 0, and compared check ids by Python
+    # set membership (hash(True) == hash(1) -> ``"id": true`` impersonated id 1).
+    # Reproduced on real Blender 5.2.3 before the fix: an honest report certified,
+    # then schema=true, a check id=true, a DROPPED zero bucket and a float/string
+    # summary count (each EQUAL by coercion to the honest value) all still certified.
+    # Each malformed field must now be REJECTED; honest reports still pass. These run
+    # in the R27-1 block, which fires on complete evidence (_rep_full supplies it),
+    # independently of the cache anchor. (schema=2 and an EXTRA summary bucket are
+    # already covered by the R27-1 tests above.)
+    def _scan_bad(mutate):
+        rB, eB, mB = _rep_full({1, 7, 8})
+        mutate(rB)
+        return _scan(rB, eB, mB)
+    # schema must be the ACTUAL integer 1 — not True (True == 1), "1" or 1.0.
+    for _sv, _sd in ((True, "true (True == 1)"), ("1", "the string '1'"),
+                     (1.0, "the float 1.0")):
+        res.append(("gate_check R40-1: schema=%s is REJECTED (schema must be the integer 1)" % _sd,
+                    _scan_bad(lambda r, _v=_sv: r.__setitem__("schema", _v)) is False,
+                    "rejected", "rejected"))
+    # a check id must be a real int — not True (hash(True)==hash(1), so it would
+    # impersonate id 1 in both the set comparison and the per-id lookups), "1" or 1.0.
+    for _iv, _idd in ((True, "true (impersonating id 1)"), ("1", "the string '1'"),
+                      (1.0, "the float 1.0")):
+        res.append(("gate_check R40-1: a check id=%s is REJECTED" % _idd,
+                    _scan_bad(lambda r, _v=_iv: r["checks"][0].__setitem__("id", _v)) is False,
+                    "rejected", "rejected"))
+    # a DROPPED zero-valued summary bucket (was defaulted to 0) must be REJECTED —
+    # exactly the five buckets must be present.
+    res.append(("gate_check R40-1: a dropped zero-valued summary bucket is REJECTED (not defaulted to 0)",
+                _scan_bad(lambda r: r["summary"].pop("FAIL", None)) is False,
+                "rejected", "rejected"))
+    # a summary count EQUAL by coercion to the honest value but of the wrong TYPE
+    # (float / numeric string / bool) must be REJECTED — the gate no longer coerces.
+    res.append(("gate_check R40-1: a float WARNING count equal to the honest value is REJECTED (not coerced)",
+                _scan_bad(lambda r: r["summary"].__setitem__(
+                    "WARNING", float(r["summary"]["WARNING"]))) is False,
+                "rejected", "rejected"))
+    res.append(("gate_check R40-1: a numeric-string WARNING count equal to the honest value is REJECTED (not coerced)",
+                _scan_bad(lambda r: r["summary"].__setitem__(
+                    "WARNING", str(r["summary"]["WARNING"]))) is False,
+                "rejected", "rejected"))
+    res.append(("gate_check R40-1: a bool FAIL count (False == 0, the honest value) is REJECTED (not coerced)",
+                _scan_bad(lambda r: r["summary"].__setitem__("FAIL", False)) is False,
+                "rejected", "rejected"))
+    # HONEST POSITIVE: schema=1, integer ids, exactly five integer buckets -> ACCEPTED
+    # (the strict type gate never rejects an honest report).
+    rH40, eH40, mH40 = _rep_full({1, 7, 8})
+    res.append(("gate_check R40-1: an honest report (schema=1, int ids, five int buckets) is ACCEPTED",
+                _scan(rH40, eH40, mH40) is True, "accepted", "accepted"))
     return res
 
 
@@ -6346,9 +6399,9 @@ EXPECTED_GROUP_COUNTS = {
     "hash_edge2_tests": 30,
     "hash_fluid_tests": 93,
     "hash_gn_tests": 75,
-    "gate_selfcheck_tests": 148,
+    "gate_selfcheck_tests": 159,
     "couldnt_verify_tests": 7,
-}  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 893
+}  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 904
 
 
 def main():
