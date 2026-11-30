@@ -1985,6 +1985,99 @@ restored. No merge, publication, or spending.
 
 
 ================================================================================
+ROUND 39 — INVALID CACHE TOTALS CERTIFY; NEGATIVE TESTS PASS VACUOUSLY (commit 349cc0f)
+================================================================================
+
+BLOCKER R39-1 (reviewer, on commit 06de7b1). The gate validated the cache summary
+totals with int(): `known is not None and int(known) != s` and `int(tot) != s`.
+int() coerced a float (0.9 -> 0), a numeric string ("0" -> 0) and a negative
+(-0.2 -> 0) to a value that matched the measured item sum, and a MISSING
+known_subtotal_bytes skipped its comparison entirely. A report+evidence pair both
+carrying the same malformed numeric certified, because _norm_cache compares the
+summary fields by repr(), so identical malformed values anchor (R36-1 matches).
+
+REPRO (real Blender 5.2.3, before the fix; scratchpad/repro_r39.py). Built a real
+production report + recorded evidence (honest cache-free block: total_bytes 0,
+known_subtotal_bytes 0, measured True, unmeasured 0, items []). With one genuinely
+executed check and provenance neutralised (both unrelated to R39-1), the honest
+report certified; then total_bytes=0.9, total_bytes=-0.2, total_bytes="0",
+known_subtotal_bytes="0", known_subtotal_bytes=0.9 and a missing
+known_subtotal_bytes — each matched in BOTH report and evidence — all certified
+with ZERO cache objections and anchored=True. Unambiguous fail-open.
+
+FIX (tests/gate_check.py; new _nonneg_int helper = a real non-negative int, bool
+excluded; certification mode, INDEPENDENT of the anchor):
+  * known_subtotal_bytes MUST be a non-negative int (the production report always
+    emits the measured subtotal as an int, 0 for a cache-free scene), compared to
+    the item sum WITHOUT coercion; a missing/null/float/string/bool/negative value
+    is rejected (R39-1);
+  * total_bytes MUST be a non-negative int OR null (honest unknown); a
+    float/string/bool/negative/missing value is rejected, and a non-null total is
+    then compared to the sum without coercion (R39-1 / R28-2);
+  * a non-cert caller keeps the lenient int() comparison (outer try/except-guarded).
+Honest zero / nonzero-measured / unknown / partial inventories are unaffected.
+Post-fix the repro is caught on every case (anchored=True yet an R39-1 reason
+fires) and the honest report still certifies.
+
+BLOCKER R39-2 (reviewer). win_acceptance._tamper() accepted ANY rejection
+(`check(label, not v_.ok, ...)`), so a crashed child (empty/unparseable report), a
+missing report, or an UNRELATED gate rule all satisfied a targeted negative test —
+the exact failure class that let the broken R32-2 test pass after its child
+crashed. Hardened the helper to require (1) the child COMPLETED and wrote a
+parseable JSON report (parse `raw`, the report text — `out` is stderr) and (2) the
+INTENDED gate rule (the Rnn-n id the label already ends in) appears in the
+rejection reasons. A no-op tamper certifies and fails; an unrelated rejection
+carries a different id and fails. Added three self-tests on the installed build: a
+crashed child and an unrelated rejection each FAIL a targeted test, a
+correctly-targeted tamper PASSES. Every prior _tamper now also proves its rule.
+
+NOTE (reviewer): the unpinned smoke ran on a cache-FREE scene — two EMPTY
+inventories agree trivially. Strengthened with a KNOWN NONEMPTY disk-backed cache.
+A live point-cache bake does not persist to disk in `blender -b` (the op reports
+success but writes no .bphys files; a live point-cache datablock unbinds from disk
+files across save/reopen — verified on 5.2.3), so the nonempty check drives the
+PRODUCTION sizer/builder over REAL planted .bphys frames: two INDEPENDENT sizer
+reads must agree on the nonzero byte total (168 B), the builder must emit a
+nonempty MEASURED block, and a float tamper must BREAK the anchor — proving the
+agreement is discriminating, not trivially-equal-because-empty.
+
+REGRESSIONS. gate_selfcheck +11 (137 -> 148; suite total 882 -> 893): eight
+matched-evidence malformed-total cases (float/neg/string/bool total_bytes,
+string/float/bool/missing known_subtotal_bytes) each REJECTED by the schema gate
+with anchored=True; report-only float total REJECTED with the anchor DISAGREEING;
+an honest NONEMPTY measured inventory (integer total 168) ACCEPTED; an honest
+partial (null total, integer known subtotal 100) ACCEPTED. win_acceptance 69 -> 77:
+four R39-1 matched-evidence installed tampers; three R39-2 self-tests (crash +
+unrelated FAIL a targeted test, correctly-targeted PASSES); one NONEMPTY
+disk-backed-cache smoke. R17..R38 preserved.
+
+LOCAL 5.2.3: suite 893/0 GATE PASS (gate_selfcheck n=148); acceptance 77/77 GATE
+PASS (isolated rebuild+install), all R39-1 installed tampers REJECTED (anchor
+MATCHES), all three R39-2 self-tests pass, the NONEMPTY smoke passes, UNPINNED
+empty-scene smoke still shape_ok=True anchor_ok=True. Mac four-version matrix NOT
+run (4.2.9/4.5.9/5.0.1 builds absent) — four-version coverage via Windows CI.
+
+RESULT — Windows CI run 46378487936 (headSha c2ff44b = fix 349cc0f + push-trigger
+toggle; branch tip is the clean revert + this doc). GENUINELY PASS, verified in the
+downloaded log artifacts:
+  * 4× SUITE_DONE version=<4.2.9|4.5.9|5.0.1|5.2.3> passed=893 failed=0 total=893
+    expected=893 ok=yes, each with GROUP_COUNT gate_selfcheck_tests n=148 and
+    INVENTORY total=893;
+  * all 11 R39-1 gate cases PASS on every version, no FAIL anywhere;
+  * ACCEPT_DONE version=5.2.3 passed=77 failed=0 total=77 expected=77 ok=yes;
+  * R39-1 installed tampers PASS: a report+evidence pair both carrying a float /
+    negative / string / missing total REJECTED by the schema gate, anchor MATCHES
+    (cache_anchored True);
+  * R39-2 self-tests PASS: a crashed child and an unrelated rejection each FAIL a
+    targeted test; a correctly-targeted tamper PASSES;
+  * NONEMPTY disk-backed-cache smoke PASS; UNPINNED empty-scene smoke still PASS;
+  * honest certify invoked=27 missing_ev=[] mismatch=[]; real-batch "ALL CHECKS
+    PASSED (real subprocesses)"; 0 genuine crash signatures.
+Independent review of commit 349cc0f still required before certification is claimed
+restored. No merge, publication, or spending.
+
+
+================================================================================
 ROUND 38 — MALFORMED (NON-LIST) CACHE INVENTORY ARRAY ACCEPTED (commit 06de7b1)
 ================================================================================
 
