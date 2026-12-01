@@ -413,6 +413,27 @@ def valid_invocations(invoked_ids, expected_ids):
     nothing applicable", which closes the whole missing-execution class."""
     reasons = []
     invoked = list(invoked_ids)
+    # R41-1: an invoked id is a check IDENTIFIER and must be a REAL int — never a
+    # bool and never a float/string. ``True == 1`` and ``hash(True) == hash(1)``, so
+    # a recorded ``true`` would be counted as id 1 below (``counts.get(1)`` finds the
+    # value stored under ``True``) and satisfy the invocation proof as if check 1's
+    # function had run — exactly the impersonation R40-1 closed for the REPORT's
+    # check ids, left open here in the child's INVOCATION evidence. ``1.0`` collides
+    # the same way. Reject any non-int (or bool) invoked id outright AND drop it
+    # before counting, so a coercible sentinel can neither satisfy the proof nor mask
+    # the genuine missing id it displaced (the dropped id then also surfaces as
+    # "never invoked"). Verified on real Blender 5.2.3: against a genuine 27-check
+    # scan's evidence, replacing invoked id 1 with ``true`` or ``1.0`` certified
+    # before this gate and is rejected after.
+    bad_types = [i for i in invoked
+                 if not (isinstance(i, int) and not isinstance(i, bool))]
+    if bad_types:
+        reasons.append("invocation evidence lists non-integer check id(s) %r; an "
+                       "invoked id must be a real int, never a bool/float/string — a "
+                       "coercible value could impersonate a real id (R41-1)"
+                       % (bad_types[:8],))
+        invoked = [i for i in invoked
+                   if isinstance(i, int) and not isinstance(i, bool)]
     expected = sorted(expected_ids)
     counts = {}
     for i in invoked:
@@ -641,6 +662,13 @@ def valid_cli_scan(returncode, text, invoked_ids, returned_findings, expected_id
     # Normalise the recorded evidence (JSON object keys arrive as strings).
     ev = {}
     for k, rows in (returned_findings or {}).items():
+        # R41-1: a bool key coerces through int() (int(True) == 1) and would key the
+        # evidence as id 1; reject it rather than silently coercing. (JSON object keys
+        # are strings, so this guards a Python-side bool key defensively.)
+        if isinstance(k, bool):
+            reasons.append("boolean check id in returned findings: %r; an evidence id "
+                           "must be a real int, never a bool (R41-1)" % (k,))
+            continue
         try:
             ev[int(k)] = rows
         except (TypeError, ValueError):
@@ -768,6 +796,10 @@ def valid_cli_scan(returncode, text, invoked_ids, returned_findings, expected_id
             if require_meta or report_meta:
                 rm = {}
                 for k, val in (report_meta or {}).items():
+                    # R41-1: a bool key (int(True) == 1) would silently become the
+                    # canonical meta for id 1; skip bool keys so they cannot coerce.
+                    if isinstance(k, bool):
+                        continue
                     try:
                         rm[int(k)] = val
                     except (TypeError, ValueError):

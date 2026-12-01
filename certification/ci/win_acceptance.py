@@ -117,7 +117,15 @@ results = []  # (name, ok, detail)
 # otherwise-valid report (27 checks) + complete invocation/findings evidence, not merely
 # a parseable one -> 82. (The _tamper helper itself was hardened for R40-2; that
 # strengthens every existing _tamper call, it does not add any.)
-EXPECTED_ACCEPT_CHECKS = 82
+# R41 adds: TWO R41-1 checks — a check IDENTIFIER in the child's INVOCATION evidence
+# must be a REAL int, never a bool/float: replacing the genuine scan's invoked id 1
+# with ``true`` (True == 1, hash(True) == hash(1)) or ``1.0`` (1.0 == 1) is REJECTED
+# for R41-1 (and surfaces the displaced id as "never invoked"), while the honest
+# baseline certifies -> 84. (R41-2 additionally HARDENS every existing direct negative
+# assertion here — v_rd / v_su / v_mi / v_dc / v_bad / v_cr / v_em / v_pt / v_ie /
+# v_skip — to require its INTENDED rule in the rejection reasons; that strengthens
+# existing checks, it does not add any.)
+EXPECTED_ACCEPT_CHECKS = 84
 
 # R22-1: the saved cloth fixture structurally guarantees these registered checks
 # EXECUTE (reach a non-N/A verdict), so a scan that ran fewer (e.g. engine.run_all
@@ -513,24 +521,32 @@ def main():
         instrumented_expr(REDUCED_ATTACK), open_blend=blend)
     v_rd = _certify(rc_rd, decl_rd, raw_rd, out_rd, inv_rd,
                     required_ids=CLOTH_REQUIRED_IDS)
-    check("CLI child that INVOKED only {1,7,8,26} is REJECTED on its own evidence (R24-1)",
-          not v_rd.ok, "invoked=%s -> %s"
+    check("CLI child that INVOKED only {1,7,8,26} is REJECTED on its own evidence "
+          "for the missing invocations (R24-1)",
+          (not v_rd.ok) and any("never invoked" in r for r in v_rd.reasons),
+          "invoked=%s -> %s"
           % (sorted(set(_evidence(inv_rd)[0])), "; ".join(v_rd.reasons)))
 
     # R25-1 repro B: WARNING finding swapped to PASS (same count) -> rejected.
     rc_su, decl_su, raw_su, out_su, inv_su = cli_json_child(
         instrumented_expr(SUBSTITUTE_ATTACK), open_blend=blend)
     v_su = _certify(rc_su, decl_su, raw_su, out_su, inv_su)
-    check("CLI child that SWAPPED a WARNING finding to PASS (same count) is REJECTED (R25-1)",
-          not v_su.ok, "mismatch=%s -> %s"
+    check("CLI child that SWAPPED a WARNING finding to PASS (same count) is REJECTED "
+          "for the findings mismatch (R25-1)",
+          (not v_su.ok) and any("R25-1" in r for r in v_su.reasons)
+          and bool(v_su.info.get("findings_mismatch")),
+          "mismatch=%s -> %s"
           % (v_su.info.get("findings_mismatch"), "; ".join(v_su.reasons)))
 
     # R25-1 repro A: findings evidence recorded for only {1,7,8,26} -> rejected.
     rc_mi, decl_mi, raw_mi, out_mi, inv_mi = cli_json_child(
         instrumented_expr(post=MISSING_POST), open_blend=blend)
     v_mi = _certify(rc_mi, decl_mi, raw_mi, out_mi, inv_mi)
-    check("CLI child with incomplete per-check findings evidence is REJECTED (R25-1)",
-          not v_mi.ok, "missing_ev=%s -> %s"
+    check("CLI child with incomplete per-check findings evidence is REJECTED for "
+          "the missing evidence (R25-1)",
+          (not v_mi.ok) and any("R25-1" in r for r in v_mi.reasons)
+          and bool(v_mi.info.get("evidence_missing")),
+          "missing_ev=%s -> %s"
           % (v_mi.info.get("evidence_missing"), "; ".join(v_mi.reasons)))
 
     # Honest evidence, but one report field is tampered — each must be REJECTED
@@ -729,8 +745,9 @@ def main():
                                                             open_blend=decoy)
     v_dc = _certify(rc_dc, decl_dc, raw_dc, out_dc, inv_dc)
     check("CLI child that scanned a different file sharing the fixture's basename "
-          "is REJECTED (identity, not basename) (R29-1)",
-          not v_dc.ok, "scanned=%s expected=%s -> %s"
+          "is REJECTED (identity, not basename) for R29-1",
+          (not v_dc.ok) and any("R29-1" in r for r in v_dc.reasons),
+          "scanned=%s expected=%s -> %s"
           % (_evidence(inv_dc)[3], os.path.basename(blend), "; ".join(v_dc.reasons)))
 
     # R29-1 repro: the child's recorded provenance is dropped. require_provenance
@@ -1094,6 +1111,37 @@ def main():
             "CLI child whose report drops a zero-valued summary bucket (defaulting it "
             "to 0) is REJECTED (R40-1)")
 
+    # R41-1 on the REAL INSTALLED build: a check IDENTIFIER in the child's INVOCATION
+    # evidence must be a REAL int, never a bool/float. ``True == 1`` and
+    # ``hash(True) == hash(1)`` (and ``1.0 == 1``), so a recorded ``true``/``1.0``
+    # would be counted as id 1 in valid_invocations and satisfy the invocation proof
+    # as if check 1's function had run — the same impersonation R40-1 closed for the
+    # REPORT's check ids, left open in the child's invocation evidence. Reproduced on
+    # real Blender 5.2.3: against THIS genuine 27-check scan's recorded evidence,
+    # replacing invoked id 1 with ``true`` or ``1.0`` certified before the fix. The
+    # honest baseline (v_ok above) CERTIFIES, so a rejection here that cites R41-1 and
+    # also surfaces the displaced id as "never invoked" proves the mutation is what
+    # caused it (R41-2 discrimination). The report itself is untouched (still the real
+    # certifying report), so only the invocation-evidence type is under test.
+    def _invoked_tamper(label, repl):
+        inv_t = dict(inv_ok or {})
+        inv_t["invoked"] = [repl if i == 1 else i
+                            for i in list((inv_ok or {}).get("invoked", []))]
+        v_t = _certify(rc_ok, decl_ok, raw_ok, out_ok, inv_t,
+                       required_ids=CLOTH_REQUIRED_IDS)
+        ok = ((not v_t.ok)
+              and any("R41-1" in r for r in v_t.reasons)
+              and any("never invoked" in r for r in v_t.reasons))
+        check(label, ok, "honest_certifies=%s -> %s"
+              % (v_ok.ok, "; ".join(r for r in v_t.reasons
+                                    if "R41-1" in r or "never invoked" in r)))
+    _invoked_tamper(
+        "CLI child whose INVOCATION evidence records a bool id (true impersonating "
+        "id 1) is REJECTED for R41-1 (honest baseline certifies)", True)
+    _invoked_tamper(
+        "CLI child whose INVOCATION evidence records a float id (1.0 impersonating "
+        "id 1) is REJECTED for R41-1 (honest baseline certifies)", 1.0)
+
     # R31-1 repro on the REAL INSTALLED build: the cache_inspect size helpers must
     # propagate a per-file measurement failure as unknown (None), never a silently
     # understated partial or a false verified zero, while a genuine 0-byte file
@@ -1347,9 +1395,10 @@ def main():
     v_bad = gate_check.valid_cli_report(rc_bad, raw_bad, child_stderr=out_bad,
                                         declared_code=decl_bad,
                                         allowed_codes=(0, 1, 2))
-    check("CLI child that exits 0 with no report is REJECTED by the gate (R20-1)",
-          not v_bad.ok, "rc=%s raw=%dB -> %s"
-          % (rc_bad, len(raw_bad), "; ".join(v_bad.reasons)))
+    check("CLI child that exits 0 with no report is REJECTED by the gate for the "
+          "empty report (R20-1)",
+          (not v_bad.ok) and any("empty report" in r for r in v_bad.reasons),
+          "rc=%s raw=%dB -> %s" % (rc_bad, len(raw_bad), "; ".join(v_bad.reasons)))
 
     # R21-1 repro: a child that writes a VALID executed report AND code=0, then
     # raises. Blender still exits 0 and the sidecar says 0, so the old
@@ -1364,9 +1413,11 @@ def main():
     v_cr = gate_check.valid_cli_report(rc_cr, raw_cr, child_stderr=out_cr,
                                        declared_code=decl_cr,
                                        allowed_codes=(0, 1, 2))
-    check("CLI child that writes a valid report+code=0 then CRASHES is REJECTED (R21-1)",
-          not v_cr.ok, "rc=%s declared=%s -> %s"
-          % (rc_cr, decl_cr, "; ".join(v_cr.reasons)))
+    check("CLI child that writes a valid report+code=0 then CRASHES is REJECTED on "
+          "the crash signature / real exit (R21-1)",
+          (not v_cr.ok) and any(("crash signature" in r) or ("exit" in r)
+                                for r in v_cr.reasons),
+          "rc=%s declared=%s -> %s" % (rc_cr, decl_cr, "; ".join(v_cr.reasons)))
 
     # R21-2 repro: force engine.run_all() to return [] in the child. The CLI then
     # emits a 27-entry report that is ALL "NOT APPLICABLE" (the static registry)
@@ -1384,8 +1435,9 @@ def main():
     v_em = gate_check.valid_cli_report(rc_em, raw_em, child_stderr=out_em,
                                        declared_code=decl_em,
                                        allowed_codes=(0, 1, 2))
-    check("CLI zero-result scan (run_all->[]) is an all-N/A report, REJECTED (R21-2)",
-          not v_em.ok, "rc=%s executed=%s -> %s"
+    check("CLI zero-result scan (run_all->[]) is an all-N/A report, REJECTED for R21-2",
+          (not v_em.ok) and any("R21-2" in r for r in v_em.reasons),
+          "rc=%s executed=%s -> %s"
           % (rc_em, v_em.info.get("executed"), "; ".join(v_em.reasons)))
 
     # R22-1 repro: a PARTIALLY executed scan. Force engine.run_all to return only
@@ -1407,8 +1459,9 @@ def main():
                                        declared_code=decl_pt,
                                        allowed_codes=(0, 1, 2),
                                        required_ids=CLOTH_REQUIRED_IDS)
-    check("CLI partial scan (run_all[:1], 1-of-27 executed) is REJECTED (R22-1)",
-          not v_pt.ok, "rc=%s executed=%s missing=%s -> %s"
+    check("CLI partial scan (run_all[:1], 1-of-27 executed) is REJECTED for R22-1",
+          (not v_pt.ok) and any("R22-1" in r for r in v_pt.reasons),
+          "rc=%s executed=%s missing=%s -> %s"
           % (rc_pt, v_pt.info.get("executed"), v_pt.info.get("required_missing"),
              "; ".join(v_pt.reasons)))
 
@@ -1432,9 +1485,11 @@ def main():
                                        declared_code=decl_ie,
                                        allowed_codes=(0, 1, 2))
     has_marker = gate_check.CHECK_INTERNAL_ERROR in raw_ie
-    check("CLI scan where a check RAISED (internal error) is REJECTED (R22)",
-          (not v_ie.ok) and has_marker, "rc=%s marker=%s -> %s"
-          % (rc_ie, has_marker, "; ".join(v_ie.reasons)))
+    check("CLI scan where a check RAISED (internal error) is REJECTED for the "
+          "internal-error marker (R22)",
+          (not v_ie.ok) and has_marker
+          and any("internal error" in r for r in v_ie.reasons),
+          "rc=%s marker=%s -> %s" % (rc_ie, has_marker, "; ".join(v_ie.reasons)))
 
     # R23-1: prove the scan INVOKES every one of the registered check functions.
     # A report's N/A is ambiguous ("ran and nothing applicable" vs "never ran"),
@@ -1497,9 +1552,10 @@ def main():
         for m, fn in saved_funcs2:
             m.func = fn
     v_skip = gate_check.valid_invocations(invoked_skip, expected_ids)
-    check("a scan that SKIPS checks is caught by the invocation proof (R23-1)",
-          not v_skip.ok, "invoked=%s -> %s"
-          % (sorted(set(invoked_skip)), "; ".join(v_skip.reasons)))
+    check("a scan that SKIPS checks is caught by the invocation proof for the "
+          "missing invocations (R23-1)",
+          (not v_skip.ok) and any("never invoked" in r for r in v_skip.reasons),
+          "invoked=%s -> %s" % (sorted(set(invoked_skip)), "; ".join(v_skip.reasons)))
 
     # R37 NOTE (reviewer) / R38-1: UNPINNED end-to-end CLI smoke on the REAL build.
     # The CLI-child certification pins ONE cache enumeration (instrumented_expr) so

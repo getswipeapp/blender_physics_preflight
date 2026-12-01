@@ -4876,6 +4876,17 @@ def gate_selfcheck_tests():
     import gate_check as gc
     res = []
 
+    def _rej(v, *subs):
+        """R41-2: a negative test passes ONLY when the verdict is not ok AND the
+        INTENDED rule fired — every required substring appears in some reason.
+        Rejection for an UNRELATED reason (or a vacuous/empty verdict) no longer
+        counts as a pass, so a mutation that trips a different rule than the one the
+        test targets is caught. Each ``sub`` is matched against the reasons verbatim
+        (an ``Rnn-n`` tag, or a stable phrase for rules that carry no tag, e.g.
+        ``"never invoked"``)."""
+        reasons = getattr(v, "reasons", [])
+        return (not v.ok) and all(any(s in r for r in reasons) for s in subs)
+
     good = (
         "  PASS  unit: x  -> ok\n"
         "============================================================\n"
@@ -4896,18 +4907,19 @@ def gate_selfcheck_tests():
         "exception set\n"
         "Blender quit\n"
     )
-    res.append(("gate_check: a crash that exits 0 is REJECTED (R17 core bug)",
-                gc.evaluate_log(crash, exit_code=0).ok is False,
+    res.append(("gate_check: a crash that exits 0 is REJECTED for the crash signature (R17 core bug)",
+                _rej(gc.evaluate_log(crash, exit_code=0), "crash signature present"),
                 "rejected", "rejected"))
 
-    res.append(("gate_check: a missing completion sentinel is REJECTED",
-                gc.evaluate_log("  PASS  unit: x  -> ok\n",
-                                exit_code=0).ok is False,
+    res.append(("gate_check: a missing completion sentinel is REJECTED for the absent sentinel",
+                _rej(gc.evaluate_log("  PASS  unit: x  -> ok\n", exit_code=0),
+                     "completion sentinel"),
                 "rejected", "rejected"))
 
     res.append(("gate_check: a crash signature overrides a passing sentinel",
-                gc.evaluate_log(good + "getDataPointer\n",
-                                exit_code=0, min_total=700).ok is False,
+                _rej(gc.evaluate_log(good + "getDataPointer\n",
+                                     exit_code=0, min_total=700),
+                     "crash signature present"),
                 "rejected", "rejected"))
 
     failing = (
@@ -4915,8 +4927,8 @@ def gate_selfcheck_tests():
         "SUITE_DONE version=5.2.3 passed=740 failed=5 total=745 "
         "expected=745 consistent=yes ok=no\n"
     )
-    res.append(("gate_check: a recorded test failure is REJECTED",
-                gc.evaluate_log(failing, exit_code=1).ok is False,
+    res.append(("gate_check: a recorded test failure is REJECTED for the failed count",
+                _rej(gc.evaluate_log(failing, exit_code=1), "test(s) failed"),
                 "rejected", "rejected"))
 
     incons = (
@@ -4924,8 +4936,8 @@ def gate_selfcheck_tests():
         "SUITE_DONE version=5.0.1 passed=700 failed=0 total=745 "
         "expected=745 consistent=no ok=no\n"
     )
-    res.append(("gate_check: an inconsistent passed+failed!=total is REJECTED",
-                gc.evaluate_log(incons, exit_code=0).ok is False,
+    res.append(("gate_check: an inconsistent passed+failed!=total is REJECTED for the mismatch",
+                _rej(gc.evaluate_log(incons, exit_code=0), "count mismatch"),
                 "rejected", "rejected"))
 
     short = (
@@ -4933,19 +4945,21 @@ def gate_selfcheck_tests():
         "SUITE_DONE version=4.2.9 passed=12 failed=0 total=12 "
         "expected=745 consistent=yes ok=no\n"
     )
-    res.append(("gate_check: a short suite below the count floor is REJECTED",
-                gc.evaluate_log(short, exit_code=0, min_total=700).ok is False,
+    res.append(("gate_check: a short suite below the count floor is REJECTED for the floor",
+                _rej(gc.evaluate_log(short, exit_code=0, min_total=700),
+                     "below expected minimum"),
                 "rejected", "rejected"))
 
-    res.append(("gate_check: a good log with nonzero exit code is REJECTED",
-                gc.evaluate_log(good, exit_code=1, min_total=700).ok is False,
+    res.append(("gate_check: a good log with nonzero exit code is REJECTED for the exit code",
+                _rej(gc.evaluate_log(good, exit_code=1, min_total=700),
+                     "process exit code"),
                 "rejected", "rejected"))
 
-    res.append(("gate_check: a good run missing the human summary line is REJECTED",
-                gc.evaluate_log(
+    res.append(("gate_check: a good run missing the human summary line is REJECTED for the summary line",
+                _rej(gc.evaluate_log(
                     "SUITE_DONE version=4.2.9 passed=745 failed=0 total=745 "
                     "expected=745 consistent=yes ok=yes\n",
-                    exit_code=0, min_total=700).ok is False,
+                    exit_code=0, min_total=700), "summary line"),
                 "rejected", "rejected"))
 
     # ---- R18-1: independent expected-inventory enforcement ----------------
@@ -4965,8 +4979,9 @@ def gate_selfcheck_tests():
         "SUITE_DONE version=4.2.9 passed=745 failed=0 total=745 "
         "expected=754 consistent=yes ok=yes\n"
     )
-    res.append(("gate_check R18-1: fewer tests than declared (745 vs 754) is REJECTED",
-                gc.evaluate_log(shrunk, exit_code=0, min_total=700).ok is False,
+    res.append(("gate_check R18-1: fewer tests than declared (745 vs 754) is REJECTED for the inventory mismatch",
+                _rej(gc.evaluate_log(shrunk, exit_code=0, min_total=700),
+                     "test-inventory mismatch"),
                 "rejected", "rejected"))
 
     # ---- R18-2: Blender version identity enforcement ----------------------
@@ -4974,9 +4989,9 @@ def gate_selfcheck_tests():
                 gc.evaluate_log(good_expected, exit_code=0, min_total=700,
                                 expected_version="4.2.9").ok is True,
                 "accepted", "accepted"))
-    res.append(("gate_check R18-2: a slot running the wrong Blender version is REJECTED",
-                gc.evaluate_log(good_expected, exit_code=0, min_total=700,
-                                expected_version="9.9.9").ok is False,
+    res.append(("gate_check R18-2: a slot running the wrong Blender version is REJECTED for the version mismatch",
+                _rej(gc.evaluate_log(good_expected, exit_code=0, min_total=700,
+                                     expected_version="9.9.9"), "version mismatch"),
                 "rejected", "rejected"))
 
     # ---- R18-3: require_marker fail-closed for non-suite proof steps -------
@@ -4993,22 +5008,22 @@ def gate_selfcheck_tests():
         "SystemError: <bpy_func ViewLayer.update()> returned a result with an "
         "exception set\nBlender quit\n"
     )
-    res.append(("gate_check R18-3: a proof that crashes then exits 0 is REJECTED",
-                gc.require_marker(crash_proof, MARK, forbidden=FORBID,
-                                  exit_code=0).ok is False,
+    res.append(("gate_check R18-3: a proof that crashes then exits 0 is REJECTED for the crash signature",
+                _rej(gc.require_marker(crash_proof, MARK, forbidden=FORBID,
+                                       exit_code=0), "crash signature present"),
                 "rejected", "rejected"))
     failed_proof = "=== REAL batch ===\nREAL BATCH PROOF: FAILED\n  - good.blend not clean\n"
-    res.append(("gate_check R18-3: a proof printing its FAILED marker is REJECTED",
-                gc.require_marker(failed_proof, MARK, forbidden=FORBID,
-                                  exit_code=1).ok is False,
+    res.append(("gate_check R18-3: a proof printing its FAILED marker is REJECTED for the forbidden marker",
+                _rej(gc.require_marker(failed_proof, MARK, forbidden=FORBID,
+                                       exit_code=1), "forbidden marker present"),
                 "rejected", "rejected"))
-    res.append(("gate_check R18-3: a proof with its marker but nonzero exit is REJECTED",
-                gc.require_marker(ok_proof, MARK, forbidden=FORBID,
-                                  exit_code=1).ok is False,
+    res.append(("gate_check R18-3: a proof with its marker but nonzero exit is REJECTED for the exit code",
+                _rej(gc.require_marker(ok_proof, MARK, forbidden=FORBID,
+                                       exit_code=1), "process exit code"),
                 "rejected", "rejected"))
-    res.append(("gate_check R18-3: a proof missing its success marker is REJECTED",
-                gc.require_marker("nothing ran\n", MARK, forbidden=FORBID,
-                                  exit_code=0).ok is False,
+    res.append(("gate_check R18-3: a proof missing its success marker is REJECTED for the absent marker",
+                _rej(gc.require_marker("nothing ran\n", MARK, forbidden=FORBID,
+                                       exit_code=0), "required completion marker absent"),
                 "rejected", "rejected"))
 
     # ---- R19-1: measurement mode / missing expected= cannot certify -------
@@ -5017,8 +5032,9 @@ def gate_selfcheck_tests():
         "SUITE_DONE version=4.2.9 passed=745 failed=0 total=745 "
         "consistent=yes ok=yes\n"
     )
-    res.append(("gate_check R19-1: a SUITE_DONE with no expected= is REJECTED",
-                gc.evaluate_log(no_expected, exit_code=0, min_total=700).ok is False,
+    res.append(("gate_check R19-1: a SUITE_DONE with no expected= is REJECTED for the missing declaration",
+                _rej(gc.evaluate_log(no_expected, exit_code=0, min_total=700),
+                     "no expected= inventory declaration"),
                 "rejected", "rejected"))
     measure = (
         "GROUP_COUNT name=gate_selfcheck_tests n=24\n"
@@ -5027,12 +5043,14 @@ def gate_selfcheck_tests():
         "SUITE_MEASURE_ONLY version=4.2.9 passed=690 failed=0 total=690 "
         "(measurement mode: inventory NOT enforced; this run is NOT certifiable)\n"
     )
-    res.append(("gate_check R19-1: measurement-mode output is REJECTED",
-                gc.evaluate_log(measure, exit_code=0, min_total=700).ok is False,
+    res.append(("gate_check R19-1: measurement-mode output is REJECTED for the measurement marker",
+                _rej(gc.evaluate_log(measure, exit_code=0, min_total=700),
+                     "measurement-mode marker present"),
                 "rejected", "rejected"))
     res.append(("gate_check R19-1: a measurement marker voids an otherwise-good sentinel",
-                gc.evaluate_log(good_expected + "SUITE_MEASURE_ONLY version=4.2.9\n",
-                                exit_code=0, min_total=700).ok is False,
+                _rej(gc.evaluate_log(good_expected + "SUITE_MEASURE_ONLY version=4.2.9\n",
+                                     exit_code=0, min_total=700),
+                     "measurement-mode marker present"),
                 "rejected", "rejected"))
 
     # ---- R19-2: Windows acceptance has an independent fixed inventory -----
@@ -5050,18 +5068,20 @@ def gate_selfcheck_tests():
         "ACCEPT_DONE version=5.2.3 passed=0 failed=0 total=0 "
         "expected=25 consistent=no ok=no\n"
     )
-    res.append(("gate_check R19-2: a 0/0/0 acceptance short run is REJECTED",
-                gc.evaluate_log(accept_zero, exit_code=0, min_total=25,
-                                sentinel_keyword="ACCEPT_DONE").ok is False,
+    res.append(("gate_check R19-2: a 0/0/0 acceptance short run is REJECTED for the floor",
+                _rej(gc.evaluate_log(accept_zero, exit_code=0, min_total=25,
+                                     sentinel_keyword="ACCEPT_DONE"),
+                     "below expected minimum"),
                 "rejected", "rejected"))
     accept_short = (
         "Windows functional acceptance: 1 passed, 0 failed, 1 total\n"
         "ACCEPT_DONE version=5.2.3 passed=1 failed=0 total=1 "
         "expected=25 consistent=yes ok=no\n"
     )
-    res.append(("gate_check R19-2: a 1-of-25 acceptance short run is REJECTED",
-                gc.evaluate_log(accept_short, exit_code=0, min_total=25,
-                                sentinel_keyword="ACCEPT_DONE").ok is False,
+    res.append(("gate_check R19-2: a 1-of-25 acceptance short run is REJECTED for the inventory mismatch",
+                _rej(gc.evaluate_log(accept_short, exit_code=0, min_total=25,
+                                     sentinel_keyword="ACCEPT_DONE"),
+                     "test-inventory mismatch"),
                 "rejected", "rejected"))
 
     # ---- R20-1: a CLI scan child must prove it produced a real report -----
@@ -5090,33 +5110,36 @@ def gate_selfcheck_tests():
     genuine = _report(3, 24)  # 27 checks, 3 executed -> real execution evidence
     res.append(("gate_check R20-1: a complete exit-0 27-check CLI report is ACCEPTED",
                 gc.valid_cli_report(0, genuine).ok is True, "accepted", "accepted"))
-    res.append(("gate_check R20-1: a valid report with a nonzero exit is REJECTED",
-                gc.valid_cli_report(3, genuine).ok is False, "rejected", "rejected"))
-    res.append(("gate_check R20-1: an exit-0 child with EMPTY output is REJECTED",
-                gc.valid_cli_report(0, "").ok is False, "rejected", "rejected"))
-    res.append(("gate_check R20-1: an exit-0 child printing a TRACEBACK is REJECTED",
-                gc.valid_cli_report(
-                    0, "Traceback (most recent call last):\n  ...\n").ok is False,
+    res.append(("gate_check R20-1: a valid report with a nonzero exit is REJECTED for the exit code",
+                _rej(gc.valid_cli_report(3, genuine), "not an accepted clean verdict"),
                 "rejected", "rejected"))
-    res.append(("gate_check R20-1: an exit-0 'Failsafe internal error' is REJECTED",
-                gc.valid_cli_report(
-                    0, "Failsafe internal error: boom\n").ok is False,
+    res.append(("gate_check R20-1: an exit-0 child with EMPTY output is REJECTED for the empty report",
+                _rej(gc.valid_cli_report(0, ""), "empty report"),
                 "rejected", "rejected"))
-    res.append(("gate_check R20-1: MALFORMED JSON output is REJECTED",
-                gc.valid_cli_report(0, "{not valid json").ok is False,
+    res.append(("gate_check R20-1: an exit-0 child printing a TRACEBACK is REJECTED for the crash signature",
+                _rej(gc.valid_cli_report(
+                    0, "Traceback (most recent call last):\n  ...\n"),
+                    "crash signature"),
+                "rejected", "rejected"))
+    res.append(("gate_check R20-1: an exit-0 'Failsafe internal error' is REJECTED for the internal error",
+                _rej(gc.valid_cli_report(0, "Failsafe internal error: boom\n"),
+                     "internal error"),
+                "rejected", "rejected"))
+    res.append(("gate_check R20-1: MALFORMED JSON output is REJECTED for invalid JSON",
+                _rej(gc.valid_cli_report(0, "{not valid json"), "not valid JSON"),
                 "rejected", "rejected"))
     incomplete = _json.dumps({
         "tool": "failsafe", "schema": 1,
         "checks": [{"id": i + 1} for i in range(26)],
         "summary": {"FAIL": 0, "WARNING": 0, "UNKNOWN": 0}})
-    res.append(("gate_check R20-1: an INCOMPLETE 26-check report is REJECTED",
-                gc.valid_cli_report(0, incomplete).ok is False,
+    res.append(("gate_check R20-1: an INCOMPLETE 26-check report is REJECTED for the count",
+                _rej(gc.valid_cli_report(0, incomplete), "expected 27"),
                 "rejected", "rejected"))
     no_summary = _json.dumps({
         "tool": "failsafe", "schema": 1,
         "checks": [{"id": i + 1} for i in range(27)]})
-    res.append(("gate_check R20-1: a report with NO summary is REJECTED",
-                gc.valid_cli_report(0, no_summary).ok is False,
+    res.append(("gate_check R20-1: a report with NO summary is REJECTED for the missing summary",
+                _rej(gc.valid_cli_report(0, no_summary), "missing summary"),
                 "rejected", "rejected"))
 
     # ---- R21-2: 27 LISTED checks must not pass for 27 EXECUTED checks -------
@@ -5125,8 +5148,8 @@ def gate_selfcheck_tests():
     # (verified on real Blender). That is a zero-result scan, not evidence the
     # scan ran: it must be REJECTED, while legitimate individual N/A is preserved.
     all_na = _report(0, 27)  # every check NOT APPLICABLE, summary agrees
-    res.append(("gate_check R21-2: an all-N/A (zero-executed) 27-check report is REJECTED",
-                gc.valid_cli_report(0, all_na).ok is False, "rejected", "rejected"))
+    res.append(("gate_check R21-2: an all-N/A (zero-executed) 27-check report is REJECTED for R21-2",
+                _rej(gc.valid_cli_report(0, all_na), "R21-2"), "rejected", "rejected"))
     res.append(("gate_check R21-2: a report with one executed check is ACCEPTED",
                 gc.valid_cli_report(0, _report(1, 26)).ok is True,
                 "accepted", "accepted"))
@@ -5138,21 +5161,22 @@ def gate_selfcheck_tests():
         "summary": {"FAIL": 0, "WARNING": 0, "UNKNOWN": 0, "PASS": 5,
                     "NOT APPLICABLE": 27},
         "overall": "PASS"})
-    res.append(("gate_check R21-2: a summary disagreeing with the checks array is REJECTED",
-                gc.valid_cli_report(0, forged).ok is False, "rejected", "rejected"))
+    res.append(("gate_check R21-2: a summary disagreeing with the checks array is REJECTED for R21-2",
+                _rej(gc.valid_cli_report(0, forged), "R21-2"), "rejected", "rejected"))
 
     # ---- R21-1: trust the child's REAL process result, not a sidecar -------
     # A crash can write exit code 0 to its sidecar and then raise; Blender still
     # exits 0, leaving a traceback only on the (previously discarded) stderr.
-    res.append(("gate_check R21-1: a child-declared code disagreeing with the real exit is REJECTED",
-                gc.valid_cli_report(1, genuine, declared_code=0,
-                                    allowed_codes=(0, 1)).ok is False,
+    res.append(("gate_check R21-1: a child-declared code disagreeing with the real exit is REJECTED for R21-1",
+                _rej(gc.valid_cli_report(1, genuine, declared_code=0,
+                                         allowed_codes=(0, 1)), "R21-1"),
                 "rejected", "rejected"))
-    res.append(("gate_check R21-1: a traceback on the child's stderr (clean report) is REJECTED",
-                gc.valid_cli_report(
+    res.append(("gate_check R21-1: a traceback on the child's stderr (clean report) is REJECTED for the crash signature",
+                _rej(gc.valid_cli_report(
                     0, genuine,
-                    child_stderr="Traceback (most recent call last):\n ...\n"
-                ).ok is False, "rejected", "rejected"))
+                    child_stderr="Traceback (most recent call last):\n ...\n"),
+                    "crash signature"),
+                "rejected", "rejected"))
     # A real non-clean VERDICT (exit 2, WARNING) with execution evidence and a
     # matching declared code is ACCEPTED when the caller widens allowed_codes:
     # the exit code is a cross-check, the executed report is the proof.
@@ -5187,12 +5211,12 @@ def gate_selfcheck_tests():
                 gc.valid_cli_report(0, full, required_ids=REQ).ok is True,
                 "accepted", "accepted"))
     one_missing = _report_ids({1, 7, 9, 17})  # required #8 and #26 still N/A
-    res.append(("gate_check R22-1: a scan missing a required fixture check (still N/A) is REJECTED",
-                gc.valid_cli_report(0, one_missing, required_ids=REQ).ok is False,
+    res.append(("gate_check R22-1: a scan missing a required fixture check (still N/A) is REJECTED for R22-1",
+                _rej(gc.valid_cli_report(0, one_missing, required_ids=REQ), "R22-1"),
                 "rejected", "rejected"))
     partial_one = _report_ids({1})  # a 1-of-27 partial scan
-    res.append(("gate_check R22-1: a 1-of-27 partial scan is REJECTED against the required set",
-                gc.valid_cli_report(0, partial_one, required_ids=REQ).ok is False,
+    res.append(("gate_check R22-1: a 1-of-27 partial scan is REJECTED against the required set for R22-1",
+                _rej(gc.valid_cli_report(0, partial_one, required_ids=REQ), "R22-1"),
                 "rejected", "rejected"))
     # Without required_ids the same 1-of-27 report still satisfies min_executed=1 —
     # documenting exactly why the required SET (not a count) is the real defense.
@@ -5216,8 +5240,9 @@ def gate_selfcheck_tests():
         "summary": {"FAIL": 0, "WARNING": 0, "UNKNOWN": 1, "PASS": 1,
                     "NOT APPLICABLE": 25},
         "overall": "UNKNOWN"})
-    res.append(("gate_check R22: a report where a check hit an internal error is REJECTED",
-                gc.valid_cli_report(2, ie_report, allowed_codes=(0, 1, 2)).ok is False,
+    res.append(("gate_check R22: a report where a check hit an internal error is REJECTED for the internal error",
+                _rej(gc.valid_cli_report(2, ie_report, allowed_codes=(0, 1, 2)),
+                     "internal error"),
                 "rejected", "rejected"))
     legit_unknown = _json.dumps({
         "tool": "failsafe", "schema": 1,
@@ -5252,17 +5277,20 @@ def gate_selfcheck_tests():
     res.append(("gate_check R23-1: all 27 checks invoked once (incl. N/A ones) is ACCEPTED",
                 gc.valid_invocations(full27, full27).ok is True,
                 "accepted", "accepted"))
-    res.append(("gate_check R23-1: a skipped check (missing invocation) is REJECTED",
-                gc.valid_invocations([i for i in full27 if i != 13], full27).ok is False,
+    res.append(("gate_check R23-1: a skipped check (missing invocation) is REJECTED for the missing id",
+                _rej(gc.valid_invocations([i for i in full27 if i != 13], full27),
+                     "never invoked"),
                 "rejected", "rejected"))
-    res.append(("gate_check R23-1: only the required subset {1,7,8,26} invoked is REJECTED",
-                gc.valid_invocations([1, 7, 8, 26], full27).ok is False,
+    res.append(("gate_check R23-1: only the required subset {1,7,8,26} invoked is REJECTED for the missing ids",
+                _rej(gc.valid_invocations([1, 7, 8, 26], full27), "never invoked"),
                 "rejected", "rejected"))
-    res.append(("gate_check R23-1: a check invoked twice (duplicate call) is REJECTED",
-                gc.valid_invocations(full27 + [7], full27).ok is False,
+    res.append(("gate_check R23-1: a check invoked twice (duplicate call) is REJECTED for the duplicate",
+                _rej(gc.valid_invocations(full27 + [7], full27),
+                     "invoked more than once"),
                 "rejected", "rejected"))
-    res.append(("gate_check R23-1: an unexpected check id invoked is REJECTED",
-                gc.valid_invocations(full27 + [99], full27).ok is False,
+    res.append(("gate_check R23-1: an unexpected check id invoked is REJECTED for the stray id",
+                _rej(gc.valid_invocations(full27 + [99], full27),
+                     "unexpected check ids"),
                 "rejected", "rejected"))
 
     # ---- R24-1: certify the SAME child's report + its own execution evidence --
@@ -5305,35 +5333,36 @@ def gate_selfcheck_tests():
                 gc.valid_cli_scan(2, rep_f, full27, ev_match, full27,
                                   allowed_codes=(0, 1, 2)).ok is True,
                 "accepted", "accepted"))
-    res.append(("gate_check R24-1: a child that invoked only {1,7,8,26} is REJECTED",
-                gc.valid_cli_scan(2, rep_f, [1, 7, 8, 26], ev_match, full27,
-                                  allowed_codes=(0, 1, 2)).ok is False,
+    res.append(("gate_check R24-1: a child that invoked only {1,7,8,26} is REJECTED for the missing invocations",
+                _rej(gc.valid_cli_scan(2, rep_f, [1, 7, 8, 26], ev_match, full27,
+                                       allowed_codes=(0, 1, 2)), "never invoked"),
                 "rejected", "rejected"))
     ev_incomplete = {i: ev_match[i] for i in (1, 7, 8, 26)}  # evidence for 4 of 27
-    res.append(("gate_check R25-1: incomplete per-id findings evidence is REJECTED",
-                gc.valid_cli_scan(2, rep_f, full27, ev_incomplete, full27,
-                                  allowed_codes=(0, 1, 2)).ok is False,
+    res.append(("gate_check R25-1: incomplete per-id findings evidence is REJECTED for R25-1",
+                _rej(gc.valid_cli_scan(2, rep_f, full27, ev_incomplete, full27,
+                                       allowed_codes=(0, 1, 2)), "R25-1"),
                 "rejected", "rejected"))
     # Status substitution: the report shows PASS (no finding) for id 1 while the
     # child recorded a real WARNING finding there — same check id, caught on
     # content even though the report's own count is self-consistent.
     rep_swapped = _rep_find({7, 8})  # id 1 now N/A / no finding in the report
-    res.append(("gate_check R25-1: a swapped finding (child WARNING, report none) is REJECTED",
-                gc.valid_cli_scan(2, rep_swapped, full27, ev_match, full27,
-                                  allowed_codes=(0, 1, 2)).ok is False,
+    res.append(("gate_check R25-1: a swapped finding (child WARNING, report none) is REJECTED for R25-1",
+                _rej(gc.valid_cli_scan(2, rep_swapped, full27, ev_match, full27,
+                                       allowed_codes=(0, 1, 2)), "R25-1"),
                 "rejected", "rejected"))
     # A genuine status difference with the SAME count: child returned FAIL, report
     # shows WARNING for the same id.
     ev_statusdiff = {i: ([["FAIL", None, "x", None]] if i == 1
                          else (warn_row if i in {7, 8} else []))
                      for i in full27}
-    res.append(("gate_check R25-1: same-count different-status finding is REJECTED",
-                gc.valid_cli_scan(2, rep_f, full27, ev_statusdiff, full27,
-                                  allowed_codes=(0, 1, 2)).ok is False,
+    res.append(("gate_check R25-1: same-count different-status finding is REJECTED for R25-1",
+                _rej(gc.valid_cli_scan(2, rep_f, full27, ev_statusdiff, full27,
+                                       allowed_codes=(0, 1, 2)), "R25-1"),
                 "rejected", "rejected"))
-    res.append(("gate_check R24-1: complete matching evidence but a bad exit is REJECTED",
-                gc.valid_cli_scan(5, rep_f, full27, ev_match, full27,
-                                  allowed_codes=(0, 1, 2)).ok is False,
+    res.append(("gate_check R24-1: complete matching evidence but a bad exit is REJECTED for the exit code",
+                _rej(gc.valid_cli_scan(5, rep_f, full27, ev_match, full27,
+                                       allowed_codes=(0, 1, 2)),
+                     "not an accepted clean verdict"),
                 "rejected", "rejected"))
 
     # ---- R26-1: the report's own VERDICTS must agree with its findings --------
@@ -5348,25 +5377,25 @@ def gate_selfcheck_tests():
                 "accepted", "accepted"))
     rep_overall_lie = _json.loads(_rep_find({1, 7, 8}))
     rep_overall_lie["overall"] = "PASS"  # real WARNING findings, says PASS
-    res.append(("gate_check R26-1: a false overall=PASS (real WARNING) is REJECTED",
-                gc.valid_cli_scan(2, _json.dumps(rep_overall_lie), full27, ev_match,
-                                  full27, allowed_codes=(0, 1, 2)).ok is False,
+    res.append(("gate_check R26-1: a false overall=PASS (real WARNING) is REJECTED for R26-1",
+                _rej(gc.valid_cli_scan(2, _json.dumps(rep_overall_lie), full27, ev_match,
+                                       full27, allowed_codes=(0, 1, 2)), "R26-1"),
                 "rejected", "rejected"))
     rep_status_lie = _json.loads(_rep_find({1, 7, 8}))
     for _c in rep_status_lie["checks"]:
         if _c["id"] == 1:
             _c["status"] = "PASS"  # finding still WARNING, top-level status lies
-    res.append(("gate_check R26-1: a per-check status lie (finding WARNING, status PASS) is REJECTED",
-                gc.valid_cli_scan(2, _json.dumps(rep_status_lie), full27, ev_match,
-                                  full27, allowed_codes=(0, 1, 2)).ok is False,
+    res.append(("gate_check R26-1: a per-check status lie (finding WARNING, status PASS) is REJECTED for R26-1",
+                _rej(gc.valid_cli_scan(2, _json.dumps(rep_status_lie), full27, ev_match,
+                                       full27, allowed_codes=(0, 1, 2)), "R26-1"),
                 "rejected", "rejected"))
     rep_summary_lie = _json.loads(_rep_find({1, 7, 8}))
     rep_summary_lie["summary"]["PASS"] = (rep_summary_lie["summary"].get("PASS", 0)
                                           + rep_summary_lie["summary"]["WARNING"])
     rep_summary_lie["summary"]["WARNING"] = 0  # distribution faked, total unchanged
-    res.append(("gate_check R26-1: a faked summary distribution is REJECTED",
-                gc.valid_cli_scan(2, _json.dumps(rep_summary_lie), full27, ev_match,
-                                  full27, allowed_codes=(0, 1, 2)).ok is False,
+    res.append(("gate_check R26-1: a faked summary distribution is REJECTED for R26-1",
+                _rej(gc.valid_cli_scan(2, _json.dumps(rep_summary_lie), full27, ev_match,
+                                       full27, allowed_codes=(0, 1, 2)), "R26-1"),
                 "rejected", "rejected"))
 
     # ---- R27-1: customer-facing display + report metadata must match registry --
@@ -5398,33 +5427,37 @@ def gate_selfcheck_tests():
         ev = {i: ([["WARNING", None, "x", None]] if i in fset else []) for i in range(1, 28)}
         return rep, ev, meta
 
-    def _scan(rep, ev, meta):
+    def _scanV(rep, ev, meta):
         return gc.valid_cli_scan(2, _json.dumps(rep), full27, ev, full27,
-                                 allowed_codes=(0, 1, 2), report_meta=meta).ok
+                                 allowed_codes=(0, 1, 2), report_meta=meta)
+
+    def _scan(rep, ev, meta):
+        return _scanV(rep, ev, meta).ok
 
     r_ok, ev_ok, m_ok = _rep_full({1, 7, 8})
     res.append(("gate_check R27-1: a report whose display/name/group match the registry is ACCEPTED",
                 _scan(r_ok, ev_ok, m_ok) is True, "accepted", "accepted"))
     r_disp, ev_disp, m_disp = _rep_full({1, 7, 8},
                                         displays={1: "Everything verified -- ready to render."})
-    res.append(("gate_check R27-1: a reassuring display on a WARNING check is REJECTED",
-                _scan(r_disp, ev_disp, m_disp) is False, "rejected", "rejected"))
+    res.append(("gate_check R27-1: a reassuring display on a WARNING check is REJECTED for R27-1",
+                _rej(_scanV(r_disp, ev_disp, m_disp), "R27-1"), "rejected", "rejected"))
     r_name, ev_name, m_name = _rep_full({1, 7, 8})
     r_name["checks"][0]["name"] = "evil relabel"
-    res.append(("gate_check R27-1: a relabelled check name is REJECTED",
-                _scan(r_name, ev_name, m_name) is False, "rejected", "rejected"))
+    res.append(("gate_check R27-1: a relabelled check name is REJECTED for R27-1",
+                _rej(_scanV(r_name, ev_name, m_name), "R27-1"), "rejected", "rejected"))
     r_dup, ev_dup, m_dup = _rep_full({1, 7, 8})
     r_dup["checks"][1]["id"] = 1  # duplicate id 1, drops id 2
-    res.append(("gate_check R27-1: a duplicate/!=registry check id is REJECTED",
-                _scan(r_dup, ev_dup, m_dup) is False, "rejected", "rejected"))
+    res.append(("gate_check R27-1: a duplicate/!=registry check id is REJECTED for R27-1",
+                _rej(_scanV(r_dup, ev_dup, m_dup), "R27-1"), "rejected", "rejected"))
     r_sch, ev_sch, m_sch = _rep_full({1, 7, 8})
     r_sch["schema"] = 2
-    res.append(("gate_check R27-1: an unexpected schema is REJECTED",
-                _scan(r_sch, ev_sch, m_sch) is False, "rejected", "rejected"))
+    res.append(("gate_check R27-1: an unexpected schema is REJECTED for R27-1",
+                _rej(_scanV(r_sch, ev_sch, m_sch), "R27-1"), "rejected", "rejected"))
     r_key, ev_key, m_key = _rep_full({1, 7, 8})
     r_key["summary"]["SNEAKY"] = 0  # stray bucket, non-N/A total unchanged
-    res.append(("gate_check R27-1: an unexpected summary bucket is REJECTED",
-                _scan(r_key, ev_key, m_key) is False, "rejected", "rejected"))
+    res.append(("gate_check R27-1: an unexpected summary bucket is REJECTED (not the exact five)",
+                _rej(_scanV(r_key, ev_key, m_key), "EXACTLY the five"),
+                "rejected", "rejected"))
 
     # ---- R28-1/R28-2 + R29-1/R29-2: metadata fail-closed, provenance identity,
     # and cache honesty. In certification mode the canonical metadata must be
@@ -5450,9 +5483,9 @@ def gate_selfcheck_tests():
 
     _CEV_UNSET = object()
 
-    def _cert(rep, ev, meta, prov, expected_file=good_file,
-              require_provenance=True, require_cache_verified=False,
-              cache_evidence=_CEV_UNSET):
+    def _certV(rep, ev, meta, prov, expected_file=good_file,
+               require_provenance=True, require_cache_verified=False,
+               cache_evidence=_CEV_UNSET):
         # R36-1: the gate now anchors the report's cache_disk_usage to the child's
         # recorded cache inventory. An HONEST report matches its own evidence, so by
         # default the anchor is fed the report's own cache_disk_usage (the existing
@@ -5466,33 +5499,39 @@ def gate_selfcheck_tests():
                                  expected_blender=EXP_BL, expected_file=expected_file,
                                  require_provenance=require_provenance,
                                  require_cache_verified=require_cache_verified,
-                                 cache_evidence=cev).ok
+                                 cache_evidence=cev)
+
+    def _cert(rep, ev, meta, prov, expected_file=good_file,
+              require_provenance=True, require_cache_verified=False,
+              cache_evidence=_CEV_UNSET):
+        return _certV(rep, ev, meta, prov, expected_file, require_provenance,
+                      require_cache_verified, cache_evidence).ok
 
     _prov = {"blender": EXP_BL, "file": good_file}
     r0, e0, m0 = _rep_full({1, 7, 8})
     r0["blender"], r0["file"] = EXP_BL, good_file
     res.append(("gate_check R28: an honest cert report (complete meta + provenance) is ACCEPTED",
                 _cert(r0, e0, m0, _prov) is True, "accepted", "accepted"))
-    res.append(("gate_check R28-1: require_meta with empty metadata is REJECTED (fail-closed)",
-                _cert(r0, e0, {}, _prov) is False, "rejected", "rejected"))
+    res.append(("gate_check R28-1: require_meta with empty metadata is REJECTED (fail-closed) for R28-1",
+                _rej(_certV(r0, e0, {}, _prov), "R28-1"), "rejected", "rejected"))
     r1, e1, m1 = _rep_full({1, 7, 8})
     r1["blender"], r1["file"] = EXP_BL, good_file
     del r1["checks"][0]["name"]  # report omits a per-check metadata field
-    res.append(("gate_check R28-1: a report omitting a per-check metadata field is REJECTED",
-                _cert(r1, e1, m1, _prov) is False, "rejected", "rejected"))
+    res.append(("gate_check R28-1: a report omitting a per-check metadata field is REJECTED for R28-1",
+                _rej(_certV(r1, e1, m1, _prov), "R28-1"), "rejected", "rejected"))
     r2, e2, m2 = _rep_full({1, 7, 8})
     r2["blender"], r2["file"] = "9.9.9", good_file  # version lie
-    res.append(("gate_check R28-2: a report claiming a different Blender version is REJECTED",
-                _cert(r2, e2, m2, _prov) is False, "rejected", "rejected"))
+    res.append(("gate_check R28-2: a report claiming a different Blender version is REJECTED for R28-2",
+                _rej(_certV(r2, e2, m2, _prov), "R28-2"), "rejected", "rejected"))
     r3, e3, m3 = _rep_full({1, 7, 8})
     r3["blender"], r3["file"] = EXP_BL, "/evil/other.blend"  # report file != child
-    res.append(("gate_check R28-2: a report claiming a different .blend file is REJECTED",
-                _cert(r3, e3, m3, _prov) is False, "rejected", "rejected"))
+    res.append(("gate_check R28-2: a report claiming a different .blend file is REJECTED for R28-2",
+                _rej(_certV(r3, e3, m3, _prov), "R28-2"), "rejected", "rejected"))
     r4, e4, m4 = _rep_full({1, 7, 8})
     r4["blender"], r4["file"] = EXP_BL, good_file
     r4["cache_disk_usage"] = {"total_bytes": 999, "items": [{"object": "a", "bytes": 1}]}
-    res.append(("gate_check R28-2: an inconsistent cache_disk_usage total is REJECTED",
-                _cert(r4, e4, m4, _prov) is False, "rejected", "rejected"))
+    res.append(("gate_check R28-2: an inconsistent cache_disk_usage total is REJECTED for R28-2",
+                _rej(_certV(r4, e4, m4, _prov), "R28-2"), "rejected", "rejected"))
 
     # R29-1: the child really scanned a DIFFERENT file that shares the fixture's
     # basename. provenance+report are truthful about the decoy, so only a basename
@@ -5500,14 +5539,15 @@ def gate_selfcheck_tests():
     rD, eD, mD = _rep_full({1, 7, 8})
     rD["blender"], rD["file"] = EXP_BL, evil_file
     _provD = {"blender": EXP_BL, "file": evil_file}
-    res.append(("gate_check R29-1: a scan of a same-basename different file is REJECTED (identity)",
-                _cert(rD, eD, mD, _provD, expected_file=good_file) is False,
+    res.append(("gate_check R29-1: a scan of a same-basename different file is REJECTED (identity) for R29-1",
+                _rej(_certV(rD, eD, mD, _provD, expected_file=good_file), "R29-1"),
                 "rejected", "rejected"))
     # R29-1: absent / incomplete provenance fails CLOSED under require_provenance.
-    res.append(("gate_check R29-1: absent provenance is REJECTED (fail-closed)",
-                _cert(r0, e0, m0, None) is False, "rejected", "rejected"))
-    res.append(("gate_check R29-1: incomplete provenance (no file) is REJECTED",
-                _cert(r0, e0, m0, {"blender": EXP_BL}) is False, "rejected", "rejected"))
+    res.append(("gate_check R29-1: absent provenance is REJECTED (fail-closed) for R29-1",
+                _rej(_certV(r0, e0, m0, None), "R29-1"), "rejected", "rejected"))
+    res.append(("gate_check R29-1: incomplete provenance (no file) is REJECTED for R29-1",
+                _rej(_certV(r0, e0, m0, {"blender": EXP_BL}), "R29-1"),
+                "rejected", "rejected"))
 
     # R29-2: a verified cache figure is required; a could-not-enumerate (or the
     # legacy false-zero shape) can never certify as a clean zero.
@@ -5520,14 +5560,14 @@ def gate_selfcheck_tests():
     rF, eF, mF = _rep_full({1, 7, 8})
     rF["blender"], rF["file"] = EXP_BL, good_file
     rF["cache_disk_usage"] = {"enumerated": False, "total_bytes": None, "items": []}
-    res.append(("gate_check R29-2: a could-not-enumerate cache (enumerated:false) is REJECTED",
-                _cert(rF, eF, mF, _prov, require_cache_verified=True) is False,
+    res.append(("gate_check R29-2: a could-not-enumerate cache (enumerated:false) is REJECTED for R29-2",
+                _rej(_certV(rF, eF, mF, _prov, require_cache_verified=True), "R29-2"),
                 "rejected", "rejected"))
     rL, eL, mL = _rep_full({1, 7, 8})
     rL["blender"], rL["file"] = EXP_BL, good_file
     rL["cache_disk_usage"] = {"total_bytes": 0, "items": []}  # legacy false-zero
-    res.append(("gate_check R29-2: a legacy unverified zero cache is REJECTED",
-                _cert(rL, eL, mL, _prov, require_cache_verified=True) is False,
+    res.append(("gate_check R29-2: a legacy unverified zero cache is REJECTED for R29-2",
+                _rej(_certV(rL, eL, mL, _prov, require_cache_verified=True), "R29-2"),
                 "rejected", "rejected"))
 
     # ---- R30-1: a SUCCESSFUL enumeration whose per-cache SIZE could not be
@@ -5542,8 +5582,8 @@ def gate_selfcheck_tests():
                               "unmeasured": 1,
                               "items": [{"object": "a", "system": "Cloth",
                                          "bytes": None}]}
-    res.append(("gate_check R30-1: an unmeasured cache presented as total_bytes:0 is REJECTED (false zero)",
-                _cert(rU, eU, mU, _prov, require_cache_verified=True) is False,
+    res.append(("gate_check R30-1: an unmeasured cache presented as total_bytes:0 is REJECTED (false zero) for R30-1",
+                _rej(_certV(rU, eU, mU, _prov, require_cache_verified=True), "R30-1"),
                 "rejected", "rejected"))
     # The HONEST unknown (null total, measured:false) is ACCEPTED — a truthfully
     # labelled "size unknown" is not a false zero, and the correctness scan does not
@@ -5564,8 +5604,8 @@ def gate_selfcheck_tests():
     rUc["cache_disk_usage"] = {"enumerated": True, "measured": True,
                                "total_bytes": None, "known_subtotal_bytes": 0,
                                "unmeasured": 0, "items": []}
-    res.append(("gate_check R30-1: a null total claiming measured:true is REJECTED (contradiction)",
-                _cert(rUc, eUc, mUc, _prov, require_cache_verified=True) is False,
+    res.append(("gate_check R30-1: a null total claiming measured:true is REJECTED (contradiction) for R30-1",
+                _rej(_certV(rUc, eUc, mUc, _prov, require_cache_verified=True), "R30-1"),
                 "rejected", "rejected"))
     # A non-null total_bytes declared over an admitted unmeasured cache — a
     # confident number laid over an unknown — is REJECTED.
@@ -5576,8 +5616,8 @@ def gate_selfcheck_tests():
                               "unmeasured": 1,
                               "items": [{"object": "a", "system": "Cloth",
                                          "bytes": None}]}
-    res.append(("gate_check R30-1: a verified total declared over an unmeasured cache is REJECTED",
-                _cert(rH, eH, mH, _prov, require_cache_verified=True) is False,
+    res.append(("gate_check R30-1: a verified total declared over an unmeasured cache is REJECTED for R30-1",
+                _rej(_certV(rH, eH, mH, _prov, require_cache_verified=True), "R30-1"),
                 "rejected", "rejected"))
     # An honest FULLY-measured cache (measured:true, total == known subtotal == sum
     # of item bytes) is ACCEPTED — the two-axis schema does not reject a real figure.
@@ -5600,8 +5640,8 @@ def gate_selfcheck_tests():
                               "unmeasured": 0,
                               "items": [{"object": "a", "system": "Cloth",
                                          "bytes": 4096}]}
-    res.append(("gate_check R30-1: an inconsistent known_subtotal_bytes is REJECTED",
-                _cert(rK, eK, mK, _prov, require_cache_verified=True) is False,
+    res.append(("gate_check R30-1: an inconsistent known_subtotal_bytes is REJECTED for R30-1",
+                _rej(_certV(rK, eK, mK, _prov, require_cache_verified=True), "R30-1"),
                 "rejected", "rejected"))
 
     # ---- R30-2: _same_file must not treat two identical NONEXISTENT paths as the
@@ -5619,9 +5659,9 @@ def gate_selfcheck_tests():
     rMiss, eMiss, mMiss = _rep_full({1, 7, 8})
     rMiss["blender"], rMiss["file"] = EXP_BL, _missing
     _provMiss = {"blender": EXP_BL, "file": _missing}
-    res.append(("gate_check R30-2: a cert naming a missing fixture (identity unestablishable) is REJECTED",
-                _cert(rMiss, eMiss, mMiss, _provMiss, expected_file=_missing,
-                      require_cache_verified=False) is False,
+    res.append(("gate_check R30-2: a cert naming a missing fixture (identity unestablishable) is REJECTED for R29-1",
+                _rej(_certV(rMiss, eMiss, mMiss, _provMiss, expected_file=_missing,
+                            require_cache_verified=False), "R29-1"),
                 "rejected", "rejected"))
 
     # ---- R31-2: the measured/unmeasured SUMMARY fields must AGREE with the
@@ -5638,8 +5678,8 @@ def gate_selfcheck_tests():
                                "unmeasured": 0,
                                "items": [{"object": "a", "system": "Cloth",
                                           "bytes": None}]}
-    res.append(("gate_check R31-2: measured:true over a null-byte item is REJECTED (contradiction)",
-                _cert(rC1, eC1, mC1, _prov, require_cache_verified=True) is False,
+    res.append(("gate_check R31-2: measured:true over a null-byte item is REJECTED (contradiction) for R31-2",
+                _rej(_certV(rC1, eC1, mC1, _prov, require_cache_verified=True), "R31-2"),
                 "rejected", "rejected"))
     # (b) unmeasured count disagrees with the number of null-byte items -> REJECTED.
     rC2, eC2, mC2 = _rep_full({1, 7, 8})
@@ -5651,8 +5691,8 @@ def gate_selfcheck_tests():
                                           "bytes": 100},
                                          {"object": "b", "system": "Cloth",
                                           "bytes": None}]}
-    res.append(("gate_check R31-2: an unmeasured count disagreeing with null items is REJECTED",
-                _cert(rC2, eC2, mC2, _prov, require_cache_verified=True) is False,
+    res.append(("gate_check R31-2: an unmeasured count disagreeing with null items is REJECTED for R31-2",
+                _rej(_certV(rC2, eC2, mC2, _prov, require_cache_verified=True), "R31-2"),
                 "rejected", "rejected"))
     # (c) measured:false asserted while EVERY item is measured -> REJECTED.
     rC3, eC3, mC3 = _rep_full({1, 7, 8})
@@ -5662,8 +5702,8 @@ def gate_selfcheck_tests():
                                "unmeasured": 0,
                                "items": [{"object": "a", "system": "Cloth",
                                           "bytes": 100}]}
-    res.append(("gate_check R31-2: measured:false while every item is measured is REJECTED",
-                _cert(rC3, eC3, mC3, _prov, require_cache_verified=True) is False,
+    res.append(("gate_check R31-2: measured:false while every item is measured is REJECTED for R31-2",
+                _rej(_certV(rC3, eC3, mC3, _prov, require_cache_verified=True), "R31-2"),
                 "rejected", "rejected"))
     # (d) POSITIVE: an honest PARTIAL-unknown cache — one measured, one genuinely
     # unmeasured, a null total, a labelled known subtotal, and fields that match
@@ -5980,8 +6020,8 @@ def gate_selfcheck_tests():
                                "unmeasured": None,   # dropped — must be rejected in cert mode
                                "items": [{"object": "a", "system": "Cloth",
                                           "bytes": None}]}
-    res.append(("gate_check R32-2: a null (non-integer) unmeasured count with items is REJECTED in cert mode",
-                _cert(rC5, eC5, mC5, _prov, require_cache_verified=True) is False,
+    res.append(("gate_check R32-2: a null (non-integer) unmeasured count with items is REJECTED in cert mode for R32-2",
+                _rej(_certV(rC5, eC5, mC5, _prov, require_cache_verified=True), "R32-2"),
                 "rejected", "rejected"))
     # POSITIVE: the SAME report with an explicit integer unmeasured that matches the
     # one null item is ACCEPTED — the rule targets the missing/garbled summary only.
@@ -6008,9 +6048,9 @@ def gate_selfcheck_tests():
     rA1, eA1, mA1 = _rep_full({1, 7, 8})
     rA1["blender"], rA1["file"] = EXP_BL, good_file
     rA1["cache_disk_usage"] = dict(_CACHE_OK)   # fabricated empty, internally consistent
-    res.append(("gate_check R36-1: a report whose cache_disk_usage disagrees with the recorded inventory is REJECTED",
-                _cert(rA1, eA1, mA1, _prov, require_cache_verified=True,
-                      cache_evidence=dict(_CACHE_REAL)) is False,
+    res.append(("gate_check R36-1: a report whose cache_disk_usage disagrees with the recorded inventory is REJECTED for R36-1",
+                _rej(_certV(rA1, eA1, mA1, _prov, require_cache_verified=True,
+                            cache_evidence=dict(_CACHE_REAL)), "R36-1"),
                 "rejected", "rejected"))
     # (positive) report matches its recorded evidence -> ACCEPTED (anchor doesn't
     # block a legitimate, honest inventory).
@@ -6025,9 +6065,9 @@ def gate_selfcheck_tests():
     rA3, eA3, mA3 = _rep_full({1, 7, 8})
     rA3["blender"], rA3["file"] = EXP_BL, good_file
     rA3["cache_disk_usage"] = dict(_CACHE_REAL)
-    res.append(("gate_check R36-1: a certified report with NO recorded cache evidence is REJECTED (fail-closed)",
-                _cert(rA3, eA3, mA3, _prov, require_cache_verified=True,
-                      cache_evidence=None) is False,
+    res.append(("gate_check R36-1: a certified report with NO recorded cache evidence is REJECTED (fail-closed) for R36-1",
+                _rej(_certV(rA3, eA3, mA3, _prov, require_cache_verified=True,
+                            cache_evidence=None), "R36-1"),
                 "rejected", "rejected"))
     # (legitimate zero preserved) a genuinely cache-free scene — report empty AND
     # evidence empty, matching -> ACCEPTED (an empty inventory is fine when it is the
@@ -6054,9 +6094,9 @@ def gate_selfcheck_tests():
     rB1["cache_disk_usage"] = {"enumerated": True, "measured": False,
                                "total_bytes": None, "known_subtotal_bytes": 0,
                                "unmeasured": 1, "items": _real_items + [None]}
-    res.append(("gate_check R37-1: a report that appends a non-dict cache item is REJECTED",
-                _cert(rB1, eB1, mB1, _prov, require_cache_verified=True,
-                      cache_evidence=dict(_CACHE_REAL)) is False,
+    res.append(("gate_check R37-1: a report that appends a non-dict cache item is REJECTED for R37-1",
+                _rej(_certV(rB1, eB1, mB1, _prov, require_cache_verified=True,
+                            cache_evidence=dict(_CACHE_REAL)), "R37-1"),
                 "rejected", "rejected"))
     # (b) report appends a STRING item, evidence clean -> REJECTED.
     rB2, eB2, mB2 = _rep_full({1, 7, 8})
@@ -6065,9 +6105,9 @@ def gate_selfcheck_tests():
                                "total_bytes": None, "known_subtotal_bytes": 0,
                                "unmeasured": 1,
                                "items": _real_items + ["sneaky-extra-cache"]}
-    res.append(("gate_check R37-1: a report that appends a string cache item is REJECTED",
-                _cert(rB2, eB2, mB2, _prov, require_cache_verified=True,
-                      cache_evidence=dict(_CACHE_REAL)) is False,
+    res.append(("gate_check R37-1: a report that appends a string cache item is REJECTED for R37-1",
+                _rej(_certV(rB2, eB2, mB2, _prov, require_cache_verified=True,
+                            cache_evidence=dict(_CACHE_REAL)), "R37-1"),
                 "rejected", "rejected"))
     # (c) INDEPENDENCE: even when the recorded evidence carries the SAME non-dict item
     # (so the anchor matches), the explicit per-item validity gate still REJECTS — the
@@ -6078,9 +6118,9 @@ def gate_selfcheck_tests():
                         "known_subtotal_bytes": 0, "unmeasured": 1,
                         "items": _real_items + [None]}
     rB3["cache_disk_usage"] = dict(_malformed_block)
-    res.append(("gate_check R37-1: a non-dict item is REJECTED even when evidence carries the same one (independent of the anchor)",
-                _cert(rB3, eB3, mB3, _prov, require_cache_verified=True,
-                      cache_evidence=dict(_malformed_block)) is False,
+    res.append(("gate_check R37-1: a non-dict item is REJECTED even when evidence carries the same one (independent of the anchor) for R37-1",
+                _rej(_certV(rB3, eB3, mB3, _prov, require_cache_verified=True,
+                            cache_evidence=dict(_malformed_block)), "R37-1"),
                 "rejected", "rejected"))
     # (d) a dict item MISSING its bytes field -> REJECTED (report == evidence).
     rB4, eB4, mB4 = _rep_full({1, 7, 8})
@@ -6089,9 +6129,9 @@ def gate_selfcheck_tests():
                       "known_subtotal_bytes": 0, "unmeasured": 1,
                       "items": [{"object": "Plane", "system": "Cloth"}]}
     rB4["cache_disk_usage"] = dict(_missing_bytes)
-    res.append(("gate_check R37-1: a cache item missing its bytes field is REJECTED",
-                _cert(rB4, eB4, mB4, _prov, require_cache_verified=True,
-                      cache_evidence=dict(_missing_bytes)) is False,
+    res.append(("gate_check R37-1: a cache item missing its bytes field is REJECTED for R37-1",
+                _rej(_certV(rB4, eB4, mB4, _prov, require_cache_verified=True,
+                            cache_evidence=dict(_missing_bytes)), "R37-1"),
                 "rejected", "rejected"))
     # (e) a dict item whose bytes is a STRING ('0') -> REJECTED (report == evidence);
     # int('0') would not crash the sum, so the type gate is what catches it.
@@ -6101,9 +6141,9 @@ def gate_selfcheck_tests():
                   "known_subtotal_bytes": 0, "unmeasured": 0,
                   "items": [{"object": "Plane", "system": "Cloth", "bytes": "0"}]}
     rB5["cache_disk_usage"] = dict(_str_bytes)
-    res.append(("gate_check R37-1: a cache item whose bytes is a string is REJECTED",
-                _cert(rB5, eB5, mB5, _prov, require_cache_verified=True,
-                      cache_evidence=dict(_str_bytes)) is False,
+    res.append(("gate_check R37-1: a cache item whose bytes is a string is REJECTED for R37-1",
+                _rej(_certV(rB5, eB5, mB5, _prov, require_cache_verified=True,
+                            cache_evidence=dict(_str_bytes)), "R37-1"),
                 "rejected", "rejected"))
     # (f) a dict item whose object is a non-string (123) -> REJECTED (report == evidence).
     rB6, eB6, mB6 = _rep_full({1, 7, 8})
@@ -6112,9 +6152,9 @@ def gate_selfcheck_tests():
                    "known_subtotal_bytes": 0, "unmeasured": 1,
                    "items": [{"object": 123, "system": "Cloth", "bytes": None}]}
     rB6["cache_disk_usage"] = dict(_bad_object)
-    res.append(("gate_check R37-1: a cache item whose object is not a string is REJECTED",
-                _cert(rB6, eB6, mB6, _prov, require_cache_verified=True,
-                      cache_evidence=dict(_bad_object)) is False,
+    res.append(("gate_check R37-1: a cache item whose object is not a string is REJECTED for R37-1",
+                _rej(_certV(rB6, eB6, mB6, _prov, require_cache_verified=True,
+                            cache_evidence=dict(_bad_object)), "R37-1"),
                 "rejected", "rejected"))
     # (g) POSITIVE: well-formed items, including a legitimate NULL byte size, with
     # report == evidence -> ACCEPTED. The validity gate must not reject honest nulls.
@@ -6319,46 +6359,95 @@ def gate_selfcheck_tests():
     # in the R27-1 block, which fires on complete evidence (_rep_full supplies it),
     # independently of the cache anchor. (schema=2 and an EXTRA summary bucket are
     # already covered by the R27-1 tests above.)
-    def _scan_bad(mutate):
+    def _scan_badV(mutate):
         rB, eB, mB = _rep_full({1, 7, 8})
         mutate(rB)
-        return _scan(rB, eB, mB)
+        return _scanV(rB, eB, mB)
+
+    def _scan_bad(mutate):
+        return _scan_badV(mutate).ok
     # schema must be the ACTUAL integer 1 — not True (True == 1), "1" or 1.0.
+    # R41-2: each rejection must cite R40-1, not merely be "not ok".
     for _sv, _sd in ((True, "true (True == 1)"), ("1", "the string '1'"),
                      (1.0, "the float 1.0")):
         res.append(("gate_check R40-1: schema=%s is REJECTED (schema must be the integer 1)" % _sd,
-                    _scan_bad(lambda r, _v=_sv: r.__setitem__("schema", _v)) is False,
+                    _rej(_scan_badV(lambda r, _v=_sv: r.__setitem__("schema", _v)),
+                         "R40-1"),
                     "rejected", "rejected"))
     # a check id must be a real int — not True (hash(True)==hash(1), so it would
     # impersonate id 1 in both the set comparison and the per-id lookups), "1" or 1.0.
     for _iv, _idd in ((True, "true (impersonating id 1)"), ("1", "the string '1'"),
                       (1.0, "the float 1.0")):
         res.append(("gate_check R40-1: a check id=%s is REJECTED" % _idd,
-                    _scan_bad(lambda r, _v=_iv: r["checks"][0].__setitem__("id", _v)) is False,
+                    _rej(_scan_badV(lambda r, _v=_iv: r["checks"][0].__setitem__("id", _v)),
+                         "R40-1"),
                     "rejected", "rejected"))
     # a DROPPED zero-valued summary bucket (was defaulted to 0) must be REJECTED —
     # exactly the five buckets must be present.
     res.append(("gate_check R40-1: a dropped zero-valued summary bucket is REJECTED (not defaulted to 0)",
-                _scan_bad(lambda r: r["summary"].pop("FAIL", None)) is False,
+                _rej(_scan_badV(lambda r: r["summary"].pop("FAIL", None)), "R40-1"),
                 "rejected", "rejected"))
     # a summary count EQUAL by coercion to the honest value but of the wrong TYPE
     # (float / numeric string / bool) must be REJECTED — the gate no longer coerces.
     res.append(("gate_check R40-1: a float WARNING count equal to the honest value is REJECTED (not coerced)",
-                _scan_bad(lambda r: r["summary"].__setitem__(
-                    "WARNING", float(r["summary"]["WARNING"]))) is False,
+                _rej(_scan_badV(lambda r: r["summary"].__setitem__(
+                    "WARNING", float(r["summary"]["WARNING"]))), "R40-1"),
                 "rejected", "rejected"))
     res.append(("gate_check R40-1: a numeric-string WARNING count equal to the honest value is REJECTED (not coerced)",
-                _scan_bad(lambda r: r["summary"].__setitem__(
-                    "WARNING", str(r["summary"]["WARNING"]))) is False,
+                _rej(_scan_badV(lambda r: r["summary"].__setitem__(
+                    "WARNING", str(r["summary"]["WARNING"]))), "R40-1"),
                 "rejected", "rejected"))
     res.append(("gate_check R40-1: a bool FAIL count (False == 0, the honest value) is REJECTED (not coerced)",
-                _scan_bad(lambda r: r["summary"].__setitem__("FAIL", False)) is False,
+                _rej(_scan_badV(lambda r: r["summary"].__setitem__("FAIL", False)),
+                     "R40-1"),
                 "rejected", "rejected"))
     # HONEST POSITIVE: schema=1, integer ids, exactly five integer buckets -> ACCEPTED
     # (the strict type gate never rejects an honest report).
     rH40, eH40, mH40 = _rep_full({1, 7, 8})
     res.append(("gate_check R40-1: an honest report (schema=1, int ids, five int buckets) is ACCEPTED",
                 _scan(rH40, eH40, mH40) is True, "accepted", "accepted"))
+
+    # ---- R41-1: a check IDENTIFIER in the INVOCATION evidence must be a REAL int,
+    # never a bool/float/string. ``True == 1`` and ``hash(True) == hash(1)`` (and
+    # ``1.0 == 1``), so a recorded ``true``/``1.0`` would be counted as id 1 in
+    # valid_invocations and satisfy the invocation proof as if check 1's function had
+    # run — the same impersonation R40-1 closed for the REPORT's check ids, left open
+    # in the child's invocation evidence until now. Reproduced on real Blender 5.2.3:
+    # against a genuine 27-check scan's recorded evidence, replacing invoked id 1 with
+    # ``true`` or ``1.0`` certified before this fix and is rejected after. A bad id is
+    # rejected AND dropped, so the genuine id it displaced also surfaces as "never
+    # invoked". Honest integer ids still certify (independence).
+    _bool_inv = [True if i == 1 else i for i in full27]   # id 1 -> JSON true
+    _float_inv = [1.0 if i == 1 else i for i in full27]   # id 1 -> 1.0
+    _str_inv = ["1" if i == 1 else i for i in full27]     # id 1 -> "1"
+    res.append(("gate_check R41-1: valid_invocations rejects a BOOL invoked id (true impersonating id 1)",
+                _rej(gc.valid_invocations(_bool_inv, full27), "R41-1", "never invoked"),
+                "rejected", "rejected"))
+    res.append(("gate_check R41-1: valid_invocations rejects a FLOAT invoked id (1.0 impersonating id 1)",
+                _rej(gc.valid_invocations(_float_inv, full27), "R41-1", "never invoked"),
+                "rejected", "rejected"))
+    res.append(("gate_check R41-1: valid_invocations rejects a STRING invoked id ('1')",
+                _rej(gc.valid_invocations(_str_inv, full27), "R41-1"),
+                "rejected", "rejected"))
+    res.append(("gate_check R41-1: valid_invocations ACCEPTS honest integer ids (independence)",
+                gc.valid_invocations(full27, full27).ok is True, "accepted", "accepted"))
+    # End to end: a full cert whose INVOCATION evidence carries a bool id is REJECTED
+    # citing R41-1 — the invocation-proof hole does not hide behind the report path.
+    r41, e41, m41 = _rep_full({1, 7, 8})
+    res.append(("gate_check R41-1: valid_cli_scan rejects a bool invoked id end-to-end (R41-1)",
+                _rej(gc.valid_cli_scan(2, _json.dumps(r41), _bool_inv, e41, full27,
+                                       allowed_codes=(0, 1, 2), report_meta=m41),
+                     "R41-1"),
+                "rejected", "rejected"))
+    # Defensive: a BOOL key in the returned-findings evidence (int(True) == 1) is
+    # rejected, never silently coerced to id 1 (R41-1).
+    _ev_boolkey = {i: ([["WARNING", None, "x", None]] if i in {1, 7, 8} else [])
+                   for i in full27}
+    _ev_boolkey[True] = _ev_boolkey.pop(1)  # key 1 -> bool True
+    res.append(("gate_check R41-1: a boolean findings-evidence key is REJECTED, not coerced to id 1",
+                _rej(gc.valid_cli_scan(2, _rep_find({1, 7, 8}), full27, _ev_boolkey,
+                                       full27, allowed_codes=(0, 1, 2)), "R41-1"),
+                "rejected", "rejected"))
     return res
 
 
@@ -6399,9 +6488,9 @@ EXPECTED_GROUP_COUNTS = {
     "hash_edge2_tests": 30,
     "hash_fluid_tests": 93,
     "hash_gn_tests": 75,
-    "gate_selfcheck_tests": 159,
+    "gate_selfcheck_tests": 165,
     "couldnt_verify_tests": 7,
-}  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 904
+}  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 910
 
 
 def main():
