@@ -1985,6 +1985,99 @@ restored. No merge, publication, or spending.
 
 
 ================================================================================
+ROUND 41 — BOOLEAN/FLOAT INVOCATION IDS COERCE; NEGATIVE TESTS NOT TIED TO THEIR RULE (commit 879e4a8)
+================================================================================
+
+BLOCKER R41-1 (reviewer, on commit 90fb3bf). R40 closed the type coercion in the
+REPORT (schema, check ids, summary buckets). The SAME class survived in the child's
+INVOCATION EVIDENCE. valid_invocations counted each invoked id by VALUE: `counts[i]`
+then `counts.get(expected_id)`. Because `True == 1` and `hash(True) == hash(1)` (and
+`1.0 == 1`), a recorded `true` or `1.0` where id 1 belongs was counted as id 1 and
+satisfied the whole-registry invocation proof AS IF check 1's function had run —
+exactly the impersonation R40-1 closed for the report's check ids, left open in the
+evidence that the invocation proof exists to trust. (The findings/meta evidence maps
+read JSON STRING keys through int(), so a bool there was a Python-side risk only; a
+defensive guard was added anyway.) "Contradictory cache metadata" and "missing-field
+defaults" in the evidence path were reviewed: the cache block is already fully
+cross-checked (R28-2/R29-2/R30-1/R31-2/R37-1/R38-1/R39-1) and anchored to evidence
+(R36-1), and the evidence `.get(...)` defaults all fail CLOSED (absent invoked/
+findings/provenance/cache -> rejected), so the invoked-id coercion was the live hole.
+
+REPRO (real Blender 5.2.3, before the fix; scratchpad/repro_r41_child.py +
+repro_r41_gate.py). A genuine instrumented CLI-child scan of a cloth fixture produced
+an honest 27-check report + recorded evidence that certified in full certification
+mode. Then, with everything else intact, invoked id 1 was replaced with `true` and
+(separately) with `1.0`: BOTH still certified, with NO invocation objection — the
+bool/float impersonated id 1. Unambiguous fail-open.
+
+FIX (tests/gate_check.py). valid_invocations now rejects any invoked id that is not a
+real int (bool excluded) BEFORE counting, and DROPS the bad id so the genuine id it
+displaced also surfaces as "never invoked" (double signal). Defensive bool-key guards
+were added to the returned-findings and report_meta evidence maps. Honest integer ids
+still certify (independence proven on the same genuine evidence).
+
+AFTER THE FIX (same genuine evidence): the honest report still certifies; invoked id
+1 -> `true` and -> `1.0` are BOTH rejected, each citing R41-1 and "checks never
+invoked (missing from the scan): [1]".
+
+BLOCKER R41-2 (reviewer, on commit 90fb3bf). R40-2 hardened the live _tamper helper
+to prove a targeted negative test is caused by its intended rule (not a crash, an
+unrelated defect, or an incomplete report). Many OLDER negative tests still asserted
+only `not v.ok` / `.ok is False` — a rejection for ANY reason passed them.
+
+FIX. Every negative test now proves the INTENDED rule fired:
+  * win_acceptance direct negatives (v_rd invoked-subset, v_su status-swap, v_mi
+    missing-evidence, v_dc decoy-identity, v_bad no-report, v_cr crash-after-write,
+    v_em zero-result, v_pt partial, v_ie internal-error, v_skip skipped-invocation)
+    now additionally require their intended rule/phrase in the rejection reasons.
+  * the in-suite gate_selfcheck negatives (R17..R40: evaluate_log, require_marker,
+    valid_cli_report, valid_invocations, valid_cli_scan, _scan/_cert/_scan_bad) go
+    through a `_rej(verdict, *subs)` helper that passes ONLY when the verdict is not
+    ok AND every required substring (an Rnn-n tag, or a stable phrase such as "never
+    invoked" / "crash signature present" / "below expected minimum") appears in a
+    reason. A mutation that trips a DIFFERENT rule than the one under test now fails
+    the test. (The _same_file pure-predicate asserts stay as direct booleans.)
+
+REGRESSIONS. +6 gate_selfcheck (159 -> 165; grand total 904 -> 910): valid_invocations
+rejects a bool / float / string invoked id for R41-1; ACCEPTS honest integer ids
+(independence); valid_cli_scan rejects a bool invoked id end-to-end; a boolean
+findings-evidence key is rejected (not coerced to id 1). +2 R41-1 installed-build
+checks in win_acceptance (the genuine scan's invoked id 1 -> true / -> 1.0 rejected
+for R41-1, honest baseline certifies). Every pre-existing negative assertion in both
+layers was additionally hardened to cite its intended rule (strengthens existing
+tests, adds no count).
+
+BAKED-CACHE FIXTURE INVESTIGATION (reviewer, "investigate genuine baked-cache fixture
+coverage"; scratchpad/probe_bake.py). Re-verified on real 5.2.3 with EXPLICIT disk
+cache: a grid + Cloth modifier, point_cache.use_disk_cache=True, a SAVED .blend, and
+ptcache.bake(bake=True) reporting success — still wrote ZERO .bphys files to disk (0
+files, 0 bytes), and enumerate_caches reported the live Cloth cache with
+disk_bytes=null (an HONEST unknown, the correct behaviour). CONCLUSION: a genuine
+baked disk cache cannot be driven headless on 5.2.3; a shipped pre-baked .blend +
+blendcache dir would add little over the existing planted-.bphys production-sizer
+smoke (which already drives the real sizer + builder + anchor over real 168-byte
+.bphys files) because it still would not exercise a LIVE bake->enumerate path. The
+documented limitation stands: the live-datablock-with-nonzero-disk-bytes binding is
+not exercised headless; the honest-unknown live enumeration (disk_bytes=null) is.
+
+LOCAL. 5.2.3 suite 910 passed / 0 failed (gate_selfcheck n=165, INVENTORY total=910,
+SUITE_DONE expected=910 ok=yes). win_acceptance on the rebuilt+installed extension
+84/84 (ACCEPT_DONE expected=84 ok=yes), including the two R41-1 invoked-id checks and
+every hardened negative. The local four-version Mac matrix still cannot run (only
+system 5.2.3 is installed); four-version coverage comes from Windows CI.
+
+RESULT. Four-version Windows CI run 46566450604 (headSha e29d461 = 879e4a8 + the
+push-trigger toggle) — GENUINELY PASS, verified in the downloaded log artifacts, not
+merely job "success": 4× SUITE_DONE expected=910 ok=yes with gate_selfcheck n=165 and
+INVENTORY total=910 (4.2.9 / 4.5.9 / 5.0.1 / 5.2.3); ACCEPT_DONE 84/84 expected=84
+ok=yes; both R41-1 invoked-id checks REJECTED for R41-1 with the honest baseline
+certifying; the R40-2 self-test still FAILS its targeted test (checks=[] + blender=
+9.9.9, complete=False, gate still cites R28-2); honest certify invoked=27 missing_ev=[]
+mismatch=[]; real-batch "ALL CHECKS PASSED"; zero FAIL lines anywhere. All R17-R40
+safeguards preserved. No merge, publication, or spending.
+
+
+================================================================================
 ROUND 40 — OTHER REPORT FIELDS STILL COERCE TYPES; NEGATIVE TEST NOT PROVEN COMPLETE (commit 90fb3bf)
 ================================================================================
 
