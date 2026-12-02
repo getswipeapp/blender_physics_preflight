@@ -1985,6 +1985,97 @@ restored. No merge, publication, or spending.
 
 
 ================================================================================
+ROUND 42 — FINDINGS COERCION; ALIASED EVIDENCE KEYS; CACHE CONTRADICTION; UNCONTROLLED NEGATIVES; LIVE-BINDING FIXTURE (commit 041c7eb)
+================================================================================
+
+Independent review of 879e4a8 = PARTIAL PASS: R41 invocation-list typing accepted;
+dropping malformed ids while recording the rejection judged sound. Five blockers,
+all established by source inspection; each REPRODUCED here on real Blender 5.2.3
+against a genuine 27-check scan's evidence before fixing (scratchpad/repro_r42_gate.py),
+and every honest report still certifies (no false negative introduced).
+
+R42-1 — FINDINGS COMPARISON COERCES TYPES AND NULLS. `_norm_findings` did
+``"" if x is None else str(x)`` per cell, so (a) a null object/hint and the empty
+string collapsed to one token — a report could swap a finding's null for "" (or vice
+versa) and still "match" the recorded evidence — and (b) str() flattened every value,
+so a numeric cell and its string form compared equal. A missing/null findings ARRAY
+also defaulted to []. REPRO: swapping check #1's finding object null->"" still
+certified. FIX (gate_check.py): type- and null-preserving cells (null, bool, str,
+num, other all DISTINCT); non-list rows/arrays kept as distinct bad tokens; the
+report's raw findings preserved (no null->[] coercion). AFTER: the null->"" and the
+int-5-vs-"5" swaps and a null findings array are REJECTED for R25-1; an exact match
+(nulls preserved) still certifies.
+
+R42-2 — ALIASED / COLLIDING EVIDENCE ID KEYS. valid_cli_scan did ``int(k)`` on the
+returned_findings and report_meta keys, so "01", " 1 ", "+1" (and "1_0") resolved to a
+real id, a float key truncated, and two keys could collide on one id (the second
+silently overwriting the first). REPRO: findings/meta keys "01"/" 1 "/"+1" all aliased
+id 1 and certified. FIX: a new `_canonical_int_id` accepts only a real int (bool
+excluded) or the EXACT canonical decimal string (``k == str(int(k))`` — "0" ok, "01"/
+" 1 "/"+1"/"1.0" rejected); aliases and collisions are rejected for R42-2. win_acceptance
+`_evidence` now passes the RAW string-keyed evidence so the gate validates it rather
+than pre-coercing it.
+
+R42-3 — CACHE CONTRADICTION (measured=False about nothing; error on success). A block
+``{enumerated:true, measured:false, unmeasured:0, items:[], total:null}`` certified as
+an "honest unknown" — the measured=False contradiction check required a NONEMPTY items
+list, so an empty inventory slipped through. REPRO: that block (matched in evidence,
+anchor MATCHES) certified; so did ``enumerated:true`` carrying an ``error`` field. FIX:
+reject measured=False whenever NOTHING is actually unmeasured (null_count 0 AND
+unmeasured 0), empty items included; and reject a successful enumeration
+(enumerated=True) that also carries a truthy ``error``. Honest fully-measured and
+honest partial-unknown inventories still certify.
+
+R42-4 — NEGATIVE TESTS NOT PROVEN SINGLE-CAUSE. Requiring an intended-reason substring
+did not exclude an unrelated SIMULTANEOUS defect (the R40 counterexample: schema=true
+PLUS blender="9.9.9" targeting R28-2). FIX / METHODOLOGY: a single-targeted negative is
+valid only if the OTHERWISE-VALID baseline certifies AND only the targeted mutation is
+applied — proven by REVERTING the targeted mutation and requiring certification to
+return. Added the reviewer's exact counterexample as a discriminating self-test: a clean
+single mutation (blender only) reverts to certification, while the dirty double-defect
+(schema=true remains) does NOT, so the two are distinguished and a smuggled unrelated
+defect cannot pass as a clean targeted test.
+
+R42-5 — LIVE DATABLOCK -> DISK BINDING IS EXERCISABLE HEADLESS AFTER ALL. The prior
+"needs a GUI bake" characterization was wrong. A default-location disk cache needs
+``use_disk_cache`` (a bake-only flag that does NOT persist on an unbaked cache headless
+— verified: the live cache reads use_disk=False after save). But an EXTERNAL cache
+(``use_external=True`` + ``filepath``) is disk-backed regardless and PERSISTS across
+save (scratchpad/probe_r42_binding2.py + bind5). So a live point-cache datablock CAN be
+bound to planted .bphys frames headless. New installed-acceptance fixture builds a Cloth
+sim with an external cache over VALID planted frames and drives the REAL enumerate_caches
++ cache_usage_evidence over the LIVE scene: the live datablock is bound to its on-disk
+files and MEASURED at the exact total (200 B, frames [1,2], measured block) — exercising
+the datablock-identity -> dir/prefix/index derivation -> file-sizing path the
+planted-.bphys component smoke could not reach. The documented limitation is now CLOSED.
+
+REGRESSIONS. +15 gate_selfcheck (165 -> 180; grand total 910 -> 925): R42-1 exact
+match accepted + null->"" / int-vs-string / null-array rejected; R42-2 canonical
+accepted + "01"/" 1 "/"+1" aliases + a "1"/"01" collision + a meta "01" rejected; R42-3
+measured-false-empty + error-field rejected + honest cache-free + honest partial
+accepted; R42-4 the controlled-mutation discriminating self-test. +6 win_acceptance
+(84 -> 90): R42-1 null->"" installed tamper; R42-2 "01" and " 1 " evidence-key aliases;
+R42-3 measured-false and error-field (anchor MATCHES); R42-5 the live-binding fixture.
+Every prior protection preserved.
+
+LOCAL. 5.2.3 suite 925 passed / 0 failed (gate_selfcheck n=180, INVENTORY total=925,
+SUITE_DONE expected=925 ok=yes). win_acceptance on the rebuilt+installed extension
+90/90 (ACCEPT_DONE expected=90 ok=yes), including all six R42 checks (the live-binding
+fixture measured live_disk_bytes=200, block_total=200). The local four-version Mac
+matrix still cannot run (only system 5.2.3 is installed); four-version coverage comes
+from Windows CI.
+
+RESULT. Four-version Windows CI run 46799625202 (headSha cc1d900 = 041c7eb + the
+push-trigger toggle) — GENUINELY PASS, verified in the downloaded log artifacts, not
+merely job "success": 4× SUITE_DONE expected=925 ok=yes with gate_selfcheck n=180
+(4.2.9 / 4.5.9 / 5.0.1 / 5.2.3); ACCEPT_DONE 90/90 expected=90 ok=yes; all six R42
+checks PASS, including the live-binding fixture (expect=200 live_disk_bytes=200
+frames=[1,2] block_total=200 on the real Windows build); real-batch "ALL CHECKS
+PASSED"; zero FAIL lines anywhere. All R17-R41 safeguards preserved. No merge,
+publication, or spending.
+
+
+================================================================================
 ROUND 41 — BOOLEAN/FLOAT INVOCATION IDS COERCE; NEGATIVE TESTS NOT TIED TO THEIR RULE (commit 879e4a8)
 ================================================================================
 
