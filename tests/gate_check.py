@@ -109,6 +109,25 @@ def _nonneg_int(x):
     return isinstance(x, int) and not isinstance(x, bool) and x >= 0
 
 
+def _canonical_int_id(k):
+    """R42-2: return the integer check id ONLY when ``k`` is a CANONICAL identifier
+    — a real int (bool excluded), or the exact canonical decimal string of a
+    non-negative int. Returns None for any aliased/coercible form. The earlier
+    ``int(k)`` accepted ``"01"``, ``" 1 "``, ``"+1"`` and ``"1_0"`` (all -> 1 / 10)
+    and would truncate a float key, so a tampered evidence key could resolve to a
+    real id or two distinct keys could collide on one id. A string is canonical
+    only when it is pure digits AND equals ``str(int(k))`` (so ``"0"`` is fine but
+    ``"01"``/`" 1 "`/`"+1"`/`"1.0"` are rejected); whitespace, signs, underscores
+    and fractions never pass."""
+    if isinstance(k, bool):
+        return None
+    if isinstance(k, int):
+        return k if k >= 0 else None
+    if isinstance(k, str) and k.isdigit() and k == str(int(k)):
+        return int(k)
+    return None
+
+
 def _same_file(a, b):
     """True iff paths ``a`` and ``b`` denote the SAME real file — not merely a
     matching basename (R29-1). Identity is by inode (``os.path.samefile``) when
@@ -452,11 +471,42 @@ def valid_invocations(invoked_ids, expected_ids):
     return Verdict(len(reasons) == 0, reasons, info)
 
 
+def _finding_cell(x):
+    """R42-1: a TYPE- and NULL-preserving canonical token for one finding cell
+    ([status, object, message, hint]). The earlier form did ``"" if x is None else
+    str(x)``, which (a) collapsed null and the empty string to the same token, so a
+    report could swap a genuine null object/hint for "" (or vice versa) and still
+    "match" the recorded evidence, and (b) str()-flattened every value, so a numeric
+    cell and its string form, or a bool and "True", compared equal. The tag keeps
+    null, bool, string, number and anything else DISTINCT, so the findings
+    comparison is exact — a type or null substitution no longer passes."""
+    if x is None:
+        return ("\x00null",)
+    if isinstance(x, bool):
+        return ("\x00bool", x)
+    if isinstance(x, str):
+        return ("\x00str", x)
+    if isinstance(x, (int, float)):
+        return ("\x00num", repr(x))
+    return ("\x00other", repr(x))
+
+
 def _norm_findings(rows):
-    """Order-independent canonical form of a list of [status, object, message,
-    hint] rows, for comparing a check's returned findings to the report's."""
-    return sorted([["" if x is None else str(x) for x in (row or [])]
-                   for row in (rows or [])])
+    """Order-independent, TYPE/NULL-preserving canonical form of a list of
+    [status, object, message, hint] rows, for an EXACT comparison of a check's
+    recorded findings to the report's (R25-1 / R42-1). A non-list ``rows`` or a
+    non-list row is represented as a DISTINCT bad token (never silently coerced to
+    an empty list/row), so a report that sends null/garbage where the evidence has
+    real rows — or vice versa — can never normalise to a match."""
+    if not isinstance(rows, list):
+        return [("\x00bad-rows", repr(rows))]
+    norm = []
+    for row in rows:
+        if isinstance(row, list):
+            norm.append(tuple(_finding_cell(x) for x in row))
+        else:
+            norm.append(("\x00bad-row", repr(row)))
+    return sorted(norm, key=repr)
 
 
 def _norm_cache(block):
@@ -659,32 +709,51 @@ def valid_cli_scan(returncode, text, invoked_ids, returned_findings, expected_id
     info["invoked_unique"] = vinv.info.get("unique")
     reasons.extend(vinv.reasons)
     expected = sorted(expected_ids)
-    # Normalise the recorded evidence (JSON object keys arrive as strings).
+    # R42-2: normalise the recorded findings evidence with CANONICAL id keys only.
+    # The earlier ``int(k)`` accepted aliases ("01", " 1 ", "+1") that resolved to a
+    # real id and let two distinct keys collide on one id (the second silently
+    # overwriting the first). Require a canonical id and reject aliases AND
+    # collisions outright.
     ev = {}
+    _ev_seen = {}
     for k, rows in (returned_findings or {}).items():
-        # R41-1: a bool key coerces through int() (int(True) == 1) and would key the
-        # evidence as id 1; reject it rather than silently coercing. (JSON object keys
-        # are strings, so this guards a Python-side bool key defensively.)
-        if isinstance(k, bool):
-            reasons.append("boolean check id in returned findings: %r; an evidence id "
-                           "must be a real int, never a bool (R41-1)" % (k,))
+        cid = _canonical_int_id(k)
+        if cid is None:
+            reasons.append("returned-findings evidence has a non-canonical check id "
+                           "key %r; an id key must be a real int or its exact "
+                           "canonical decimal string — never an alias such as "
+                           "'01'/' 1 '/'+1', a float or a bool (R42-2)" % (k,))
             continue
-        try:
-            ev[int(k)] = rows
-        except (TypeError, ValueError):
-            reasons.append("non-integer check id in returned findings: %r" % (k,))
+        if cid in _ev_seen:
+            reasons.append("returned-findings evidence has colliding check id keys "
+                           "%r and %r both resolving to id %d (R42-2)"
+                           % (_ev_seen[cid], k, cid))
+            continue
+        _ev_seen[cid] = k
+        ev[cid] = rows
     try:
         jd = json.loads(text)
         checks = jd.get("checks") if isinstance(jd, dict) else None
     except Exception:
         checks = None
     if isinstance(checks, list):
+        # R42-1: preserve the report's RAW findings per id — do NOT coerce a
+        # null/missing findings field to []. A dict finding becomes a
+        # [status, object, message, hint] row; anything else (a non-list findings
+        # field, or a non-dict finding) is kept raw so _norm_findings flags it as a
+        # distinct bad token rather than normalising it to an empty list that could
+        # match honest-empty evidence.
         rep_find = {}
         for c in checks:
             if isinstance(c, dict):
-                rep_find[c.get("id")] = [[f.get("status"), f.get("object"),
-                                          f.get("message"), f.get("hint")]
-                                         for f in (c.get("findings") or [])]
+                rf = c.get("findings")
+                if isinstance(rf, list):
+                    rep_find[c.get("id")] = [
+                        [f.get("status"), f.get("object"), f.get("message"),
+                         f.get("hint")] if isinstance(f, dict) else f
+                        for f in rf]
+                else:
+                    rep_find[c.get("id")] = rf  # non-list -> _norm_findings flags it
         # R25-1 (A): complete per-id evidence — a recorded return for EVERY check.
         missing_ev = [i for i in expected if i not in ev]
         info["evidence_missing"] = missing_ev
@@ -794,16 +863,28 @@ def valid_cli_scan(returncode, text, invoked_ids, returned_findings, expected_id
             # metadata. Outside certification mode the check only runs on the ids
             # that WERE recorded.
             if require_meta or report_meta:
+                # R42-2: canonical id keys only, no aliases or collisions (same rule
+                # as the findings evidence). The earlier ``int(k)`` let "01"/" 1 "
+                # alias to id 1 and let a colliding key overwrite another's meta.
                 rm = {}
+                _rm_seen = {}
                 for k, val in (report_meta or {}).items():
-                    # R41-1: a bool key (int(True) == 1) would silently become the
-                    # canonical meta for id 1; skip bool keys so they cannot coerce.
-                    if isinstance(k, bool):
+                    cid = _canonical_int_id(k)
+                    if cid is None:
+                        if require_meta:
+                            reasons.append("report_meta has a non-canonical check id "
+                                           "key %r; an id key must be a real int or "
+                                           "its exact canonical decimal string (R42-2)"
+                                           % (k,))
                         continue
-                    try:
-                        rm[int(k)] = val
-                    except (TypeError, ValueError):
-                        pass
+                    if cid in _rm_seen:
+                        if require_meta:
+                            reasons.append("report_meta has colliding check id keys "
+                                           "%r and %r both resolving to id %d (R42-2)"
+                                           % (_rm_seen[cid], k, cid))
+                        continue
+                    _rm_seen[cid] = k
+                    rm[cid] = val
                 rep_by_id = {c.get("id"): c for c in checks if isinstance(c, dict)}
                 meta_bad = []
                 for cid in expected:
@@ -905,6 +986,16 @@ def valid_cli_scan(returncode, text, invoked_ids, returned_findings, expected_id
                 reasons.append("cache_disk_usage not verified (enumerated=%r); a "
                                "failed/absent enumeration cannot certify as a zero "
                                "(R29-2)" % (enumerated,))
+            # R42-3: a SUCCESSFUL enumeration (enumerated=True) must not also carry a
+            # truthy ``error`` field — that is a self-contradiction (the honest
+            # builder sets ``error`` only on the enumerated=false failure path). A
+            # report claiming success while admitting an error is rejected, so a
+            # tamper cannot pair a fabricated success inventory with a leftover error.
+            if require_cache_verified and enumerated is True and cdu.get("error"):
+                reasons.append("cache_disk_usage claims a successful enumeration "
+                               "(enumerated=True) yet carries an error=%r; a verified "
+                               "enumeration cannot also report an error (R42-3)"
+                               % (cdu.get("error"),))
             if enumerated is not False:
                 # R38-1: ``items`` MUST be an EXPLICIT list. The earlier
                 # ``cdu.get("items") or []`` coerced a missing, null, {} or ""
@@ -1046,10 +1137,26 @@ def valid_cli_scan(returncode, text, invoked_ids, returned_findings, expected_id
                         reasons.append("cache_disk_usage claims measured=True while %d "
                                        "item(s) have an unread (null) byte size "
                                        "(R31-2)" % (null_count,))
-                    if measured is False and null_count == 0 and items:
-                        reasons.append("cache_disk_usage claims measured=False yet every "
-                                       "one of its %d item(s) has a measured byte size "
-                                       "(R31-2)" % (len(items),))
+                    # R42-3: measured=False asserts at least one enumerated cache
+                    # size could not be read. That requires a GENUINE unmeasured
+                    # cache — an item with a null byte size (null_count > 0) or a
+                    # positive unmeasured count. With NEITHER (every item measured,
+                    # OR no items at all, and unmeasured 0), a fully-enumerated scan
+                    # has every size known and is measured=True; measured=False is
+                    # then a contradiction. The earlier check required a NONEMPTY
+                    # items list, so {enumerated:true, measured:false, items:[],
+                    # unmeasured:0, total:null} slipped through as an "honest unknown"
+                    # about nothing. _um reads the unmeasured count as 0 unless it is
+                    # a real positive int (bool/None excluded).
+                    _um = (unmeasured if isinstance(unmeasured, int)
+                           and not isinstance(unmeasured, bool) and unmeasured > 0
+                           else 0)
+                    if measured is False and null_count == 0 and _um == 0:
+                        reasons.append("cache_disk_usage claims measured=False yet "
+                                       "NOTHING is unmeasured (no null-byte item and "
+                                       "unmeasured=0, over %d item(s)); a fully-"
+                                       "enumerated scan with every size known is "
+                                       "measured=True (R31-2/R42-3)" % (len(items),))
                     # R39-1: ``known_subtotal_bytes`` and ``total_bytes`` are byte
                     # COUNTS. The earlier ``int(known) != s`` / ``int(tot) != s``
                     # coerced a float (0.9 → 0), a numeric string ("0" → 0) or a

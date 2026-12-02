@@ -6440,14 +6440,164 @@ def gate_selfcheck_tests():
                      "R41-1"),
                 "rejected", "rejected"))
     # Defensive: a BOOL key in the returned-findings evidence (int(True) == 1) is
-    # rejected, never silently coerced to id 1 (R41-1).
+    # rejected, never silently coerced to id 1 (now caught by the R42-2 canonical
+    # id-key gate — a bool is not a canonical id).
     _ev_boolkey = {i: ([["WARNING", None, "x", None]] if i in {1, 7, 8} else [])
                    for i in full27}
     _ev_boolkey[True] = _ev_boolkey.pop(1)  # key 1 -> bool True
-    res.append(("gate_check R41-1: a boolean findings-evidence key is REJECTED, not coerced to id 1",
+    res.append(("gate_check R41-1/R42-2: a boolean findings-evidence key is REJECTED, not coerced to id 1",
                 _rej(gc.valid_cli_scan(2, _rep_find({1, 7, 8}), full27, _ev_boolkey,
-                                       full27, allowed_codes=(0, 1, 2)), "R41-1"),
+                                       full27, allowed_codes=(0, 1, 2)), "R42-2"),
                 "rejected", "rejected"))
+
+    # ======================== R42 regressions ============================
+    # R42-1: findings comparison is EXACT (type/null-preserving). The earlier
+    # _norm_findings did ``"" if x is None else str(x)``, so a report could swap a
+    # finding's null object/hint for "" (or a value for its string form) and still
+    # "match" the recorded evidence. Build an honest baseline, then mutate ONE
+    # finding cell; each must be REJECTED for R25-1 (the findings no longer match).
+    def _rep_find_cells(cells):
+        """27-check report: check 1 has ONE finding whose [status,object,message,
+        hint] == cells; the rest N/A. Summary/overall agree (status derives from
+        the finding's status). ev mirrors the SAME finding."""
+        checks = []
+        for i in range(1, 28):
+            if i == 1:
+                checks.append({"id": 1, "status": cells[0],
+                               "findings": [{"status": cells[0], "object": cells[1],
+                                             "message": cells[2], "hint": cells[3]}]})
+            else:
+                checks.append({"id": i, "status": "NOT APPLICABLE", "findings": []})
+        summ = {"FAIL": 0, "WARNING": 0, "UNKNOWN": 0, "PASS": 0, "NOT APPLICABLE": 26}
+        summ[cells[0]] = summ.get(cells[0], 0) + 1
+        rep = {"tool": "failsafe", "schema": 1, "checks": checks, "summary": summ,
+               "overall": cells[0] if cells[0] in ("FAIL", "WARNING", "UNKNOWN") else "PASS"}
+        ev = {i: ([list(cells)] if i == 1 else []) for i in range(1, 28)}
+        return rep, ev
+    _HONEST_CELLS = ["WARNING", None, "cloth has no collider", None]
+    _rc_ok, _ev_ok = _rep_find_cells(_HONEST_CELLS)
+    res.append(("gate_check R42-1: an EXACT findings match (null object/hint preserved) is ACCEPTED",
+                gc.valid_cli_scan(2, _json.dumps(_rc_ok), full27, _ev_ok, full27,
+                                  allowed_codes=(0, 1, 2)).ok is True,
+                "accepted", "accepted"))
+    # null object -> "" in the REPORT while evidence keeps null: must be REJECTED.
+    _rc_nz, _ = _rep_find_cells(_HONEST_CELLS)
+    _rc_nz["checks"][0]["findings"][0]["object"] = ""   # null -> ""
+    res.append(("gate_check R42-1: a report swapping a finding's null object for \"\" is REJECTED (null != \"\")",
+                _rej(gc.valid_cli_scan(2, _json.dumps(_rc_nz), full27, _ev_ok,
+                                       full27, allowed_codes=(0, 1, 2)), "R25-1"),
+                "rejected", "rejected"))
+    # message value -> a number with the same str(): str flattening must not match.
+    _rc_ty, _ev_ty = _rep_find_cells(["WARNING", None, "5", None])
+    _ev_ty[1] = [["WARNING", None, 5, None]]            # evidence has int 5, report "5"
+    res.append(("gate_check R42-1: a report sending \"5\" where evidence recorded int 5 is REJECTED (no str() flatten)",
+                _rej(gc.valid_cli_scan(2, _json.dumps(_rc_ty), full27, _ev_ty,
+                                       full27, allowed_codes=(0, 1, 2)), "R25-1"),
+                "rejected", "rejected"))
+    # a null findings ARRAY in the report (vs a real recorded finding) is REJECTED,
+    # not defaulted to [] and matched against empty.
+    _rc_na, _ = _rep_find_cells(_HONEST_CELLS)
+    _rc_na["checks"][0]["findings"] = None             # null array, not []
+    res.append(("gate_check R42-1: a null findings array (vs a real recorded finding) is REJECTED (not defaulted to [])",
+                _rej(gc.valid_cli_scan(2, _json.dumps(_rc_na), full27, _ev_ok,
+                                       full27, allowed_codes=(0, 1, 2)), "R25-1"),
+                "rejected", "rejected"))
+
+    # R42-2: evidence id keys must be CANONICAL. "01"/" 1 "/"+1" aliasing id 1, a
+    # float/bool key, two keys colliding on one id, all REJECTED; canonical ACCEPTED.
+    _rep_canon = _rep_find({1, 7, 8})
+    _ev_canon_str = {str(i): ([["WARNING", None, "x", None]] if i in {1, 7, 8} else [])
+                     for i in full27}
+    res.append(("gate_check R42-2: canonical string id keys (\"1\"..\"27\") are ACCEPTED",
+                gc.valid_cli_scan(2, _rep_canon, full27, dict(_ev_canon_str), full27,
+                                  allowed_codes=(0, 1, 2)).ok is True,
+                "accepted", "accepted"))
+    for _alias in ("01", " 1 ", "+1"):
+        _ev_al = dict(_ev_canon_str)
+        _ev_al[_alias] = _ev_al.pop("1")
+        res.append(("gate_check R42-2: a findings key %r (aliasing id 1) is REJECTED" % _alias,
+                    _rej(gc.valid_cli_scan(2, _rep_canon, full27, _ev_al, full27,
+                                           allowed_codes=(0, 1, 2)), "R42-2"),
+                    "rejected", "rejected"))
+    _ev_col = dict(_ev_canon_str)
+    _ev_col["01"] = _ev_col["1"]                       # "1" AND "01" both -> id 1
+    res.append(("gate_check R42-2: two findings keys colliding on id 1 (\"1\" and \"01\") is REJECTED",
+                _rej(gc.valid_cli_scan(2, _rep_canon, full27, _ev_col, full27,
+                                       allowed_codes=(0, 1, 2)), "R42-2"),
+                "rejected", "rejected"))
+    # meta key aliasing (requires require_meta): "01" meta key rejected.
+    _rm_ok, _erm_ok, _mm_ok = _rep_full({1, 7, 8})
+    _mm_alias = {str(k): v for k, v in _mm_ok.items()}
+    _mm_alias["01"] = _mm_alias.pop("1")
+    res.append(("gate_check R42-2: a report_meta key \"01\" (aliasing id 1) is REJECTED",
+                _rej(gc.valid_cli_scan(2, _json.dumps(_rm_ok), full27,
+                                       {str(i): v for i, v in _erm_ok.items()}, full27,
+                                       allowed_codes=(0, 1, 2), report_meta=_mm_alias,
+                                       require_meta=True), "R42-2"),
+                "rejected", "rejected"))
+
+    # R42-3: a cache block that claims measured=False while NOTHING is unmeasured
+    # (empty items, unmeasured 0) is a contradiction; so is enumerated=True carrying
+    # an error field. Both matched in evidence (anchor MATCHES) -> still REJECTED.
+    _r3a, _e3a, _m3a = _rep_full({1, 7, 8})
+    _r3a["blender"], _r3a["file"] = EXP_BL, good_file
+    _contra = {"enumerated": True, "measured": False, "unmeasured": 0, "items": [],
+               "known_subtotal_bytes": 0, "total_bytes": None}
+    _r3a["cache_disk_usage"] = dict(_contra)
+    res.append(("gate_check R42-3: measured=False with empty items + unmeasured=0 (nothing unmeasured) is REJECTED",
+                _rej(_certV(_r3a, _e3a, _m3a, _prov, require_cache_verified=True,
+                            cache_evidence=dict(_contra)), "R42-3"),
+                "rejected", "rejected"))
+    _r3b, _e3b, _m3b = _rep_full({1, 7, 8})
+    _r3b["blender"], _r3b["file"] = EXP_BL, good_file
+    _errblk = {"enumerated": True, "measured": True, "unmeasured": 0, "items": [],
+               "known_subtotal_bytes": 0, "total_bytes": 0, "error": "boom"}
+    _r3b["cache_disk_usage"] = dict(_errblk)
+    res.append(("gate_check R42-3: enumerated=True carrying an error field is REJECTED",
+                _rej(_certV(_r3b, _e3b, _m3b, _prov, require_cache_verified=True,
+                            cache_evidence=dict(_errblk)), "R42-3"),
+                "rejected", "rejected"))
+    # POSITIVE: an honest fully-measured cache-free scene (measured=True) still ACCEPTED.
+    _r3c, _e3c, _m3c = _rep_full({1, 7, 8})
+    _r3c["blender"], _r3c["file"] = EXP_BL, good_file
+    _r3c["cache_disk_usage"] = dict(_CACHE_OK)
+    res.append(("gate_check R42-3: an honest fully-measured cache-free scene (measured=True) is still ACCEPTED",
+                _cert(_r3c, _e3c, _m3c, _prov, require_cache_verified=True,
+                      cache_evidence=dict(_CACHE_OK)) is True, "accepted", "accepted"))
+    # POSITIVE: an honest partial-unknown (measured=False with a genuine null item)
+    # is NOT over-rejected by the new contradiction check.
+    _r3d, _e3d, _m3d = _rep_full({1, 7, 8})
+    _r3d["blender"], _r3d["file"] = EXP_BL, good_file
+    _part = {"enumerated": True, "measured": False, "total_bytes": None,
+             "known_subtotal_bytes": 0, "unmeasured": 1,
+             "items": [{"object": "a", "system": "Cloth", "bytes": None}]}
+    _r3d["cache_disk_usage"] = dict(_part)
+    res.append(("gate_check R42-3: an honest partial-unknown cache (measured=False, one null item) is still ACCEPTED",
+                _cert(_r3d, _e3d, _m3d, _prov, require_cache_verified=True,
+                      cache_evidence=dict(_part)) is True, "accepted", "accepted"))
+
+    # R42-4: a single-targeted negative test is valid only if the OTHERWISE-VALID
+    # baseline certifies AND only the targeted mutation is applied — proven by
+    # REVERTING the targeted mutation and requiring certification to return. The
+    # reviewer's counterexample: schema=true PLUS blender="9.9.9" targeting R28-2.
+    # A CLEAN single mutation (blender only) reverts to certification; the DIRTY
+    # double-defect does NOT (schema=true remains), so the methodology distinguishes
+    # them and a smuggled unrelated defect cannot pass as a clean targeted test.
+    _b4r, _b4e, _b4m = _rep_full({1, 7, 8})
+    _b4r["blender"], _b4r["file"] = EXP_BL, good_file
+    _base_certifies = _cert(_b4r, _b4e, _b4m, _prov) is True
+    # clean: only blender mutated -> rejected for R28-2, and reverting it certifies.
+    _clean = _json.loads(_json.dumps(_b4r)); _clean["blender"] = "9.9.9"
+    _clean_rej = _rej(_certV(_clean, _b4e, _b4m, _prov), "R28-2")
+    _clean_rev = _json.loads(_json.dumps(_clean)); _clean_rev["blender"] = EXP_BL
+    _clean_reverts = _cert(_clean_rev, _b4e, _b4m, _prov) is True
+    # dirty: schema=true + blender=9.9.9 -> reverting blender STILL rejects (schema).
+    _dirty = _json.loads(_json.dumps(_b4r)); _dirty["blender"] = "9.9.9"; _dirty["schema"] = True
+    _dirty_rev = _json.loads(_json.dumps(_dirty)); _dirty_rev["blender"] = EXP_BL
+    _dirty_not_clean = _cert(_dirty_rev, _b4e, _b4m, _prov) is False
+    res.append(("gate_check R42-4: a clean single-mutation negative (revert restores certification) is DISTINGUISHED from a double-defect one",
+                (_base_certifies and _clean_rej and _clean_reverts and _dirty_not_clean),
+                "distinguished", "distinguished"))
     return res
 
 
@@ -6488,9 +6638,9 @@ EXPECTED_GROUP_COUNTS = {
     "hash_edge2_tests": 30,
     "hash_fluid_tests": 93,
     "hash_gn_tests": 75,
-    "gate_selfcheck_tests": 165,
+    "gate_selfcheck_tests": 180,
     "couldnt_verify_tests": 7,
-}  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 910
+}  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 925
 
 
 def main():

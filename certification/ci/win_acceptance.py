@@ -125,7 +125,15 @@ results = []  # (name, ok, detail)
 # assertion here — v_rd / v_su / v_mi / v_dc / v_bad / v_cr / v_em / v_pt / v_ie /
 # v_skip — to require its INTENDED rule in the rejection reasons; that strengthens
 # existing checks, it does not add any.)
-EXPECTED_ACCEPT_CHECKS = 84
+# R42 adds: SIX checks — (R42-1) a report swapping a finding's null object/hint for ""
+# is REJECTED for R25-1 (exact, type/null-preserving findings match); (R42-2) a
+# findings-evidence key aliased "1"->"01" and "1"->" 1 " is REJECTED for R42-2
+# (canonical id keys only); (R42-3) a cache claiming measured=False with nothing
+# unmeasured, and a successful enumeration carrying an error field, each REJECTED for
+# R42-3 (anchor MATCHES); (R42-5) the LIVE datablock -> on-disk binding, driven
+# end-to-end via an EXTERNAL disk cache over planted frames, measures the exact nonzero
+# byte total — the binding the planted-.bphys component smoke could not exercise -> 90.
+EXPECTED_ACCEPT_CHECKS = 90
 
 # R22-1: the saved cloth fixture structurally guarantees these registered checks
 # EXECUTE (reach a non-N/A verdict), so a scan that ran fewer (e.g. engine.run_all
@@ -485,8 +493,12 @@ def main():
 
     def _evidence(inv):
         ids = list((inv or {}).get("invoked", []))
-        finds = {int(k): v for k, v in (inv or {}).get("findings", {}).items()}
-        meta = {int(k): v for k, v in (inv or {}).get("meta", {}).items()}
+        # R42-2: pass the findings/meta evidence with its RAW (JSON string) keys so
+        # the gate validates them canonically. Pre-coercing with int(k) here would
+        # collapse an aliased key ("01", " 1 ") to a real id BEFORE the gate could
+        # reject it.
+        finds = dict((inv or {}).get("findings", {}) or {})
+        meta = dict((inv or {}).get("meta", {}) or {})
         prov = (inv or {}).get("provenance")
         cache = (inv or {}).get("cache")
         return ids, finds, meta, prov, cache
@@ -1142,6 +1154,86 @@ def main():
         "CLI child whose INVOCATION evidence records a float id (1.0 impersonating "
         "id 1) is REJECTED for R41-1 (honest baseline certifies)", 1.0)
 
+    # R42-1 on the REAL INSTALLED build: the findings comparison is EXACT
+    # (type/null-preserving). A report that swaps a genuine finding's null
+    # object/hint for "" (or a value for its string form) no longer matches the
+    # recorded evidence. The honest baseline (v_ok) certifies; the swap is REJECTED
+    # for R25-1. The report stays complete and the recorded evidence is untouched.
+    def _report_cache_or_find_tamper(label, mutate, *tags):
+        _d = json.loads(raw_ok)
+        changed = mutate(_d)
+        v = _certify(rc_ok, decl_ok, json.dumps(_d), out_ok, inv_ok,
+                     required_ids=CLOTH_REQUIRED_IDS)
+        ok = bool(changed) and (not v.ok) and all(
+            any(t in r for r in v.reasons) for t in tags)
+        check(label, ok, "changed=%s honest=%s -> %s"
+              % (bool(changed), v_ok.ok, "; ".join(v.reasons)[:150]))
+
+    def _swap_null_cell(_d):
+        for c in _d.get("checks", []):
+            for f in (c.get("findings") or []):
+                if f.get("object") is None:
+                    f["object"] = ""           # null -> "" (evidence keeps null)
+                    return "object"
+                if f.get("hint") is None:
+                    f["hint"] = ""
+                    return "hint"
+        return None
+    _report_cache_or_find_tamper(
+        "CLI child whose report swaps a finding's null object/hint for \"\" is "
+        "REJECTED for R25-1 (exact, type/null-preserving findings match) (R42-1)",
+        _swap_null_cell, "R25-1")
+
+    # R42-2 on the REAL INSTALLED build: a findings-evidence id key must be CANONICAL.
+    # Aliasing the recorded key "1" to "01" / " 1 " (both int('..')==1) is REJECTED
+    # for R42-2, where the honest baseline certifies.
+    def _evidence_key_tamper(label, newkey):
+        inv_t = json.loads(json.dumps(inv_ok))     # deep copy of the recorded evidence
+        f = inv_t.get("findings", {})
+        changed = "1" in f
+        if changed:
+            f[newkey] = f.pop("1")                 # key "1" -> alias
+        v = _certify(rc_ok, decl_ok, raw_ok, out_ok, inv_t,
+                     required_ids=CLOTH_REQUIRED_IDS)
+        ok = changed and (not v.ok) and any("R42-2" in r for r in v.reasons)
+        check(label, ok, "changed=%s honest=%s -> %s"
+              % (changed, v_ok.ok,
+                 "; ".join(r for r in v.reasons if "R42-2" in r)[:150]))
+    _evidence_key_tamper(
+        "CLI child whose findings-evidence key \"1\" is aliased to \"01\" is REJECTED "
+        "for R42-2 (canonical id keys only)", "01")
+    _evidence_key_tamper(
+        "CLI child whose findings-evidence key \"1\" is aliased to \" 1 \" is REJECTED "
+        "for R42-2", " 1 ")
+
+    # R42-3 on the REAL INSTALLED build: a cache block that claims measured=False
+    # while NOTHING is unmeasured (empty items, unmeasured 0), or a successful
+    # enumeration carrying an error field, is a contradiction. Set BOTH the report
+    # and the recorded evidence to the block (anchor MATCHES) so R42-3 — not the
+    # R36-1 anchor — is what rejects. Honest baseline certifies.
+    def _cache_contra_tamper(label, block, *tags):
+        _d = json.loads(raw_ok)
+        _d["cache_disk_usage"] = dict(block)
+        inv_t = json.loads(json.dumps(inv_ok))
+        inv_t["cache"] = dict(block)
+        v = _certify(rc_ok, decl_ok, json.dumps(_d), out_ok, inv_t,
+                     required_ids=CLOTH_REQUIRED_IDS)
+        ok = (not v.ok) and all(any(t in r for r in v.reasons) for t in tags) \
+            and v.info.get("cache_anchored") is True
+        check(label, ok, "anchored=%s honest=%s -> %s"
+              % (v.info.get("cache_anchored"), v_ok.ok,
+                 "; ".join(r for r in v.reasons if "R42-3" in r)[:150]))
+    _cache_contra_tamper(
+        "CLI child whose cache claims measured=False with empty items + unmeasured=0 "
+        "(nothing unmeasured, anchor MATCHES) is REJECTED for R42-3",
+        {"enumerated": True, "measured": False, "unmeasured": 0, "items": [],
+         "known_subtotal_bytes": 0, "total_bytes": None}, "R42-3")
+    _cache_contra_tamper(
+        "CLI child whose cache claims a successful enumeration carrying an error field "
+        "(anchor MATCHES) is REJECTED for R42-3",
+        {"enumerated": True, "measured": True, "unmeasured": 0, "items": [],
+         "known_subtotal_bytes": 0, "total_bytes": 0, "error": "boom"}, "R42-3")
+
     # R31-1 repro on the REAL INSTALLED build: the cache_inspect size helpers must
     # propagate a per-file measurement failure as unknown (None), never a silently
     # understated partial or a false verified zero, while a genuine 0-byte file
@@ -1666,6 +1758,78 @@ def main():
           "nonzero figure, the builder emits a measured block, and a float tamper "
           "breaks the anchor (R39 NOTE — not two trivially-empty inventories)",
           _ne_ok, _ne_detail)
+
+    # R42-5 (reviewer): the LIVE-DATABLOCK -> on-disk binding, previously documented
+    # as untested headless. A GUI bake is NOT required: an EXTERNAL disk cache
+    # (use_external=True + filepath) is disk-backed regardless of the bake-only
+    # use_disk_cache flag and PERSISTS across save, so a live point-cache datablock
+    # can be bound to planted .bphys files and measured end-to-end. Build a Cloth sim
+    # with an external cache pointing at a dir of VALID planted frames, then drive the
+    # REAL enumerate_caches + cache_usage_evidence over the LIVE scene and confirm the
+    # live datablock is bound to and measured at the exact byte total — exercising the
+    # datablock identity -> dir/prefix/index derivation -> file sizing path that the
+    # planted-.bphys component smoke (R39) could not. No fail-open: any error FAILS.
+    try:
+        _ci_lb = _il.import_module(MOD + ".cache_inspect")
+        _rep_lb = _il.import_module(MOD + ".report")
+        _lbd = tempfile.mkdtemp(prefix="acc_r42_livebind_")
+        for _o in list(bpy.data.objects):
+            bpy.data.objects.remove(_o, do_unlink=True)
+        bpy.ops.mesh.primitive_grid_add(size=2, x_subdivisions=6, y_subdivisions=6)
+        _lob = bpy.context.active_object
+        _lob.name = "ClothSimLB"
+        _lmod = _lob.modifiers.new(name="Cloth", type="CLOTH")
+        _lpc = _lmod.point_cache
+        _extdir = os.path.join(_lbd, "extcache")
+        os.makedirs(_extdir, exist_ok=True)
+        _lpc.use_external = True
+        _lpc.filepath = _extdir
+        _lpc.index = 0
+        _lpc.frame_start = 1
+        _lpc.frame_end = 2
+        bpy.ops.wm.save_as_mainfile(filepath=os.path.join(_lbd, "live bind.blend"))
+        _lpc = _lob.modifiers[0].point_cache  # re-fetch after save
+        _cdir, _pfx, _raw = _ci_lb._point_cache_dir_and_prefix(
+            _lob, _lpc, bool(_lpc.use_external))
+        _lidx = int(_lpc.index)
+        os.makedirs(_cdir, exist_ok=True)
+        # Valid Cloth (type 2) frame bodies, layout verified on all four versions.
+        _lbody = (b"BPHYSICS" + (2).to_bytes(4, "little") + (9).to_bytes(4, "little")
+                  + (1).to_bytes(4, "little") + b"\x22" * 80)
+        _lframes = (1, 2)
+        for _fr in _lframes:
+            with open(os.path.join(_cdir, "%s_%06d_%02d.bphys"
+                                   % (_pfx, _fr, _lidx)), "wb") as _fh:
+                _fh.write(_lbody)
+        _lexpect = len(_lbody) * len(_lframes)
+        _lentries = list(_ci_lb.enumerate_caches(bpy.context.scene))
+        _lmine = [e for e in _lentries if getattr(e, "system", None) == "Cloth"]
+        _lblock = _rep_lb.cache_usage_evidence()
+        _live_ok = (len(_lmine) == 1
+                    and _lmine[0].disk_bytes == _lexpect
+                    and sorted(getattr(_lmine[0], "frames_present", []) or []) == [1, 2]
+                    and isinstance(_lblock, dict)
+                    and _lblock.get("measured") is True
+                    and _lblock.get("total_bytes") == _lexpect
+                    and len(_lblock.get("items") or []) == 1
+                    and _lblock["items"][0].get("bytes") == _lexpect
+                    and _lexpect > 0)
+        _live_detail = ("expect=%d live_disk_bytes=%r frames=%r block_total=%r"
+                        % (_lexpect,
+                           _lmine[0].disk_bytes if _lmine else None,
+                           sorted(getattr(_lmine[0], "frames_present", []) or [])
+                           if _lmine else None,
+                           _lblock.get("total_bytes") if isinstance(_lblock, dict)
+                           else None))
+    except Exception as _exc_lb:
+        _live_ok = False
+        _live_detail = "live-binding fixture raised: %r" % (_exc_lb,)
+    check("LIVE datablock -> on-disk binding (external disk cache, planted frames): "
+          "the REAL enumerate_caches binds the live point-cache datablock to its "
+          "on-disk files and measures the exact nonzero byte total end-to-end, and "
+          "cache_usage_evidence emits a measured block — the binding the planted-"
+          ".bphys component smoke could not exercise (R42-5)",
+          _live_ok, _live_detail)
 
     _finish()
 
