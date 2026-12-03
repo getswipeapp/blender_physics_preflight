@@ -1985,6 +1985,91 @@ restored. No merge, publication, or spending.
 
 
 ================================================================================
+ROUND 43 — FINDING SCHEMA; EXTRA EVIDENCE KEYS; FALSY ERROR KEY; UNCONTROLLED SHARED HELPERS; FIXTURE DERIVATION (commit b824745)
+================================================================================
+
+Independent review of 041c7eb = PARTIAL PASS. Five required fixes, all source-
+inspection; R43-1/2/3 REPRODUCED on real Blender 5.2.3 against a genuine 27-check
+scan's evidence before fixing (scratchpad/repro_r43_gate.py); honest reports still
+certify.
+
+R43-1 — FINDING SCHEMA NOT VALIDATED. valid_cli_scan extracted finding fields with
+``f.get(...)``, which returns None whether a field is null OR absent — so deleting a
+finding's "hint" key (recorded value null) still matched — and a RAW ARRAY
+["WARNING",null,"x",null] carried through ``rep_find`` unchanged and impersonated a
+proper finding dict. REPRO: a raw-array finding certified. FIX: validate the report's
+finding SHAPE/TYPES INDEPENDENTLY of the evidence match — each finding a dict with
+EXACTLY {status, object, message, hint}, status a known string, object/hint a
+string-or-null, message a string; a non-list findings field or non-dict finding is
+rejected (R43-1). Matching malformed report/evidence no longer certifies. (_rep_find
+updated to emit the full production finding schema.)
+
+R43-2 — EXTRA EVIDENCE KEYS IGNORED. The canonical-key fix validated each key, but the
+``for cid in expected`` matching loop IGNORED an EXTRA canonical key ("28" alongside
+1..27). REPRO: an extra evidence key "28" certified. FIX: require the returned_findings
+AND report_meta key sets to be EXACTLY the registry — an id outside 1..27 is rejected
+(R43-2).
+
+R43-3 — FALSY ERROR KEY ON SUCCESS. ``cdu.get("error")`` only rejected a TRUTHY error,
+so a falsy one (null/false/0/""/[]) on a successful enumeration slipped through — even
+matched in the evidence. REPRO: error=None/False/0/""/[] all certified on
+enumerated=True. FIX: reject the ``error`` KEY's PRESENCE on enumerated=True, whatever
+its value; the production success schema omits it entirely (R43-3).
+
+R43-4 — REVERSION ONLY IN A SELF-TEST. R42-4's revert-restores-certification idea lived
+only in one self-test; the shared helpers (run_tests._rej, win_acceptance._tamper)
+still permitted a smuggled simultaneous defect. FIX: bake reversion into shared
+controlled helpers — _ctl (run_tests) and _ctl_report (win_acceptance): a targeted
+negative is valid only if (1) the honest baseline certifies, (2) baseline+mutation is
+rejected citing the intended rule, (3) baseline+mutation+revert CERTIFIES AGAIN. Step
+(3) is the discriminator: a smuggled defect survives an incomplete reversion and fails
+it. Applied to the R40-1 family and the report-field tampers (overall/blender/file/
+schema/id). REPRODUCED the reviewer's exact case THROUGH THE REAL HELPER: schema=true
+PLUS blender="9.9.9" with a revert that only undoes blender leaves schema=true, so
+reversion does not restore and the helper FLAGS it (ok False); the clean single mutation
+(blender only) passes. Verified on real Blender (acceptance): clean=True, dirty=False.
+
+R43-5 — FIXTURE DERIVATION COULD MASK A BUG. The R42-5 live-binding fixture named its
+planted frames via the PRODUCTION _point_cache_dir_and_prefix, so a derivation bug
+would be masked (plant and scan share it). FIX: compute the expected prefix/dir/index
+INDEPENDENTLY (HEX(name), abspath(filepath), index) and cross-check the production
+derivation against it before planting; the scan only finds the independently-named
+files if the production derivation agrees (deriv_ok=True, indep_prefix == prod_prefix ==
+436C6F746853696D4C42, live_disk_bytes=200). Added a DEFAULT-location derivation check
+(_point_cache_dir_and_prefix returns the independently-expected blendcache_<base> dir
+and HEX(name) prefix) — the default-location binding verified independently, since a
+live measured default-location bind cannot be driven headless (use_disk_cache is a
+bake-only flag that does not persist on an unbaked cache).
+
+REGRESSIONS. +16 gate_selfcheck (180 -> 196; grand total 925 -> 941): R43-1 honest
+full-schema accepted + 6 malformed findings + non-list findings rejected; R43-2 extra
+findings key + extra meta key rejected; R43-3 five falsy error values rejected; R43-4
+the double-defect flagged through the REAL _ctl helper. The R40-1 family converted to
+the controlled _ctl helper. +11 win_acceptance (90 -> 101): R43-1 drop-hint + raw-array;
+R43-2 extra findings/meta key; R43-3 five falsy error values; R43-4 the double-defect
+through the REAL _ctl_report helper; R43-5 the default-location derivation. Five
+report-field tampers converted to the controlled _ctl_report helper; the live-binding
+fixture re-planted under an independent prefix. All prior protections preserved.
+
+LOCAL. 5.2.3 suite 941 passed / 0 failed (gate_selfcheck n=196, INVENTORY total=941,
+SUITE_DONE expected=941 ok=yes). win_acceptance on the rebuilt+installed extension
+101/101 (ACCEPT_DONE expected=101 ok=yes). The local four-version Mac matrix still
+cannot run (only system 5.2.3 is installed); four-version coverage comes from Windows
+CI.
+
+RESULT. Four-version Windows CI run 47011808581 (headSha ed5f0ad = b824745 + the
+push-trigger toggle) — GENUINELY PASS, verified in the downloaded log artifacts, not
+merely job "success": 4× SUITE_DONE expected=941 ok=yes with gate_selfcheck n=196
+(4.2.9 / 4.5.9 / 5.0.1 / 5.2.3); ACCEPT_DONE 101/101 expected=101 ok=yes; the R43-4
+controlled helper reproduced the double-defect correctly (clean=True, dirty=False); the
+live-binding fixture's independent derivation matched (deriv_ok=True, indep_prefix ==
+prod_prefix == 436C6F746853696D4C42) and the default-location derivation matched
+(exp_prefix == got_prefix == 4465664C6F6353696D); 12 R43 acceptance checks PASS;
+real-batch "ALL CHECKS PASSED"; zero FAIL lines anywhere. All R17-R42 safeguards
+preserved. No merge, publication, or spending.
+
+
+================================================================================
 ROUND 42 — FINDINGS COERCION; ALIASED EVIDENCE KEYS; CACHE CONTRADICTION; UNCONTROLLED NEGATIVES; LIVE-BINDING FIXTURE (commit 041c7eb)
 ================================================================================
 
