@@ -133,7 +133,19 @@ results = []  # (name, ok, detail)
 # R42-3 (anchor MATCHES); (R42-5) the LIVE datablock -> on-disk binding, driven
 # end-to-end via an EXTERNAL disk cache over planted frames, measures the exact nonzero
 # byte total — the binding the planted-.bphys component smoke could not exercise -> 90.
-EXPECTED_ACCEPT_CHECKS = 90
+# R43 adds: ELEVEN checks — (R43-1) a report that drops a finding's "hint" key, and one
+# that replaces a finding dict with a raw array, each REJECTED for R43-1 (finding-shape
+# gate, independent of evidence); (R43-2) an EXTRA findings-evidence key "28" and an
+# extra meta key "28" each REJECTED for R43-2 (exact registry key set); (R43-3) a
+# successful enumeration carrying a FALSY error key (null/false/0/""/[]) — five values —
+# each REJECTED for R43-3; (R43-4) the schema=true+blender double-defect FLAGGED through
+# the REAL controlled helper (clean single passes, double-defect fails reversion); and
+# (R43-5) the DEFAULT-location derivation checked independently -> 101. (R43-4 also
+# CONVERTS five report-field tampers — overall / blender / file / schema / id — to the
+# controlled _ctl_report helper with reversion validation; and R43-5 re-plants the
+# live-binding fixture under an INDEPENDENTLY-computed prefix/dir/index so a derivation
+# bug cannot be masked. Those strengthen existing checks, they do not add any.)
+EXPECTED_ACCEPT_CHECKS = 101
 
 # R22-1: the saved cloth fixture structurally guarantees these registered checks
 # EXECUTE (reach a non-N/A verdict), so a scan that ran fewer (e.g. engine.run_all
@@ -652,6 +664,45 @@ def main():
         ok, detail = _tamper_outcome(post, label)
         check(label, ok, detail)
 
+    # R43-4: a CONTROLLED negative on the REAL honest baseline, with reversion
+    # validation baked into the shared helper (not a one-off self-test). ``mutate``
+    # and ``revert`` edit st in place: st['report'] (the parsed honest report) and
+    # st['inv'] (the recorded evidence). The helper proves: (1) the baseline
+    # certifies; (2) baseline+mutate is REJECTED citing the intended rule(s); (3)
+    # baseline+mutate+revert certifies AGAIN. Step (3) is the discriminator — a
+    # smuggled simultaneous unrelated defect survives an incomplete reversion and
+    # fails step (3), so the test is FLAGGED (ok False), not passed. Reuses the
+    # genuine honest child artifacts (raw_ok report + inv_ok evidence), which v_ok
+    # already proved certify, so each test is a single controlled mutation of a
+    # provably-certifying real scan.
+    def _ctl_report_outcome(mutate, revert, *tags):
+        def _mk():
+            return {"report": json.loads(raw_ok),
+                    "inv": json.loads(json.dumps(inv_ok))}
+
+        def _run(st):
+            return _certify(rc_ok, decl_ok, json.dumps(st["report"]), out_ok,
+                            st["inv"], required_ids=CLOTH_REQUIRED_IDS)
+        base_ok = _run(_mk()).ok
+        stm = _mk()
+        mutate(stm)
+        vm = _run(stm)
+        rejected = (not vm.ok) and all(any(t in r for r in vm.reasons) for t in tags)
+        strv = _mk()
+        mutate(strv)
+        revert(strv)
+        reverts = _run(strv).ok
+        ok = bool(base_ok and rejected and reverts)
+        detail = ("base=%s rejected=%s reverts=%s -> %s"
+                  % (base_ok, rejected, reverts, "; ".join(vm.reasons)[:110]))
+        return ok, detail
+
+    def _ctl_report(label, mutate, revert, *tags):
+        ok, detail = _ctl_report_outcome(mutate, revert, *tags)
+        check(label, ok, detail)
+
+    _H = json.loads(raw_ok)   # pristine honest report, for reversion to honest values
+
     # R39-2 DISCRIMINATING self-tests of the hardened helper, on THIS build: prove
     # that the two vacuous-pass classes the old ``not v_.ok`` helper admitted now
     # FAIL the targeted test, and that a correctly-targeted tamper still PASSES.
@@ -703,8 +754,12 @@ def main():
           "(hardened _tamper requires a COMPLETE, otherwise-valid report)",
           _r402_ok is False and _r402_cites is True, _r402_det)
 
-    _tamper(OVERALL_LIE, "overall_expected",
-            "CLI child whose report lies overall=PASS (real WARNING) is REJECTED (R26-1)")
+    # R43-4: controlled (revert-restores) on the real honest baseline.
+    _ctl_report(
+        "CLI child whose report lies overall=PASS (real WARNING) is REJECTED (R26-1, "
+        "controlled: revert restores certification)",
+        lambda st: st["report"].__setitem__("overall", "PASS"),
+        lambda st: st["report"].__setitem__("overall", _H["overall"]), "R26-1")
     _tamper(STATUS_LIE, "status_mismatch",
             "CLI child whose report flips a check status to PASS is REJECTED (R26-1)")
     _tamper(SUMMARY_LIE, "overall_expected",
@@ -734,16 +789,18 @@ def main():
                      "out = _j.dumps(_d)\n")
     _tamper(MISSING_FIELD, "meta_mismatch",
             "CLI child whose report omits a per-check metadata field is REJECTED (R28-1)")
-    # R28-2 repros: the report claims a different Blender version / .blend file
-    # than the child actually ran (provenance stays truthful in the sidecar).
-    BLENDER_LIE = ("import json as _j\n_d = _j.loads(out)\n"
-                   "_d['blender'] = '9.9.9'\nout = _j.dumps(_d)\n")
-    _tamper(BLENDER_LIE, "overall_expected",
-            "CLI child whose report claims a different Blender version is REJECTED (R28-2)")
-    FILE_LIE = ("import json as _j\n_d = _j.loads(out)\n"
-                "_d['file'] = '/evil/other.blend'\nout = _j.dumps(_d)\n")
-    _tamper(FILE_LIE, "overall_expected",
-            "CLI child whose report claims a different .blend file is REJECTED (R28-2)")
+    # R28-2 repros (controlled): the report claims a different Blender version /
+    # .blend file than the child actually ran; revert restores certification.
+    _ctl_report(
+        "CLI child whose report claims a different Blender version is REJECTED "
+        "(R28-2, controlled: revert restores)",
+        lambda st: st["report"].__setitem__("blender", "9.9.9"),
+        lambda st: st["report"].__setitem__("blender", _H["blender"]), "R28-2")
+    _ctl_report(
+        "CLI child whose report claims a different .blend file is REJECTED "
+        "(R28-2, controlled: revert restores)",
+        lambda st: st["report"].__setitem__("file", "/evil/other.blend"),
+        lambda st: st["report"].__setitem__("file", _H["file"]), "R28-2")
 
     # R29-1 repro: the child really opens a DIFFERENT file that shares the
     # fixture's basename. Provenance stays truthful (it records the decoy it
@@ -1095,18 +1152,22 @@ def main():
     # STILL certified. These report-field tampers keep the report COMPLETE and the
     # recorded evidence intact — so the hardened _tamper (R40-2) accepts them as
     # genuine targeted negatives — and each must now be REJECTED FOR R40-1.
-    SCHEMA_TRUE_LIE = ("import json as _j\n_d = _j.loads(out)\n"
-                       "_d['schema'] = True\nout = _j.dumps(_d)\n")
-    _tamper(SCHEMA_TRUE_LIE, "overall_expected",
-            "CLI child whose report sets schema=true (JSON true, == 1) is REJECTED "
-            "(R40-1)")
-    ID_TRUE_LIE = ("import json as _j\n_d = _j.loads(out)\n"
-                   "for _c in _d['checks']:\n"
-                   "    if _c.get('id') == 1:\n        _c['id'] = True\n        break\n"
-                   "out = _j.dumps(_d)\n")
-    _tamper(ID_TRUE_LIE, "overall_expected",
-            "CLI child whose report gives a check id=true (impersonating id 1) is "
-            "REJECTED (R40-1)")
+    # R40-1 schema/id (controlled: revert restores certification).
+    _ctl_report(
+        "CLI child whose report sets schema=true (JSON true, == 1) is REJECTED "
+        "(R40-1, controlled: revert restores)",
+        lambda st: st["report"].__setitem__("schema", True),
+        lambda st: st["report"].__setitem__("schema", _H["schema"]), "R40-1")
+
+    def _set_id1(st, val):
+        for _c in st["report"]["checks"]:
+            if _c.get("id") == 1 or _c.get("id") is True:
+                _c["id"] = val
+                return
+    _ctl_report(
+        "CLI child whose report gives a check id=true (impersonating id 1) is "
+        "REJECTED (R40-1, controlled: revert restores)",
+        lambda st: _set_id1(st, True), lambda st: _set_id1(st, 1), "R40-1")
     SUMMARY_FLOAT_LIE = ("import json as _j\n_d = _j.loads(out)\n"
                          "_s = _d['summary']\n"
                          "_k = next((k for k in _s if _s[k]), 'NOT APPLICABLE')\n"
@@ -1233,6 +1294,83 @@ def main():
         "(anchor MATCHES) is REJECTED for R42-3",
         {"enumerated": True, "measured": True, "unmeasured": 0, "items": [],
          "known_subtotal_bytes": 0, "total_bytes": 0, "error": "boom"}, "R42-3")
+
+    # ===================== R43 on the REAL INSTALLED build =====================
+    # R43-1: the report's finding SHAPE/TYPES are validated independently of the
+    # evidence match. On the genuine report, drop a finding's "hint" key or replace
+    # a finding dict with a raw array -> REJECTED for R43-1, honest baseline certifies.
+    def _drop_a_hint(_d):
+        for _c in _d.get("checks", []):
+            for _f in (_c.get("findings") or []):
+                if "hint" in _f:
+                    del _f["hint"]
+                    return "hint"
+        return None
+    _report_cache_or_find_tamper(
+        "CLI child whose report drops a finding's 'hint' key is REJECTED for R43-1 "
+        "(finding-shape gate, independent of evidence)",
+        _drop_a_hint, "R43-1")
+
+    def _raw_array_finding(_d):
+        for _c in _d.get("checks", []):
+            _fs = _c.get("findings") or []
+            if _fs and isinstance(_fs[0], dict):
+                _f = _fs[0]
+                _fs[0] = [_f.get("status"), _f.get("object"), _f.get("message"),
+                          _f.get("hint")]
+                return "array"
+        return None
+    _report_cache_or_find_tamper(
+        "CLI child whose report replaces a finding dict with a raw array is REJECTED "
+        "for R43-1", _raw_array_finding, "R43-1")
+
+    # R43-2: an EXTRA findings-evidence key "28" (outside the 1..27 registry) is
+    # REJECTED, not ignored by the expected-id loop. Honest baseline certifies.
+    def _extra_evidence_key_tamper(label, which):
+        inv_t = json.loads(json.dumps(inv_ok))
+        inv_t.setdefault(which, {})["28"] = ([["WARNING", None, "ghost", None]]
+                                             if which == "findings"
+                                             else {"display": "g", "name": "g",
+                                                   "group": "g"})
+        v = _certify(rc_ok, decl_ok, raw_ok, out_ok, inv_t,
+                     required_ids=CLOTH_REQUIRED_IDS)
+        ok = (not v.ok) and any("R43-2" in r for r in v.reasons)
+        check(label, ok, "honest=%s -> %s"
+              % (v_ok.ok, "; ".join(r for r in v.reasons if "R43-2" in r)[:140]))
+    _extra_evidence_key_tamper(
+        "CLI child whose findings-evidence carries an EXTRA key \"28\" (outside the "
+        "registry) is REJECTED for R43-2", "findings")
+    _extra_evidence_key_tamper(
+        "CLI child whose meta-evidence carries an EXTRA key \"28\" is REJECTED for "
+        "R43-2", "meta")
+
+    # R43-3: a successful enumeration carrying a FALSY 'error' key (null/false/0/""/[])
+    # is REJECTED — the production success schema omits it entirely. Anchor MATCHES.
+    for _ferr in (None, False, 0, "", []):
+        _cache_contra_tamper(
+            "CLI child whose cache reports a successful enumeration with a FALSY "
+            "error=%r key (anchor MATCHES) is REJECTED for R43-3" % (_ferr,),
+            {"enumerated": True, "measured": True, "unmeasured": 0, "items": [],
+             "known_subtotal_bytes": 0, "total_bytes": 0, "error": _ferr}, "R43-3")
+
+    # R43-4: reproduce the schema=true PLUS blender="9.9.9" double-defect THROUGH the
+    # REAL shared controlled helper. A clean single mutation (blender only) is a VALID
+    # controlled negative (revert restores); the double-defect with a revert that only
+    # undoes blender leaves schema=true, so reversion does NOT restore -> the helper
+    # FLAGS it (ok False). Proves the real helper, not a bespoke self-test, excludes a
+    # smuggled simultaneous defect.
+    _clean_ok, _clean_det = _ctl_report_outcome(
+        lambda st: st["report"].__setitem__("blender", "9.9.9"),
+        lambda st: st["report"].__setitem__("blender", _H["blender"]), "R28-2")
+    _dirty_ok, _dirty_det = _ctl_report_outcome(
+        lambda st: (st["report"].__setitem__("blender", "9.9.9"),
+                    st["report"].__setitem__("schema", True)),
+        lambda st: st["report"].__setitem__("blender", _H["blender"]), "R28-2")
+    check("R43-4: the REAL controlled helper ACCEPTS a clean single-mutation (R28-2) "
+          "but FLAGS a schema=true+blender double-defect (reversion does not restore)",
+          (_clean_ok is True) and (_dirty_ok is False),
+          "clean=%s dirty=%s | clean:%s | dirty:%s"
+          % (_clean_ok, _dirty_ok, _clean_det[:60], _dirty_det[:60]))
 
     # R31-1 repro on the REAL INSTALLED build: the cache_inspect size helpers must
     # propagate a per-file measurement failure as unknown (None), never a silently
@@ -1789,23 +1927,37 @@ def main():
         _lpc.frame_end = 2
         bpy.ops.wm.save_as_mainfile(filepath=os.path.join(_lbd, "live bind.blend"))
         _lpc = _lob.modifiers[0].point_cache  # re-fetch after save
-        _cdir, _pfx, _raw = _ci_lb._point_cache_dir_and_prefix(
-            _lob, _lpc, bool(_lpc.use_external))
         _lidx = int(_lpc.index)
-        os.makedirs(_cdir, exist_ok=True)
+        # R43-5: compute the expected cache dir / prefix / index INDEPENDENTLY of the
+        # production _point_cache_dir_and_prefix, so a DERIVATION bug can't be masked
+        # by using the same (buggy) helper to both plant and scan. Blender's point
+        # cache frames are <HEX(name)>_<frame:06d>_<index:02d>.bphys in the cache dir;
+        # for an EXTERNAL cache the dir is the absolute filepath. Name is pc.name when
+        # set, else the object name.
+        _indep_name = _lpc.name if getattr(_lpc, "name", "") else _lob.name
+        _indep_prefix = "".join("%02X" % _b for _b in _indep_name.encode("utf-8"))
+        _indep_dir = os.path.abspath(_extdir)
+        # Cross-check the PRODUCTION derivation against the independent expectation.
+        _prod_dir, _prod_pfx, _prod_raw = _ci_lb._point_cache_dir_and_prefix(
+            _lob, _lpc, bool(_lpc.use_external))
+        _deriv_ok = (_prod_pfx == _indep_prefix
+                     and os.path.abspath(_prod_dir) == _indep_dir)
+        os.makedirs(_indep_dir, exist_ok=True)
         # Valid Cloth (type 2) frame bodies, layout verified on all four versions.
         _lbody = (b"BPHYSICS" + (2).to_bytes(4, "little") + (9).to_bytes(4, "little")
                   + (1).to_bytes(4, "little") + b"\x22" * 80)
         _lframes = (1, 2)
+        # Plant using the INDEPENDENTLY-computed prefix/dir/index — so the scan only
+        # finds them if the production derivation agrees with it.
         for _fr in _lframes:
-            with open(os.path.join(_cdir, "%s_%06d_%02d.bphys"
-                                   % (_pfx, _fr, _lidx)), "wb") as _fh:
+            with open(os.path.join(_indep_dir, "%s_%06d_%02d.bphys"
+                                   % (_indep_prefix, _fr, _lidx)), "wb") as _fh:
                 _fh.write(_lbody)
         _lexpect = len(_lbody) * len(_lframes)
         _lentries = list(_ci_lb.enumerate_caches(bpy.context.scene))
         _lmine = [e for e in _lentries if getattr(e, "system", None) == "Cloth"]
         _lblock = _rep_lb.cache_usage_evidence()
-        _live_ok = (len(_lmine) == 1
+        _live_ok = (_deriv_ok and len(_lmine) == 1
                     and _lmine[0].disk_bytes == _lexpect
                     and sorted(getattr(_lmine[0], "frames_present", []) or []) == [1, 2]
                     and isinstance(_lblock, dict)
@@ -1814,8 +1966,9 @@ def main():
                     and len(_lblock.get("items") or []) == 1
                     and _lblock["items"][0].get("bytes") == _lexpect
                     and _lexpect > 0)
-        _live_detail = ("expect=%d live_disk_bytes=%r frames=%r block_total=%r"
-                        % (_lexpect,
+        _live_detail = ("deriv_ok=%s indep_prefix=%s prod_prefix=%s expect=%d "
+                        "live_disk_bytes=%r frames=%r block_total=%r"
+                        % (_deriv_ok, _indep_prefix, _prod_pfx, _lexpect,
                            _lmine[0].disk_bytes if _lmine else None,
                            sorted(getattr(_lmine[0], "frames_present", []) or [])
                            if _lmine else None,
@@ -1824,12 +1977,49 @@ def main():
     except Exception as _exc_lb:
         _live_ok = False
         _live_detail = "live-binding fixture raised: %r" % (_exc_lb,)
-    check("LIVE datablock -> on-disk binding (external disk cache, planted frames): "
-          "the REAL enumerate_caches binds the live point-cache datablock to its "
-          "on-disk files and measures the exact nonzero byte total end-to-end, and "
-          "cache_usage_evidence emits a measured block — the binding the planted-"
-          ".bphys component smoke could not exercise (R42-5)",
+    check("LIVE datablock -> on-disk binding (external disk cache, INDEPENDENTLY-named "
+          "planted frames): the production derivation matches the independent "
+          "prefix/dir/index AND the REAL enumerate_caches binds the live datablock to "
+          "those files and measures the exact nonzero total end-to-end (R42-5/R43-5)",
           _live_ok, _live_detail)
+
+    # R43-5: the DEFAULT-location binding derivation (a live default-location measured
+    # bind cannot be driven headless — use_disk_cache is a bake-only flag that does
+    # not persist on an unbaked cache — but the datablock -> dir/prefix identity
+    # derivation CAN be checked). Verify _point_cache_dir_and_prefix for a
+    # default-location cache returns the INDEPENDENTLY-expected blendcache_<base> dir
+    # and HEX(name) prefix, so a derivation regression on the default path is caught.
+    try:
+        _dd = tempfile.mkdtemp(prefix="acc_r43_defloc_")
+        for _o in list(bpy.data.objects):
+            bpy.data.objects.remove(_o, do_unlink=True)
+        bpy.ops.mesh.primitive_grid_add()
+        _dob = bpy.context.active_object
+        _dob.name = "DefLocSim"
+        _dmod = _dob.modifiers.new(name="Cloth", type="CLOTH")
+        _dpc = _dmod.point_cache
+        _dblend = os.path.join(_dd, "defloc fixture.blend")
+        bpy.ops.wm.save_as_mainfile(filepath=_dblend)
+        _dpc = _dob.modifiers[0].point_cache
+        _exp_name = _dpc.name if getattr(_dpc, "name", "") else _dob.name
+        _exp_prefix = "".join("%02X" % _b for _b in _exp_name.encode("utf-8"))
+        _exp_dir = os.path.join(os.path.dirname(_dblend),
+                                "blendcache_" + os.path.splitext(
+                                    os.path.basename(_dblend))[0])
+        _got_dir, _got_pfx, _got_raw = _ci_lb._point_cache_dir_and_prefix(
+            _dob, _dpc, False)
+        _defloc_ok = (_got_pfx == _exp_prefix
+                      and os.path.abspath(_got_dir) == os.path.abspath(_exp_dir))
+        _defloc_detail = ("exp_prefix=%s got_prefix=%s exp_dir=%s got_dir=%s"
+                          % (_exp_prefix, _got_pfx, _exp_dir, _got_dir))
+    except Exception as _exc_dl:
+        _defloc_ok = False
+        _defloc_detail = "default-location derivation raised: %r" % (_exc_dl,)
+    check("DEFAULT-location point-cache derivation: _point_cache_dir_and_prefix "
+          "returns the INDEPENDENTLY-expected blendcache_<base> dir and HEX(name) "
+          "prefix (the default-location binding derivation, checked independently) "
+          "(R43-5)",
+          _defloc_ok, _defloc_detail)
 
     _finish()
 

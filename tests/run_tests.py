@@ -5307,8 +5307,11 @@ def gate_selfcheck_tests():
         checks = []
         for i in range(1, 28):
             if i in fset:
+                # R43-1: findings use the FULL production schema
+                # {status, object, message, hint}.
                 checks.append({"id": i, "status": "WARNING",
-                               "findings": [{"status": "WARNING", "message": "x"}]})
+                               "findings": [{"status": "WARNING", "object": None,
+                                             "message": "x", "hint": None}]})
             else:
                 checks.append({"id": i, "status": "NOT APPLICABLE", "findings": []})
         n = len(fset)
@@ -5508,6 +5511,41 @@ def gate_selfcheck_tests():
                       require_cache_verified, cache_evidence).ok
 
     _prov = {"blender": EXP_BL, "file": good_file}
+
+    def _ctl(mutate, revert, *subs):
+        """R43-4: a CONTROLLED negative test, with reversion validation baked in.
+        Build the honest, fully-certifying baseline (report + evidence + meta + the
+        honest cache block, full certification mode); (1) confirm the BASELINE
+        certifies; (2) apply the single ``mutate`` and confirm the result is REJECTED
+        citing the intended rule(s) ``subs``; (3) apply ``revert`` and confirm
+        certification RETURNS. Step (3) is the discriminator the reviewer required:
+        reversion-restores-certification proves the mutation introduced EXACTLY the
+        one reverted defect — a smuggled simultaneous unrelated defect would survive
+        an incomplete reversion and fail step (3), so the test is flagged rather than
+        passed. ``mutate``/``revert`` edit a state dict in place: st['report'] (parsed
+        JSON report), st['ev'], st['meta'], st['cache'] (the anchor evidence)."""
+        def _state():
+            r, e, m = _rep_full({1, 7, 8})
+            r["blender"], r["file"] = EXP_BL, good_file
+            r["cache_disk_usage"] = dict(_CACHE_OK)
+            return {"report": r, "ev": dict(e), "meta": dict(m),
+                    "cache": dict(_CACHE_OK)}
+
+        def _scan(st):
+            return gc.valid_cli_scan(
+                2, _json.dumps(st["report"]), full27, st["ev"], full27,
+                allowed_codes=(0, 1, 2), report_meta=st["meta"], require_meta=True,
+                provenance=_prov, expected_blender=EXP_BL, expected_file=good_file,
+                require_provenance=True, require_cache_verified=True,
+                cache_evidence=st["cache"])
+        st = _state()
+        base_ok = _scan(st).ok
+        mutate(st)
+        rejected = _rej(_scan(st), *subs)
+        revert(st)
+        reverts = _scan(st).ok
+        return bool(base_ok and rejected and reverts)
+
     r0, e0, m0 = _rep_full({1, 7, 8})
     r0["blender"], r0["file"] = EXP_BL, good_file
     res.append(("gate_check R28: an honest cert report (complete meta + provenance) is ACCEPTED",
@@ -6366,40 +6404,41 @@ def gate_selfcheck_tests():
 
     def _scan_bad(mutate):
         return _scan_badV(mutate).ok
-    # schema must be the ACTUAL integer 1 — not True (True == 1), "1" or 1.0.
-    # R41-2: each rejection must cite R40-1, not merely be "not ok".
+    # R43-4: each R40-1 negative now runs through the CONTROLLED helper _ctl — the
+    # honest baseline certifies, the single mutation is REJECTED for R40-1, AND
+    # reverting the mutation RESTORES certification (proving single-cause).
     for _sv, _sd in ((True, "true (True == 1)"), ("1", "the string '1'"),
                      (1.0, "the float 1.0")):
-        res.append(("gate_check R40-1: schema=%s is REJECTED (schema must be the integer 1)" % _sd,
-                    _rej(_scan_badV(lambda r, _v=_sv: r.__setitem__("schema", _v)),
-                         "R40-1"),
+        res.append(("gate_check R40-1: schema=%s is REJECTED (controlled, revert-restores) " % _sd,
+                    _ctl(lambda st, _v=_sv: st["report"].__setitem__("schema", _v),
+                         lambda st: st["report"].__setitem__("schema", 1), "R40-1"),
                     "rejected", "rejected"))
-    # a check id must be a real int — not True (hash(True)==hash(1), so it would
-    # impersonate id 1 in both the set comparison and the per-id lookups), "1" or 1.0.
     for _iv, _idd in ((True, "true (impersonating id 1)"), ("1", "the string '1'"),
                       (1.0, "the float 1.0")):
-        res.append(("gate_check R40-1: a check id=%s is REJECTED" % _idd,
-                    _rej(_scan_badV(lambda r, _v=_iv: r["checks"][0].__setitem__("id", _v)),
+        res.append(("gate_check R40-1: a check id=%s is REJECTED (controlled, revert-restores)" % _idd,
+                    _ctl(lambda st, _v=_iv: st["report"]["checks"][0].__setitem__("id", _v),
+                         lambda st: st["report"]["checks"][0].__setitem__("id", 1),
                          "R40-1"),
                     "rejected", "rejected"))
-    # a DROPPED zero-valued summary bucket (was defaulted to 0) must be REJECTED —
-    # exactly the five buckets must be present.
-    res.append(("gate_check R40-1: a dropped zero-valued summary bucket is REJECTED (not defaulted to 0)",
-                _rej(_scan_badV(lambda r: r["summary"].pop("FAIL", None)), "R40-1"),
+    res.append(("gate_check R40-1: a dropped zero-valued summary bucket is REJECTED (controlled, revert-restores)",
+                _ctl(lambda st: st["report"]["summary"].pop("FAIL", None),
+                     lambda st: st["report"]["summary"].__setitem__("FAIL", 0), "R40-1"),
                 "rejected", "rejected"))
-    # a summary count EQUAL by coercion to the honest value but of the wrong TYPE
-    # (float / numeric string / bool) must be REJECTED — the gate no longer coerces.
-    res.append(("gate_check R40-1: a float WARNING count equal to the honest value is REJECTED (not coerced)",
-                _rej(_scan_badV(lambda r: r["summary"].__setitem__(
-                    "WARNING", float(r["summary"]["WARNING"]))), "R40-1"),
+    res.append(("gate_check R40-1: a float WARNING count is REJECTED (controlled, revert-restores)",
+                _ctl(lambda st: st["report"]["summary"].__setitem__(
+                        "WARNING", float(st["report"]["summary"]["WARNING"])),
+                     lambda st: st["report"]["summary"].__setitem__(
+                        "WARNING", int(st["report"]["summary"]["WARNING"])), "R40-1"),
                 "rejected", "rejected"))
-    res.append(("gate_check R40-1: a numeric-string WARNING count equal to the honest value is REJECTED (not coerced)",
-                _rej(_scan_badV(lambda r: r["summary"].__setitem__(
-                    "WARNING", str(r["summary"]["WARNING"]))), "R40-1"),
+    res.append(("gate_check R40-1: a numeric-string WARNING count is REJECTED (controlled, revert-restores)",
+                _ctl(lambda st: st["report"]["summary"].__setitem__(
+                        "WARNING", str(st["report"]["summary"]["WARNING"])),
+                     lambda st: st["report"]["summary"].__setitem__(
+                        "WARNING", int(st["report"]["summary"]["WARNING"])), "R40-1"),
                 "rejected", "rejected"))
-    res.append(("gate_check R40-1: a bool FAIL count (False == 0, the honest value) is REJECTED (not coerced)",
-                _rej(_scan_badV(lambda r: r["summary"].__setitem__("FAIL", False)),
-                     "R40-1"),
+    res.append(("gate_check R40-1: a bool FAIL count is REJECTED (controlled, revert-restores)",
+                _ctl(lambda st: st["report"]["summary"].__setitem__("FAIL", False),
+                     lambda st: st["report"]["summary"].__setitem__("FAIL", 0), "R40-1"),
                 "rejected", "rejected"))
     # HONEST POSITIVE: schema=1, integer ids, exactly five integer buckets -> ACCEPTED
     # (the strict type gate never rejects an honest report).
@@ -6598,6 +6637,105 @@ def gate_selfcheck_tests():
     res.append(("gate_check R42-4: a clean single-mutation negative (revert restores certification) is DISTINGUISHED from a double-defect one",
                 (_base_certifies and _clean_rej and _clean_reverts and _dirty_not_clean),
                 "distinguished", "distinguished"))
+
+    # ======================== R43 regressions ============================
+    # R43-1: the report's finding SHAPE/TYPES are validated INDEPENDENTLY of the
+    # evidence match. A finding missing its "hint" key (whose recorded value was
+    # null), a RAW ARRAY impersonating a finding dict, a wrong-typed field, or a
+    # non-list findings field is REJECTED even when the (equally malformed) evidence
+    # matches it. Honest full-schema findings still certify.
+    def _rep_one_finding(finding):
+        """27-check report: check 1 carries exactly ``finding`` (as-is), the rest
+        N/A. ev records the canonical [WARNING,null,x,null] row for check 1 so an
+        honest dict finding MATCHES; the shape gate fires on malformed shapes
+        regardless."""
+        checks = [{"id": 1, "status": "WARNING", "findings": [finding]}]
+        checks += [{"id": i, "status": "NOT APPLICABLE", "findings": []}
+                   for i in range(2, 28)]
+        rep = {"tool": "failsafe", "schema": 1, "checks": checks,
+               "summary": {"FAIL": 0, "WARNING": 1, "UNKNOWN": 0, "PASS": 0,
+                           "NOT APPLICABLE": 26}, "overall": "WARNING"}
+        ev = {i: ([["WARNING", None, "x", None]] if i == 1 else []) for i in range(1, 28)}
+        return rep, ev
+    _good_finding = {"status": "WARNING", "object": None, "message": "x", "hint": None}
+    _rgf, _egf = _rep_one_finding(_good_finding)
+    res.append(("gate_check R43-1: an honest full-schema finding (all four keys) is ACCEPTED",
+                gc.valid_cli_scan(2, _json.dumps(_rgf), full27, _egf, full27,
+                                  allowed_codes=(0, 1, 2)).ok is True,
+                "accepted", "accepted"))
+    for _bad_f, _why in (
+            ({"status": "WARNING", "object": None, "message": "x"}, "missing hint key"),
+            (["WARNING", None, "x", None], "a raw array, not a dict"),
+            ({"status": "WARNING", "object": None, "message": "x", "hint": None,
+              "extra": 1}, "an extra key"),
+            ({"status": "warn", "object": None, "message": "x", "hint": None}, "an unknown status"),
+            ({"status": "WARNING", "object": 5, "message": "x", "hint": None}, "a non-string object"),
+            ({"status": "WARNING", "object": None, "message": 5, "hint": None}, "a non-string message")):
+        _rb, _eb = _rep_one_finding(_bad_f)
+        res.append(("gate_check R43-1: a finding with %s is REJECTED (shape gate, independent of evidence)" % _why,
+                    _rej(gc.valid_cli_scan(2, _json.dumps(_rb), full27, _eb, full27,
+                                           allowed_codes=(0, 1, 2)), "R43-1"),
+                    "rejected", "rejected"))
+    # a non-list findings field is REJECTED.
+    _rnl, _enl = _rep_one_finding(_good_finding)
+    _rnl["checks"][0]["findings"] = {"status": "WARNING"}   # object, not a list
+    res.append(("gate_check R43-1: a non-list findings field is REJECTED (shape gate)",
+                _rej(gc.valid_cli_scan(2, _json.dumps(_rnl), full27, _enl, full27,
+                                       allowed_codes=(0, 1, 2)), "R43-1"),
+                "rejected", "rejected"))
+
+    # R43-2: the evidence/meta key set must be EXACTLY the registry — an EXTRA
+    # canonical key ("28") is REJECTED, not ignored by the expected-id loop.
+    _rek = _rep_find({1, 7, 8})
+    _eek = {str(i): ([["WARNING", None, "x", None]] if i in {1, 7, 8} else [])
+            for i in full27}
+    _eek["28"] = [["WARNING", None, "ghost", None]]
+    res.append(("gate_check R43-2: an EXTRA findings-evidence key \"28\" (outside the registry) is REJECTED",
+                _rej(gc.valid_cli_scan(2, _rek, full27, _eek, full27,
+                                       allowed_codes=(0, 1, 2)), "R43-2"),
+                "rejected", "rejected"))
+    _rem, _eem, _mem = _rep_full({1, 7, 8})
+    _mem_extra = {str(k): v for k, v in _mem.items()}
+    _mem_extra["28"] = {"display": "ghost", "name": "ghost", "group": "g"}
+    res.append(("gate_check R43-2: an EXTRA report_meta key \"28\" is REJECTED (exact registry key set)",
+                _rej(gc.valid_cli_scan(2, _json.dumps(_rem), full27,
+                                       {str(i): v for i, v in _eem.items()}, full27,
+                                       allowed_codes=(0, 1, 2), report_meta=_mem_extra,
+                                       require_meta=True), "R43-2"),
+                "rejected", "rejected"))
+
+    # R43-3: a successful enumeration carrying an 'error' KEY — whatever its value,
+    # including FALSY (null/false/0/""/[]) — is REJECTED; the production success
+    # schema omits it entirely. Matched in evidence (anchor MATCHES).
+    for _ev_err in (None, False, 0, "", []):
+        _r3e, _e3e, _m3e = _rep_full({1, 7, 8})
+        _r3e["blender"], _r3e["file"] = EXP_BL, good_file
+        _eblk = dict(_CACHE_OK)
+        _eblk["error"] = _ev_err
+        _r3e["cache_disk_usage"] = dict(_eblk)
+        res.append(("gate_check R43-3: a successful enumeration with a FALSY error=%r key is REJECTED" % (_ev_err,),
+                    _rej(_certV(_r3e, _e3e, _m3e, _prov, require_cache_verified=True,
+                                cache_evidence=dict(_eblk)), "R43-3"),
+                    "rejected", "rejected"))
+
+    # R43-4: prove the CONTROLLED helper _ctl catches a smuggled SIMULTANEOUS defect
+    # THROUGH THE REAL SHARED HELPER (not a bespoke self-test). The reviewer's exact
+    # case: schema=true PLUS blender="9.9.9", targeting R28-2.
+    #  * A clean single mutation (blender only, revert restores blender) is a VALID
+    #    controlled test -> _ctl returns True.
+    #  * The dirty double-defect (schema=true + blender=9.9.9) with a revert that
+    #    only undoes blender leaves schema=true -> reversion does NOT restore
+    #    certification -> _ctl returns False (the test is FLAGGED, not passed).
+    _ctl_clean = _ctl(
+        lambda st: st["report"].__setitem__("blender", "9.9.9"),
+        lambda st: st["report"].__setitem__("blender", EXP_BL), "R28-2")
+    _ctl_dirty = _ctl(
+        lambda st: (st["report"].__setitem__("blender", "9.9.9"),
+                    st["report"].__setitem__("schema", True)),
+        lambda st: st["report"].__setitem__("blender", EXP_BL), "R28-2")
+    res.append(("gate_check R43-4: _ctl ACCEPTS a clean single-mutation (R28-2) but REJECTS a schema=true+blender double-defect through the REAL shared helper",
+                (_ctl_clean is True) and (_ctl_dirty is False),
+                "clean-pass/dirty-flagged", "clean-pass/dirty-flagged"))
     return res
 
 
@@ -6638,9 +6776,9 @@ EXPECTED_GROUP_COUNTS = {
     "hash_edge2_tests": 30,
     "hash_fluid_tests": 93,
     "hash_gn_tests": 75,
-    "gate_selfcheck_tests": 180,
+    "gate_selfcheck_tests": 196,
     "couldnt_verify_tests": 7,
-}  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 925
+}  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 941
 
 
 def main():

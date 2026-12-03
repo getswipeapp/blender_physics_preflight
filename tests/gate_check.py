@@ -736,7 +736,57 @@ def valid_cli_scan(returncode, text, invoked_ids, returned_findings, expected_id
         checks = jd.get("checks") if isinstance(jd, dict) else None
     except Exception:
         checks = None
+    # R43-2: the returned-findings evidence key set must be EXACTLY the registry —
+    # an EXTRA canonical key (e.g. "28" alongside 1..27) is no longer silently
+    # ignored by the ``for cid in expected`` matching loop. (Missing ids are caught
+    # as ``missing_ev`` below.)
+    _extra_ev = sorted(set(ev) - set(expected))
+    if _extra_ev:
+        reasons.append("returned-findings evidence has unexpected check id(s) %s not "
+                       "in the registry; the evidence key set must be EXACTLY the "
+                       "registry, no extras (R43-2)" % _extra_ev)
     if isinstance(checks, list):
+        # R43-1: validate the report's finding SHAPE and TYPES independently of the
+        # evidence match. The earlier extraction with ``f.get(...)`` returned None
+        # whether a field was null OR absent, so deleting a finding's "hint" (whose
+        # recorded value was null) still matched; and a RAW ARRAY
+        # ["WARNING",null,"x",null] carried through ``rep_find`` unchanged and
+        # impersonated a proper finding dict. The production schema (report.py
+        # build_json_report) emits every finding as a dict with EXACTLY
+        # {status, object, message, hint}: status a known string, object/hint a
+        # string or null, message a string. Require that outright — a non-list
+        # findings field, a non-dict finding, a wrong key set, or a wrong-typed field
+        # is REJECTED, so a malformed finding cannot certify even when the (equally
+        # malformed) evidence happens to match it.
+        _bad_shape = []
+        for c in checks:
+            if not isinstance(c, dict):
+                continue
+            _cid = c.get("id")
+            _rf = c.get("findings")
+            if not isinstance(_rf, list):
+                _bad_shape.append((_cid, "findings is not a list: %r" % (_rf,)))
+                continue
+            for _f in _rf:
+                if not isinstance(_f, dict):
+                    _bad_shape.append((_cid, "finding is not an object: %r" % (_f,)))
+                    continue
+                if set(_f) != {"status", "object", "message", "hint"}:
+                    _bad_shape.append((_cid, "finding keys %s != "
+                                       "{status,object,message,hint}" % sorted(_f)))
+                    continue
+                if not (isinstance(_f.get("status"), str)
+                        and _f.get("status") in _FINDING_SEVERITY):
+                    _bad_shape.append((_cid, "bad status %r" % (_f.get("status"),)))
+                if not (_f.get("object") is None or isinstance(_f.get("object"), str)):
+                    _bad_shape.append((_cid, "bad object %r" % (_f.get("object"),)))
+                if not isinstance(_f.get("message"), str):
+                    _bad_shape.append((_cid, "bad message %r" % (_f.get("message"),)))
+                if not (_f.get("hint") is None or isinstance(_f.get("hint"), str)):
+                    _bad_shape.append((_cid, "bad hint %r" % (_f.get("hint"),)))
+        if _bad_shape:
+            reasons.append("report finding(s) have an invalid shape/type, independent "
+                           "of evidence matching: %s (R43-1)" % (_bad_shape[:6],))
         # R42-1: preserve the report's RAW findings per id — do NOT coerce a
         # null/missing findings field to []. A dict finding becomes a
         # [status, object, message, hint] row; anything else (a non-list findings
@@ -885,6 +935,15 @@ def valid_cli_scan(returncode, text, invoked_ids, returned_findings, expected_id
                         continue
                     _rm_seen[cid] = k
                     rm[cid] = val
+                # R43-2: in certification mode the report_meta key set must be
+                # EXACTLY the registry — an extra canonical key (e.g. "28") is
+                # rejected, not ignored.
+                if require_meta:
+                    _extra_rm = sorted(set(rm) - set(expected))
+                    if _extra_rm:
+                        reasons.append("report_meta has unexpected check id(s) %s not "
+                                       "in the registry; the metadata key set must be "
+                                       "EXACTLY the registry (R43-2)" % _extra_rm)
                 rep_by_id = {c.get("id"): c for c in checks if isinstance(c, dict)}
                 meta_bad = []
                 for cid in expected:
@@ -986,15 +1045,18 @@ def valid_cli_scan(returncode, text, invoked_ids, returned_findings, expected_id
                 reasons.append("cache_disk_usage not verified (enumerated=%r); a "
                                "failed/absent enumeration cannot certify as a zero "
                                "(R29-2)" % (enumerated,))
-            # R42-3: a SUCCESSFUL enumeration (enumerated=True) must not also carry a
-            # truthy ``error`` field — that is a self-contradiction (the honest
-            # builder sets ``error`` only on the enumerated=false failure path). A
-            # report claiming success while admitting an error is rejected, so a
-            # tamper cannot pair a fabricated success inventory with a leftover error.
-            if require_cache_verified and enumerated is True and cdu.get("error"):
+            # R42-3 / R43-3: a SUCCESSFUL enumeration (enumerated=True) must not carry
+            # an ``error`` field AT ALL — the production success schema omits it
+            # entirely (report.py sets ``error`` only on the enumerated=false failure
+            # path). The earlier ``cdu.get("error")`` only rejected a TRUTHY error, so
+            # a falsy one (null, false, 0, "", []) slipped through, even matched in the
+            # evidence. Reject the KEY's PRESENCE, whatever its value — independent of
+            # the anchor.
+            if require_cache_verified and enumerated is True and "error" in cdu:
                 reasons.append("cache_disk_usage claims a successful enumeration "
-                               "(enumerated=True) yet carries an error=%r; a verified "
-                               "enumeration cannot also report an error (R42-3)"
+                               "(enumerated=True) yet carries an 'error' key "
+                               "(error=%r); the production success schema omits it "
+                               "entirely, so its mere presence is rejected (R42-3/R43-3)"
                                % (cdu.get("error"),))
             if enumerated is not False:
                 # R38-1: ``items`` MUST be an EXPLICIT list. The earlier
