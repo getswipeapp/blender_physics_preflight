@@ -1985,6 +1985,80 @@ restored. No merge, publication, or spending.
 
 
 ================================================================================
+ROUND 44 — COMPLETE CONTROLLED MIGRATION; SINGLE-CAUSE PATH-DIFF; TOP-LEVEL ERROR KEY; EVIDENCE CONTAINER + METADATA TYPES (commit 98fb2e1)
+================================================================================
+
+Independent review of b824745 = PARTIAL PASS. Five fixes; R44-2/3/4/5 REPRODUCED on
+real Blender 5.2.3 against a genuine 27-check scan's evidence before fixing
+(scratchpad/repro_r44_gate.py); honest reports still certify.
+
+R44-1 — COMPLETE THE CONTROLLED MIGRATION. R43 left win_acceptance using uncontrolled
+_tamper for STATUS_LIE / SUMMARY_LIE / DISPLAY_LIE and others, and the helper tampers
+(_report_cache_or_find_tamper, _evidence_key_tamper, _cache_contra_tamper,
+_extra_evidence_key_tamper, _invoked_tamper) bypassed reversion. FIX: every
+report/evidence/cache tamper in win_acceptance now routes through a controlled helper —
+_ctl_report (reversion-restores on the honest baseline) or _ctl_diff_outcome
+(single-cause path-prefix confinement for dynamic-location mutations). No uncontrolled
+_tamper remains except the R39-2/R40-2 crash/completeness self-tests (which test a
+different axis — a crashed or incomplete child — and have no certifying baseline).
+run_tests migrates R28-2 and keeps R40-1 controlled. (Boundary: _rej is retained for
+INPUT-VALIDATION tests — malformed logs/containers/invocation lists — that have no
+certifying baseline to mutate+revert, and for the in-suite report/cache-mutation
+negatives defined before the _ctl setup, each a single-field mutation of a certifying
+_rep_full baseline paired with the honest positive; the authoritative controlled
+real-build negatives are in win_acceptance.)
+
+R44-2 — REVERSION ALONE IS NOT SINGLE-CAUSE. A double-defect where BOTH fields are
+mutated AND BOTH reverted RESTORES certification, so a reversion-only helper accepts it.
+REPRO: _ctl (reversion only) accepted a schema+blender double-defect with both reverted.
+FIX: a TYPE-SENSITIVE path diff (_diff_paths — 1 vs True vs 1.0 vs "1" all differ, since
+``type(1) is not type(True)`` etc.) added to _ctl / _ctl_report; each controlled negative
+independently DECLARES its permitted mutation path(s) and the diff of the whole state
+before/after mutate must be confined to them. Reproduced schema+blender both-reverted
+through the REAL helpers: FLAGGED (clean=True, dirty=False) on real Blender.
+
+R44-3 — TOP-LEVEL ERROR KEY. valid_cli_report used ``jd.get("error")`` (truthy), so a
+top-level ``error: null`` / ``error: false`` on an otherwise honest report certified.
+REPRO: both certified. FIX: reject the top-level 'error' KEY's PRESENCE, whatever its
+value — the production report schema (report.py build_json_report) omits it entirely
+(the only ``error`` lives inside cache_disk_usage on the enumeration-failure path).
+
+R44-4 — EVIDENCE CONTAINER TYPE. win_acceptance._evidence wrapped the findings/meta
+evidence in ``dict(...)``, so a JSON ARRAY OF [key,value] PAIRS passed through dict()
+and impersonated the evidence map. REPRO: a list-of-pairs coerced to the map and
+certified. FIX: _evidence passes the RAW container; valid_cli_scan rejects a non-dict
+returned_findings / report_meta outright (R44-4) before any iteration.
+
+R44-5 — METADATA TYPES. The display/name/group comparison matched values without
+requiring strings, so a NUMERIC value matching in BOTH the report and the recorded
+meta (e.g. display=123 == 123) certified. REPRO: numeric display/name/group matched
+and certified. FIX: require STRING display/name/group independently (on both sides);
+the registry only ever emits strings (R44-5).
+
+REGRESSIONS. +13 gate_selfcheck (196 -> 209; grand total 925 -> 954): R44-3 honest
+accepted + 5 top-level error values rejected; R44-4 findings-list + meta-list rejected;
+R44-5 numeric display/name/group rejected; R44-2 the both-reverted double-defect flagged
+through the REAL _ctl + a type-sensitive-diff positive. The R40-1 family and R28-2 run
+through the controlled _ctl. +4 win_acceptance (101 -> 105): R44-3 top-level error key,
+R44-4 findings-list + meta-list, R44-5 numeric display. The ENTIRE win_acceptance tamper
+surface converted to controlled helpers (single-cause). All prior protections preserved.
+
+LOCAL. 5.2.3 suite 954 passed / 0 failed (gate_selfcheck n=209, INVENTORY total=954,
+SUITE_DONE expected=954 ok=yes). win_acceptance on the rebuilt+installed extension
+105/105 (ACCEPT_DONE expected=105 ok=yes), including the controlled double-defect
+(clean=True, dirty=False). The local four-version Mac matrix still cannot run; four-
+version coverage comes from Windows CI.
+
+RESULT. Four-version Windows CI run 47380554558 (headSha 06cc009 = 98fb2e1 + the
+push-trigger toggle) — GENUINELY PASS, verified in the downloaded log artifacts, not
+merely job "success": 4× SUITE_DONE expected=954 ok=yes with gate_selfcheck n=209
+(4.2.9 / 4.5.9 / 5.0.1 / 5.2.3); ACCEPT_DONE 105/105 expected=105 ok=yes; the
+controlled double-defect reproduced correctly on the real build (clean=True,
+dirty=False); real-batch "ALL CHECKS PASSED"; zero FAIL lines anywhere. All R17-R43
+safeguards preserved. No merge, publication, or spending.
+
+
+================================================================================
 ROUND 43 — FINDING SCHEMA; EXTRA EVIDENCE KEYS; FALSY ERROR KEY; UNCONTROLLED SHARED HELPERS; FIXTURE DERIVATION (commit b824745)
 ================================================================================
 
