@@ -4876,6 +4876,8 @@ def gate_selfcheck_tests():
     import gate_check as gc
     res = []
 
+    import copy as _copy
+
     def _rej(v, *subs):
         """R41-2: a negative test passes ONLY when the verdict is not ok AND the
         INTENDED rule fired — every required substring appears in some reason.
@@ -4886,6 +4888,32 @@ def gate_selfcheck_tests():
         ``"never invoked"``)."""
         reasons = getattr(v, "reasons", [])
         return (not v.ok) and all(any(s in r for r in reasons) for s in subs)
+
+    def _diff_paths(a, b, prefix=""):
+        """R44-2: the set of JSON paths where ``a`` and ``b`` differ, TYPE-SENSITIVELY
+        — a scalar differs when its TYPE or its value differs, so 1 vs True vs 1.0 vs
+        "1" all count as changes (``type(1) is not type(True)`` etc.). Dicts recurse by
+        key (a key present on one side only is a change); lists recurse by index (a
+        length change is a change). Used to prove a controlled mutation touched ONLY
+        its independently-declared path(s): reversion alone cannot prove single-cause,
+        because mutating and reverting TWO fields also restores certification."""
+        out = set()
+        if isinstance(a, dict) and isinstance(b, dict):
+            for k in set(a) | set(b):
+                p = "%s.%s" % (prefix, k) if prefix else str(k)
+                if k not in a or k not in b:
+                    out.add(p)
+                else:
+                    out |= _diff_paths(a[k], b[k], p)
+        elif isinstance(a, list) and isinstance(b, list):
+            if len(a) != len(b):
+                out.add(prefix + "[len]")
+            for i in range(min(len(a), len(b))):
+                out |= _diff_paths(a[i], b[i], "%s[%d]" % (prefix, i))
+        else:
+            if type(a) is not type(b) or a != b:
+                out.add(prefix)
+        return out
 
     good = (
         "  PASS  unit: x  -> ok\n"
@@ -5512,18 +5540,19 @@ def gate_selfcheck_tests():
 
     _prov = {"blender": EXP_BL, "file": good_file}
 
-    def _ctl(mutate, revert, *subs):
-        """R43-4: a CONTROLLED negative test, with reversion validation baked in.
-        Build the honest, fully-certifying baseline (report + evidence + meta + the
-        honest cache block, full certification mode); (1) confirm the BASELINE
-        certifies; (2) apply the single ``mutate`` and confirm the result is REJECTED
-        citing the intended rule(s) ``subs``; (3) apply ``revert`` and confirm
-        certification RETURNS. Step (3) is the discriminator the reviewer required:
-        reversion-restores-certification proves the mutation introduced EXACTLY the
-        one reverted defect — a smuggled simultaneous unrelated defect would survive
-        an incomplete reversion and fail step (3), so the test is flagged rather than
-        passed. ``mutate``/``revert`` edit a state dict in place: st['report'] (parsed
-        JSON report), st['ev'], st['meta'], st['cache'] (the anchor evidence)."""
+    def _ctl(mutate, revert, allowed, *subs):
+        """R43-4 / R44-2: a CONTROLLED negative test with reversion AND
+        single-cause-isolation baked in. Build the honest, fully-certifying baseline
+        (report + evidence + meta + honest cache, full certification mode) and prove:
+        (1) the BASELINE certifies; (2) the mutation touched ONLY the independently
+        DECLARED path(s) ``allowed`` — a TYPE-SENSITIVE deep diff of the whole state
+        before/after mutate must be a subset of ``allowed`` (so mutating two fields,
+        even if both are later reverted, is FLAGGED: reversion alone does not prove
+        single-cause, R44-2); (3) baseline+mutate is REJECTED citing the intended
+        rule(s) ``subs``; (4) baseline+mutate+revert CERTIFIES again. ``allowed`` is a
+        set of dotted paths like {'report.schema'} / {'report.checks[0].id'} /
+        {'ev.1'} / {'cache.measured'}. mutate/revert edit st in place: st['report'],
+        st['ev'], st['meta'], st['cache']."""
         def _state():
             r, e, m = _rep_full({1, 7, 8})
             r["blender"], r["file"] = EXP_BL, good_file
@@ -5540,11 +5569,14 @@ def gate_selfcheck_tests():
                 cache_evidence=st["cache"])
         st = _state()
         base_ok = _scan(st).ok
+        _before = _copy.deepcopy(st)
         mutate(st)
+        changed = _diff_paths(_before, st)
+        single_cause = changed <= set(allowed)
         rejected = _rej(_scan(st), *subs)
         revert(st)
         reverts = _scan(st).ok
-        return bool(base_ok and rejected and reverts)
+        return bool(base_ok and single_cause and rejected and reverts)
 
     r0, e0, m0 = _rep_full({1, 7, 8})
     r0["blender"], r0["file"] = EXP_BL, good_file
@@ -5557,14 +5589,14 @@ def gate_selfcheck_tests():
     del r1["checks"][0]["name"]  # report omits a per-check metadata field
     res.append(("gate_check R28-1: a report omitting a per-check metadata field is REJECTED for R28-1",
                 _rej(_certV(r1, e1, m1, _prov), "R28-1"), "rejected", "rejected"))
-    r2, e2, m2 = _rep_full({1, 7, 8})
-    r2["blender"], r2["file"] = "9.9.9", good_file  # version lie
-    res.append(("gate_check R28-2: a report claiming a different Blender version is REJECTED for R28-2",
-                _rej(_certV(r2, e2, m2, _prov), "R28-2"), "rejected", "rejected"))
-    r3, e3, m3 = _rep_full({1, 7, 8})
-    r3["blender"], r3["file"] = EXP_BL, "/evil/other.blend"  # report file != child
-    res.append(("gate_check R28-2: a report claiming a different .blend file is REJECTED for R28-2",
-                _rej(_certV(r3, e3, m3, _prov), "R28-2"), "rejected", "rejected"))
+    res.append(("gate_check R28-2: a report claiming a different Blender version is REJECTED (controlled)",
+                _ctl(lambda st: st["report"].__setitem__("blender", "9.9.9"),
+                     lambda st: st["report"].__setitem__("blender", EXP_BL),
+                     {"report.blender"}, "R28-2"), "rejected", "rejected"))
+    res.append(("gate_check R28-2: a report claiming a different .blend file is REJECTED (controlled)",
+                _ctl(lambda st: st["report"].__setitem__("file", "/evil/other.blend"),
+                     lambda st: st["report"].__setitem__("file", good_file),
+                     {"report.file"}, "R28-2"), "rejected", "rejected"))
     r4, e4, m4 = _rep_full({1, 7, 8})
     r4["blender"], r4["file"] = EXP_BL, good_file
     r4["cache_disk_usage"] = {"total_bytes": 999, "items": [{"object": "a", "bytes": 1}]}
@@ -6409,36 +6441,41 @@ def gate_selfcheck_tests():
     # reverting the mutation RESTORES certification (proving single-cause).
     for _sv, _sd in ((True, "true (True == 1)"), ("1", "the string '1'"),
                      (1.0, "the float 1.0")):
-        res.append(("gate_check R40-1: schema=%s is REJECTED (controlled, revert-restores) " % _sd,
+        res.append(("gate_check R40-1: schema=%s is REJECTED (controlled, single-cause+revert) " % _sd,
                     _ctl(lambda st, _v=_sv: st["report"].__setitem__("schema", _v),
-                         lambda st: st["report"].__setitem__("schema", 1), "R40-1"),
+                         lambda st: st["report"].__setitem__("schema", 1),
+                         {"report.schema"}, "R40-1"),
                     "rejected", "rejected"))
     for _iv, _idd in ((True, "true (impersonating id 1)"), ("1", "the string '1'"),
                       (1.0, "the float 1.0")):
-        res.append(("gate_check R40-1: a check id=%s is REJECTED (controlled, revert-restores)" % _idd,
+        res.append(("gate_check R40-1: a check id=%s is REJECTED (controlled, single-cause+revert)" % _idd,
                     _ctl(lambda st, _v=_iv: st["report"]["checks"][0].__setitem__("id", _v),
                          lambda st: st["report"]["checks"][0].__setitem__("id", 1),
-                         "R40-1"),
+                         {"report.checks[0].id"}, "R40-1"),
                     "rejected", "rejected"))
-    res.append(("gate_check R40-1: a dropped zero-valued summary bucket is REJECTED (controlled, revert-restores)",
+    res.append(("gate_check R40-1: a dropped zero-valued summary bucket is REJECTED (controlled, single-cause+revert)",
                 _ctl(lambda st: st["report"]["summary"].pop("FAIL", None),
-                     lambda st: st["report"]["summary"].__setitem__("FAIL", 0), "R40-1"),
+                     lambda st: st["report"]["summary"].__setitem__("FAIL", 0),
+                     {"report.summary.FAIL"}, "R40-1"),
                 "rejected", "rejected"))
-    res.append(("gate_check R40-1: a float WARNING count is REJECTED (controlled, revert-restores)",
+    res.append(("gate_check R40-1: a float WARNING count is REJECTED (controlled, single-cause+revert)",
                 _ctl(lambda st: st["report"]["summary"].__setitem__(
                         "WARNING", float(st["report"]["summary"]["WARNING"])),
                      lambda st: st["report"]["summary"].__setitem__(
-                        "WARNING", int(st["report"]["summary"]["WARNING"])), "R40-1"),
+                        "WARNING", int(st["report"]["summary"]["WARNING"])),
+                     {"report.summary.WARNING"}, "R40-1"),
                 "rejected", "rejected"))
-    res.append(("gate_check R40-1: a numeric-string WARNING count is REJECTED (controlled, revert-restores)",
+    res.append(("gate_check R40-1: a numeric-string WARNING count is REJECTED (controlled, single-cause+revert)",
                 _ctl(lambda st: st["report"]["summary"].__setitem__(
                         "WARNING", str(st["report"]["summary"]["WARNING"])),
                      lambda st: st["report"]["summary"].__setitem__(
-                        "WARNING", int(st["report"]["summary"]["WARNING"])), "R40-1"),
+                        "WARNING", int(st["report"]["summary"]["WARNING"])),
+                     {"report.summary.WARNING"}, "R40-1"),
                 "rejected", "rejected"))
-    res.append(("gate_check R40-1: a bool FAIL count is REJECTED (controlled, revert-restores)",
+    res.append(("gate_check R40-1: a bool FAIL count is REJECTED (controlled, single-cause+revert)",
                 _ctl(lambda st: st["report"]["summary"].__setitem__("FAIL", False),
-                     lambda st: st["report"]["summary"].__setitem__("FAIL", 0), "R40-1"),
+                     lambda st: st["report"]["summary"].__setitem__("FAIL", 0),
+                     {"report.summary.FAIL"}, "R40-1"),
                 "rejected", "rejected"))
     # HONEST POSITIVE: schema=1, integer ids, exactly five integer buckets -> ACCEPTED
     # (the strict type gate never rejects an honest report).
@@ -6718,24 +6755,93 @@ def gate_selfcheck_tests():
                                 cache_evidence=dict(_eblk)), "R43-3"),
                     "rejected", "rejected"))
 
-    # R43-4: prove the CONTROLLED helper _ctl catches a smuggled SIMULTANEOUS defect
-    # THROUGH THE REAL SHARED HELPER (not a bespoke self-test). The reviewer's exact
-    # case: schema=true PLUS blender="9.9.9", targeting R28-2.
-    #  * A clean single mutation (blender only, revert restores blender) is a VALID
-    #    controlled test -> _ctl returns True.
-    #  * The dirty double-defect (schema=true + blender=9.9.9) with a revert that
-    #    only undoes blender leaves schema=true -> reversion does NOT restore
-    #    certification -> _ctl returns False (the test is FLAGGED, not passed).
+    # ======================== R44 regressions ============================
+    # R44-3: a TOP-LEVEL 'error' key on an otherwise honest report is REJECTED by
+    # key PRESENCE (null/false included) — the production schema omits it entirely.
+    _r44e_ok = _rep_find({1, 7, 8})
+    res.append(("gate_check R44-3: an honest report with NO top-level error key is ACCEPTED (valid_cli_report)",
+                gc.valid_cli_report(2, _r44e_ok, allowed_codes=(0, 1, 2)).ok is True,
+                "accepted", "accepted"))
+    for _tev in (None, False, 0, "", "boom"):
+        _r44e = _json.loads(_rep_find({1, 7, 8}))
+        _r44e["error"] = _tev
+        res.append(("gate_check R44-3: a top-level error=%r key is REJECTED (presence, not truthiness)" % (_tev,),
+                    _rej(gc.valid_cli_report(2, _json.dumps(_r44e),
+                                             allowed_codes=(0, 1, 2)), "R44-3"),
+                    "rejected", "rejected"))
+
+    # R44-4: the returned_findings / report_meta evidence must be a JSON OBJECT. A
+    # JSON ARRAY OF [key,value] PAIRS (which dict() would coerce) is REJECTED.
+    _r44_pairs = [[str(i), ([["WARNING", None, "x", None]] if i in {1, 7, 8} else [])]
+                  for i in full27]
+    res.append(("gate_check R44-4: returned_findings given as a LIST (of pairs) is REJECTED (not coerced to a map)",
+                _rej(gc.valid_cli_scan(2, _rep_find({1, 7, 8}), full27, _r44_pairs,
+                                       full27, allowed_codes=(0, 1, 2)), "R44-4"),
+                "rejected", "rejected"))
+    _r44m, _r44me, _r44mm = _rep_full({1, 7, 8})
+    _r44_meta_pairs = [[str(k), v] for k, v in _r44mm.items()]
+    res.append(("gate_check R44-4: report_meta given as a LIST (of pairs) is REJECTED",
+                _rej(gc.valid_cli_scan(2, _json.dumps(_r44m), full27, _r44me, full27,
+                                       allowed_codes=(0, 1, 2),
+                                       report_meta=_r44_meta_pairs, require_meta=True),
+                     "R44-4"),
+                "rejected", "rejected"))
+
+    # R44-5: display/name/group are TEXT. A NUMERIC value matching in BOTH the report
+    # and the recorded meta is REJECTED (strings required independently).
+    for _mf in ("display", "name", "group"):
+        _r5, _e5, _m5 = _rep_full({1, 7, 8})
+        _r5["checks"][0][_mf] = 123                  # numeric in the report
+        _m5 = {k: dict(v) for k, v in _m5.items()}
+        _m5[1][_mf] = 123                            # and numeric in the recorded meta
+        res.append(("gate_check R44-5: a NUMERIC %s matching in report+meta is REJECTED (strings required)" % _mf,
+                    _rej(gc.valid_cli_scan(2, _json.dumps(_r5), full27, _e5, full27,
+                                           allowed_codes=(0, 1, 2), report_meta=_m5,
+                                           require_meta=True), "R44-5"),
+                    "rejected", "rejected"))
+
+    # R43-4: the CONTROLLED helper _ctl catches a smuggled SIMULTANEOUS defect THROUGH
+    # THE REAL SHARED HELPER. A clean single mutation (blender only) is VALID; a dirty
+    # double-defect (schema=true + blender) whose revert only undoes blender is FLAGGED
+    # (reversion does not restore AND the path-diff shows two touched paths).
     _ctl_clean = _ctl(
         lambda st: st["report"].__setitem__("blender", "9.9.9"),
-        lambda st: st["report"].__setitem__("blender", EXP_BL), "R28-2")
-    _ctl_dirty = _ctl(
+        lambda st: st["report"].__setitem__("blender", EXP_BL),
+        {"report.blender"}, "R28-2")
+    _ctl_dirty_partialrevert = _ctl(
         lambda st: (st["report"].__setitem__("blender", "9.9.9"),
                     st["report"].__setitem__("schema", True)),
-        lambda st: st["report"].__setitem__("blender", EXP_BL), "R28-2")
-    res.append(("gate_check R43-4: _ctl ACCEPTS a clean single-mutation (R28-2) but REJECTS a schema=true+blender double-defect through the REAL shared helper",
-                (_ctl_clean is True) and (_ctl_dirty is False),
+        lambda st: st["report"].__setitem__("blender", EXP_BL),
+        {"report.blender"}, "R28-2")
+    res.append(("gate_check R43-4: _ctl ACCEPTS a clean single-mutation (R28-2) but REJECTS a schema+blender double-defect (partial revert) through the REAL shared helper",
+                (_ctl_clean is True) and (_ctl_dirty_partialrevert is False),
                 "clean-pass/dirty-flagged", "clean-pass/dirty-flagged"))
+
+    # R44-2: reversion ALONE is not single-cause isolation. A double-defect where BOTH
+    # fields are mutated AND BOTH reverted RESTORES certification (so a reversion-only
+    # helper would ACCEPT it), yet it is two unrelated defects under one target. The
+    # TYPE-SENSITIVE path-diff flags it: the mutation touched {report.schema,
+    # report.blender}, not the single declared path. Prove _ctl REJECTS it, while the
+    # genuine single mutation of that same declared path is ACCEPTED.
+    _r44_full_revert = _ctl(
+        lambda st: (st["report"].__setitem__("blender", "9.9.9"),
+                    st["report"].__setitem__("schema", True)),
+        lambda st: (st["report"].__setitem__("blender", EXP_BL),
+                    st["report"].__setitem__("schema", 1)),   # BOTH reverted
+        {"report.blender"}, "R28-2")
+    _r44_single = _ctl(
+        lambda st: st["report"].__setitem__("schema", True),
+        lambda st: st["report"].__setitem__("schema", 1),
+        {"report.schema"}, "R40-1")
+    res.append(("gate_check R44-2: _ctl FLAGS a both-mutated+both-reverted double-defect (reversion restores, but the path-diff shows two paths) while ACCEPTING the genuine single mutation",
+                (_r44_full_revert is False) and (_r44_single is True),
+                "double-flagged/single-accepted", "double-flagged/single-accepted"))
+    # R44-2: a TYPE-ONLY change must register in the diff (1 -> 1.0 -> True -> "1").
+    res.append(("gate_check R44-2: the single-cause diff is TYPE-sensitive (schema int 1 -> bool True is one path, accepted)",
+                _ctl(lambda st: st["report"].__setitem__("schema", True),
+                     lambda st: st["report"].__setitem__("schema", 1),
+                     {"report.schema"}, "R40-1") is True,
+                "accepted", "accepted"))
     return res
 
 
@@ -6776,9 +6882,9 @@ EXPECTED_GROUP_COUNTS = {
     "hash_edge2_tests": 30,
     "hash_fluid_tests": 93,
     "hash_gn_tests": 75,
-    "gate_selfcheck_tests": 196,
+    "gate_selfcheck_tests": 209,
     "couldnt_verify_tests": 7,
-}  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 941
+}  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 954
 
 
 def main():

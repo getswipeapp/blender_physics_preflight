@@ -362,8 +362,16 @@ def valid_cli_report(returncode, text, expected_checks=27, min_executed=1,
     summary = jd.get("summary")
     if not isinstance(summary, dict) or not summary:
         reasons.append("report missing summary")
-    if jd.get("error"):
-        reasons.append("report carries an error: %r" % jd.get("error"))
+    # R44-3: reject the top-level 'error' KEY's PRESENCE, whatever its value. The
+    # earlier ``jd.get("error")`` only rejected a TRUTHY error, so an otherwise
+    # honest report with ``error: null`` or ``error: false`` certified. The honest
+    # report schema (report.py build_json_report) never emits a top-level 'error'
+    # key — the only ``error`` lives inside cache_disk_usage on the enumeration-
+    # failure path — so its mere presence at top level is a tamper signal.
+    if "error" in jd:
+        reasons.append("report carries a top-level 'error' key (error=%r); the honest "
+                       "report schema omits it entirely, so its presence is rejected "
+                       "(R44-3)" % (jd.get("error"),))
     # R21-2: prove checks actually executed, not merely that 27 registry entries
     # were listed. Count the checks that reached a real verdict (non-N/A); an
     # all-N/A report is exactly what engine.run_all()==[] produces and is no
@@ -709,6 +717,21 @@ def valid_cli_scan(returncode, text, invoked_ids, returned_findings, expected_id
     info["invoked_unique"] = vinv.info.get("unique")
     reasons.extend(vinv.reasons)
     expected = sorted(expected_ids)
+    # R44-4: the returned-findings and report_meta evidence must be JSON OBJECTS
+    # (dicts), never a list/other. A JSON ARRAY OF [key, value] PAIRS passes through
+    # ``dict(...)`` and impersonates an evidence map, so validate the RAW container
+    # type here before any iteration and refuse a non-dict outright (treated as empty,
+    # which then fails closed on missing evidence).
+    if returned_findings is not None and not isinstance(returned_findings, dict):
+        reasons.append("returned-findings evidence is not a JSON object (got %s); a "
+                       "list or other container cannot impersonate the evidence map "
+                       "(R44-4)" % (type(returned_findings).__name__,))
+        returned_findings = {}
+    if report_meta is not None and not isinstance(report_meta, dict):
+        reasons.append("report_meta evidence is not a JSON object (got %s); a list or "
+                       "other container cannot impersonate the metadata map (R44-4)"
+                       % (type(report_meta).__name__,))
+        report_meta = {}
     # R42-2: normalise the recorded findings evidence with CANONICAL id keys only.
     # The earlier ``int(k)`` accepted aliases ("01", " 1 ", "+1") that resolved to a
     # real id and let two distinct keys collide on one id (the second silently
@@ -956,6 +979,18 @@ def valid_cli_scan(returncode, text, invoked_ids, returned_findings, expected_id
                     if require_meta and any(want.get(f) is None
                                             for f in ("display", "name", "group")):
                         meta_bad.append((cid, "incomplete canonical meta"))
+                    # R44-5: display/name/group are TEXT — require STRING values
+                    # independently, on both the recorded meta AND the report, so a
+                    # NUMERIC value matching in both (e.g. display=123 == 123) cannot
+                    # certify. The registry (engine) only ever emits strings here.
+                    if require_meta:
+                        for _mf in ("display", "name", "group"):
+                            if not isinstance(want.get(_mf), str):
+                                meta_bad.append((cid, "non-string canonical %s %r"
+                                                 % (_mf, want.get(_mf))))
+                            if not isinstance(c.get(_mf), str):
+                                meta_bad.append((cid, "non-string report %s %r"
+                                                 % (_mf, c.get(_mf))))
                     if c.get("display") != want.get("display"):
                         meta_bad.append((cid, "display"))
                     if (require_meta or "name" in c) and c.get("name") != want.get("name"):
@@ -964,8 +999,10 @@ def valid_cli_scan(returncode, text, invoked_ids, returned_findings, expected_id
                         meta_bad.append((cid, "group"))
                 info["meta_mismatch"] = meta_bad[:12]
                 if meta_bad:
-                    reasons.append("report display/name/group is missing or disagrees "
-                                   "with the registry %s (R27-1/R28-1)" % meta_bad[:8])
+                    _nonstr = any("non-string" in b[1] for b in meta_bad)
+                    reasons.append("report display/name/group is missing, non-string "
+                                   "or disagrees with the registry %s (R27-1/R28-1%s)"
+                                   % (meta_bad[:8], "/R44-5" if _nonstr else ""))
         # R28-2 / R29-1: report provenance — the report must not claim a different
         # Blender version or .blend file than the child actually ran. ``provenance``
         # is the child's OWN recorded {blender, file}; ``expected_*`` are what the
