@@ -4,9 +4,13 @@
 > spend.** Planning/reconciliation document, not a release.
 >
 > **Created:** 2026-12-05, after certification round R44 (`98fb2e1`). **Revised:**
-> 2026-12-05 (rev 2) incorporating the independent inventory review (recalibrated
-> completion, corrected effort, added missing capabilities, expanded competitor
-> matrix, tightened certification criterion and repairs).
+> 2026-12-05 (rev 3) incorporating the second independent inventory review
+> ("PASS WITH REQUIRED CORRECTIONS"): restored stable RPF IDs (new work appended,
+> not renumbered), bounded the certification threat model to **invalid** mutations,
+> removed unverified superiority claims, strengthened the repair framework, moved
+> multi-scene + cross-platform CI ahead of expanded checks, restored render-time/
+> scene-bloat scope, scheduled every remaining P0–P2 task, and added per-workstream
+> progress roll-up and explicit acceptance milestones.
 > **Branch:** `failsafe-expanded-hardening` (UNMERGED).
 > **Purpose:** reconcile the ENTIRE Failsafe product against the owner's **expanded,
 > category-leading** directive — **this expanded scope is owner-directed and
@@ -20,14 +24,18 @@
 
 - **Status:** `DONE` · `PARTIAL` · `OUTSTANDING` · `EXCLUDED→OUTSTANDING` (was excluded,
   now in expanded scope) · `UNVERIFIED`.
-- **Task IDs are stable** (`AREA-nn`); never renumber.
+- **Task IDs are stable** (`AREA-nn`); **never renumber**. New work gets the next free
+  number; existing IDs keep their meaning. *(Rev 3 note: rev 2 wrongly shifted the
+  render-preflight IDs; rev 3 restored RPF-07..10 to their rev-1 meanings — add-on
+  dependency, material health, output/format, workflow profiles — and re-appended the
+  rev-2 additions as RPF-11..18.)*
 - **Priority:** `P0` leadership-blocking · `P1` strong value · `P2` nice-to-have · `P3`
   speculative.
 - **Effort** = rough **ideal engineering-days** (planning figure, not a quote); ranges
   show uncertainty.
-- **Completion %** is computed from the **weighted inventory (§8)**, NOT the test count.
-  The 954-test suite proves the *implemented* core is sound; it says nothing about
-  *unbuilt* scope.
+- **Completion %** is computed from the **weighted inventory (§8)**, NOT the test count,
+  and each workstream's % is rolled up from its own tasks (§8.1). The 954-test suite
+  proves the *implemented* core is sound; it says nothing about *unbuilt* scope.
 
 **Verification discipline (do not weaken):** competitor **prices** were confirmed on
 first-party Superhive listings (2026-11-13/14; competitor *set* re-confirmed current
@@ -35,12 +43,15 @@ first-party Superhive listings (2026-11-13/14; competitor *set* re-confirmed cur
 a listing establishes a price, not every capability. "Unknown ≠ absent": unestablished
 capabilities are `? n/v`, never "no." **A definite-negative (✖) is used only where
 first-party evidence supports it.** No feature-count padding; no double completion
-credit.
+credit. **No superiority claim ("we beat X", "rivals don't do Y") survives unless
+first-party evidence supports it** — pending ones are marked so.
 
-**Review status note (rev 2):** the inventory reviewer verified the repository
-documents; they did **not** verify current competitor listings or CI-artifact
-contents — those remain unverified by the reviewer (the CI artifacts were, however,
-verified by the build process that produced the R44 numbers).
+**Review status note (rev 3):** the inventory reviewer verified the repository
+documents and independently recomputed the weighted total (**42.46%**) and the P0–P2
+effort sum (**78.5–127.5 ideal days**). The reviewer did **not** verify current
+competitor listings or CI-artifact contents — those remain unverified by the reviewer
+(the CI artifacts were verified by the build process that produced the R44 numbers, but
+not re-checked by the reviewer).
 
 ---
 
@@ -57,9 +68,9 @@ Two product definitions exist; the owner has chosen the second, and it is **sett
 | Pipeline/automation | CLI + batch + opt-in render banner | + render-manager integration, profiles, test render |
 
 Measured against the **narrow** product, Failsafe is ~90% done; against the
-**category-leading** product it is **~42–43%** done (§8). The gap is the expanded
-scope. (The earlier ~50% self-estimate over-credited the done core and under-weighted
-the expanded scope; this revision corrects both — see §8.)
+**category-leading** product it is **~42–43%** done (§8; reviewer-verified 42.46%). The
+gap is the expanded scope. (The earlier ~50% self-estimate over-credited the done core
+and under-weighted the expanded scope; this revision corrects both — see §8.)
 
 ---
 
@@ -73,9 +84,9 @@ the expanded scope; this revision corrects both — see §8.)
 | CERT-04 | Controlled negative-test methodology (single-cause path-diff + revert) across BOTH test layers | PARTIAL | P0 | CERT-02 | win_acceptance 100% controlled; `run_tests` in-suite report/cache `_rej` negatives migrated too | R44 §R44-1 boundary note | 1–2 |
 | CERT-05 | Four-version Windows CI, log-content verified | DONE | P0 | CERT-01 | 4× SUITE_DONE ok=yes + ACCEPT_DONE verified in artifacts | CI run 47380554558 | — |
 | CERT-06 | **Finite cert-hardening completion criterion** (§2.2) | OUTSTANDING | P0 | CERT-04 | Criterion written, agreed, met on a **frozen candidate** | — | 0.5 |
-| CERT-07 | Threat-model matrix: each closed class → a controlled **INVALID**-mutation regression | PARTIAL | P1 | CERT-03 | One matrix proving no single-field mutation of an honest report certifies | per-round notes | 1 |
+| CERT-07 | **Bounded** threat-model matrix: each enumerated false-verdict class → a controlled **INVALID**-mutation regression; out-of-scope classes stated | PARTIAL | P1 | CERT-03 | A bounded matrix (enumerated in-scope classes + explicit out-of-scope) proving no single-field **invalid** mutation of an honest report certifies | per-round notes | 1 |
 
-### 2.2 Finite certification-hardening completion criterion (revised)
+### 2.2 Finite certification-hardening completion criterion (revised, rev 3)
 
 Certification hardening is **DONE** when ALL hold against a **single frozen candidate
 commit** (a specific SHA, not a moving branch):
@@ -86,11 +97,16 @@ commit** (a specific SHA, not a moving branch):
 2. **Controlled-negative migration 100% complete across both test layers** (CERT-04),
    and the negatives exercise **controlled INVALID mutations** (not only honest
    reports) — each rejected for its single declared cause.
-3. **Threat-model coverage matrix** (CERT-07): every enumerated false-PASS/false-
-   NEGATIVE class has a named discriminating regression that fails on the unfixed code
-   and passes on the fixed code, on real Blender.
-4. **Mutation guarantee:** no single-field, type-sensitive mutation of a genuinely
-   certifying report/evidence pair certifies.
+3. **Bounded threat-model coverage matrix** (CERT-07): a finite, enumerated set of
+   false-PASS/false-NEGATIVE classes, each with a named discriminating regression that
+   fails on the unfixed code and passes on the fixed code on real Blender, **plus an
+   explicit list of what the matrix does NOT cover** (so "bounded" is honest, not a
+   claim of exhaustiveness).
+4. **Invalid-mutation guarantee:** no single-field, type-sensitive **invalid** mutation
+   of a genuinely certifying report/evidence pair certifies. (The gate rejects
+   *dishonesty/inconsistency*, not mere difference — a legitimately different but
+   internally consistent value still certifies; the guarantee is about rejecting
+   invalid states, not freezing valid ones.)
 5. **Four-version Windows CI + local installed acceptance green, log-content
    verified**, documented coverage limits included.
 6. **Reopen rule:** any change to certification-relevant functionality **reopens**
@@ -132,7 +148,7 @@ superiority claims and ✖ cells are flagged where not yet first-party-verified.
 | Render Guard | $19.99 Pro | ? n/v (crash prevention) | n/a | ? n/v | ? n/v | optimizers destructive | ? n/v | optimizers |
 
 Legend: ✅ first-party-established · ✖ definite-no with evidence · `? n/v` not verified.
-**Note (rev 2):** cells previously shown as ✖ for competitors (e.g. "SceneCheck ✖ disk
+**Note (rev 2+):** cells previously shown as ✖ for competitors (e.g. "SceneCheck ✖ disk
 cache") are downgraded to `? n/v` until COMP-04 confirms each against the live listing;
 "Render Ready" pricing/features are explicitly **UNVERIFIED** (carried from the stale
 gap list, not a confirmed first-party source). The only ✅/✖ retained are Failsafe's
@@ -140,7 +156,8 @@ own code behaviour and claims a competitor states on its own page.
 
 **Defensible wedge (pending COMP-04):** per-frame, required-range on-disk cache
 verification **+** 16 physics-setup diagnostics **+** honest "Couldn't verify," in one
-read-only tool with a headless path. **Do not** claim batch isolation is unique.
+read-only tool with a headless path. **Do not** claim batch isolation is unique, and do
+not publish any "we beat X" line until COMP-04 confirms the comparison first-party.
 
 ---
 
@@ -150,11 +167,11 @@ read-only tool with a headless path. **Do not** claim batch isolation is unique.
 |---|---|---|---|---|---|---|---|
 | PHYS-01 | 16 physics-setup checks (#1–16) | DONE | P0 | — | Pass+fail fixture per check, 4 versions | `checks_setup.py`; suite | — |
 | CACHE-01 | 11 cache checks (#17–27) | DONE | P0 | — | Fixture per check; real bakes | `checks_cache.py`, `cache_inspect.py` | — |
-| CACHE-02 | Per-frame SHA-256 change detection (#27), Fluid stages + GN disk bakes | DONE | P0 | CACHE-01 | Byte-change detected; packed GN → "Couldn't verify" | `cachehash.py` | — |
+| CACHE-02 | Per-frame SHA-256 **change** detection (#27), Fluid stages + GN disk bakes | DONE | P0 | CACHE-01 | Byte-**change** since baseline detected (change, not a corruption judgment); packed GN → "Couldn't verify" | `cachehash.py` | — |
 | CACHE-03 | Settings/FPS baseline staleness (#23/#26) via external sidecar | DONE | P1 | — | Change-since-baseline flagged; no `.blend` write | `baseline.py` | — |
 | PHYS-02 | **Dynamic Paint** coverage | EXCLUDED→OUTSTANDING | P2 | — | Setup + cache checks + fixtures, 4 versions | README | 3–5 |
 | PHYS-03 | **Hair dynamics** coverage (mixed particle/cloth cache) | EXCLUDED→OUTSTANDING | P2 | — | Setup + cache; mixed type-code caveat handled | README; `cache_inspect.py` | 3–5 |
-| PHYS-04 | **Multi-scene / multi-view-layer** coverage (checks run across every scene + render view layer, not just the active one) | PARTIAL | P1 | — | Every scene/view-layer scanned; cross-scene ownership already done for #25 extended to all checks | `cache_inspect.py` (ownership across scenes) | 2–3 |
+| PHYS-04 | **Multi-scene / multi-view-layer scan architecture** (checks run across every scene + render view layer, not just the active one) — a **foundation** for the expanded checks | PARTIAL | **P0** | — | Every scene/view-layer scanned; cross-scene ownership (already done for #25) generalized to a traversal all checks use; established **before** RPF checks | `cache_inspect.py` (ownership across scenes) | 2–3 |
 | CACHE-04 | **Alembic (.abc)** cache verification | OUTSTANDING | P2 | — | MeshSequence/Transform cache presence/range | GAP_LIST A5 | 4–6 |
 | CACHE-05 | **USD** cache/payload coverage | OUTSTANDING | P3 | — | Scope defined; presence/path checks | — | 4–6 |
 | CACHE-06 | Live default-location cache-bind coverage (headless limitation) | PARTIAL | P2 | — | A shipped pre-baked fixture or GUI-session test | R43/R44 notes | 2–3 |
@@ -164,25 +181,30 @@ read-only tool with a headless path. **Do not** claim batch isolation is unique.
 
 ## 5. Area D — General render preflight (largest scope gap; expanded per review)
 
+**ID discipline:** RPF-01..06 are unchanged. RPF-07..10 keep their rev-1 meanings
+(add-on dependency, material health, output/format, workflow profiles). The rev-2
+additions are **appended** as RPF-11..18 — no existing ID was reused for new work.
+
 | ID | Capability | Status | Prio | Deps | Acceptance criteria | Evidence | Effort |
 |---|---|---|---|---|---|---|---|
-| RPF-01 | Missing textures / image files not on disk | OUTSTANDING | P0 | — | Every `Image` filepath verified on disk | — | 1–2 |
-| RPF-02 | No active camera / camera hidden from render | OUTSTANDING | P0 | — | Scene camera present + render-visible | — | 0.5 |
+| RPF-01 | Missing textures / image files not on disk | OUTSTANDING | P0 | PHYS-04 | Every `Image` filepath verified on disk | — | 1–2 |
+| RPF-02 | No active camera / camera hidden from render | OUTSTANDING | P0 | PHYS-04 | Scene camera present + render-visible (per scene) | — | 0.5 |
 | RPF-03 | Invalid/unwritable output path | OUTSTANDING | P0 | — | Output dir exists + writable; frame pattern sane | — | 0.5–1 |
-| RPF-04 | Meshes in a render-excluded/hidden collection | OUTSTANDING | P1 | — | Renderable objects in excluded collections flagged | — | 0.5–1 |
+| RPF-04 | Meshes in a render-excluded/hidden collection | OUTSTANDING | P1 | PHYS-04 | Renderable objects in excluded collections flagged | — | 0.5–1 |
 | RPF-05 | Absolute paths on images/libs/sounds/clips (extend #22) | PARTIAL | P1 | — | Portability beyond caches | `#22` | 1 |
 | RPF-06 | Unpacked external data warning | OUTSTANDING | P1 | — | Packed-vs-unpacked status surfaced | — | 1 |
-| RPF-07 | **Linked library dependencies** (missing/broken linked `.blend` libraries) | OUTSTANDING | P1 | — | Every linked library resolvable; broken links flagged | — | 1–2 |
-| RPF-08 | **Image sequences / UDIM tiles / fonts** on disk (not just single images) | OUTSTANDING | P1 | RPF-01 | Each frame of a sequence, each UDIM tile, each non-default font verified | — | 1–2 |
-| RPF-09 | **Compositor outputs** (File Output / Composite nodes, enabled "Use Nodes", output sockets) | OUTSTANDING | P1 | — | Compositor output paths/sockets valid when compositing is on | — | 1–2 |
-| RPF-10 | **Disk space** available for output + bakes | OUTSTANDING | P1 | RPF-03 | Free space vs estimated output/bake size; low-space warning | — | 0.5–1 |
-| RPF-11 | **Overwrite risk** (output would overwrite existing frames) | OUTSTANDING | P1 | RPF-03 | Existing frames in the output pattern flagged before render | — | 0.5–1 |
-| RPF-12 | **Device / memory checks** (render device set; GPU present; VRAM/system-RAM headroom, honest uncertainty) | OUTSTANDING | P2 | — | Missing/invalid device flagged; memory estimate with "Couldn't verify" where unknowable | — | 2–4 |
-| RPF-13 | **Isolated test render** (opt-in: render 1 frame in a subprocess to catch runtime failures) | OUTSTANDING | P2 | AUTO-01 | One-frame test render, crash-isolated, reports pass/fail; opt-in only | — | 2–4 |
-| RPF-14 | Add-on dependency detection (nodes from non-built-in add-ons) | OUTSTANDING | P2 | — | Scene depends on a non-shipped add-on → flagged | — | 2–3 |
-| RPF-15 | Material health (broken links, empty slots, colorspace) | OUTSTANDING | P2 | — | Broken/empty material + colorspace mismatches | — | 3–5 |
-| RPF-16 | Output/format/resolution safety | OUTSTANDING | P2 | — | Risky format/resolution/compositor-output combos | — | 2–3 |
-| RPF-17 | Workflow profiles (Animation/Still/Game/ArchViz/3D-Print/Farm) | OUTSTANDING | P2 | RPF-01..16 | Named check-set presets gate differently | — | 3–4 |
+| RPF-07 | Add-on dependency detection (nodes from non-built-in add-ons) | OUTSTANDING | P2 | — | Scene depends on a non-shipped add-on → flagged | — | 2–3 |
+| RPF-08 | Material health (broken links, empty slots, colorspace) | OUTSTANDING | P2 | — | Broken/empty material + colorspace mismatches | — | 3–5 |
+| RPF-09 | Output/format/resolution safety | OUTSTANDING | P2 | — | Risky format/resolution/compositor-output combos | — | 2–3 |
+| RPF-10 | Workflow profiles (Animation/Still/Game/ArchViz/3D-Print/Farm) | OUTSTANDING | P2 | RPF-01..09, RPF-11..18 | Named check-set presets gate differently | — | 3–4 |
+| RPF-11 | **Linked library dependencies** (missing/broken linked `.blend` libraries) *(new rev 2)* | OUTSTANDING | P1 | — | Every linked library resolvable; broken links flagged | — | 1–2 |
+| RPF-12 | **Image sequences / UDIM tiles / fonts** on disk (not just single images) *(new rev 2)* | OUTSTANDING | P1 | RPF-01 | Each frame of a sequence, each UDIM tile, each non-default font verified | — | 1–2 |
+| RPF-13 | **Compositor outputs** (File Output / Composite nodes, "Use Nodes" on, output sockets) *(new rev 2)* | OUTSTANDING | P1 | — | Compositor output paths/sockets valid when compositing is on | — | 1–2 |
+| RPF-14 | **Disk space** available for output + bakes *(new rev 2)* | OUTSTANDING | P1 | RPF-03 | Free space vs estimated output/bake size; low-space warning | — | 0.5–1 |
+| RPF-15 | **Overwrite risk** (output would overwrite existing frames) *(new rev 2)* | OUTSTANDING | P1 | RPF-03 | Existing frames in the output pattern flagged before render | — | 0.5–1 |
+| RPF-16 | **Device / memory checks** (render device set; GPU present; VRAM/system-RAM headroom, honest uncertainty) *(new rev 2)* | OUTSTANDING | P2 | — | Missing/invalid device flagged; memory estimate with "Couldn't verify" where unknowable | — | 2–4 |
+| RPF-17 | **Isolated test render** (opt-in: render 1 frame in a subprocess to catch runtime failures) *(new rev 2)* | OUTSTANDING | P2 | AUTO-01 | One-frame test render in a subprocess with **output path AND every cache/temp dir redirected to a throwaway temp location** — it **must not** write the project's configured output or any real cache directory; crash-isolated; reports pass/fail; **opt-in only** | — | 2–4 |
+| RPF-18 | **Render-time / scene-bloat / VRAM advisory estimates** (restored from gap-list B11) *(restored rev 3)* | OUTSTANDING | P2 | RPF-16 | Advisory estimate only, with explicit "Couldn't verify" where unknowable; **never blocks a render on an estimate**; distinct from RPF-16 device presence | GAP_LIST B11 | 2–4 |
 
 ---
 
@@ -194,7 +216,7 @@ proven rollback — including any EXTERNAL files touched.**
 
 | ID | Capability | Status | Prio | Deps | Acceptance criteria | Evidence | Effort |
 |---|---|---|---|---|---|---|---|
-| REP-00 | Repair framework: explicit authorization → dry-run preview → begin transaction → timestamped backup (`.blend` **and** every external file touched) → apply → verify → **reliable rollback/recovery, incl. after a crash mid-repair** | OUTSTANDING | P0 | — | No repair without a verified restore point; rollback proven incl. external files and interrupted-mid-repair recovery; read-only default preserved | — | 5–8 |
+| REP-00 | Repair framework: **dry-run preview → explicit per-action authorization *of the previewed change* → pre-flight checks (backup-target capacity + backup integrity verify; conflict detection: target unchanged since the scan) → begin transaction → timestamped backup (`.blend` **and** every external file touched) → apply → verify → reliable rollback/recovery**, including after a **crash mid-repair** | OUTSTANDING | P0 | — | No repair without a verified restore point; **backup capacity checked and backup read-back-verified before apply**; **conflict detected if a target changed since the scan**; rollback proven incl. external files and interrupted-mid-repair recovery, **demonstrated by crash/fault injection**; read-only default preserved | — | 7–10 |
 | REP-01 | Make paths relative / repath missing textures | OUTSTANDING | P1 | REP-00, RPF-01 | Fixes verified; original recoverable | — | 2–3 |
 | REP-02 | Pack/unpack external data | OUTSTANDING | P1 | REP-00 | Round-trips; backup first | — | 1–2 |
 | REP-03 | Set/create missing output path | OUTSTANDING | P2 | REP-00 | Creates only with confirm | — | 1 |
@@ -215,7 +237,7 @@ proven rollback — including any EXTERNAL files touched.**
 | AUTO-01 | Headless CLI, exit codes, `--json`, `--strict`, `--batch`, `--timeout` | DONE | P0 | — | 0/1/2/3 contract; isolated batch | `cli.py`, `batch.py` | — |
 | AUTO-02 | Opt-in "check before render" banner (non-blocking) | DONE | P1 | — | Synchronous, non-cancelling console warning | `handlers.py` | — |
 | AUTO-03 | Render-manager integration (Deadline/Flamenco/CLI hooks + docs) | OUTSTANDING | P2 | AUTO-01 | Documented integration + sample for ≥1 manager | — | 2–4 |
-| AUTO-04 | Config file / saved profiles / per-project settings | OUTSTANDING | P2 | RPF-17 | Persisted, versioned config | — | 2–3 |
+| AUTO-04 | Config file / saved profiles / per-project settings | OUTSTANDING | P2 | RPF-10 | Persisted, versioned config | — | 2–3 |
 | ENG-01 | **Stale-scan invalidation** (results marked stale when the scene changes after a scan) | OUTSTANDING | P1 | — | Edit after scan → results flagged stale, not shown as current | — | 1–2 |
 | UI-01 | Viewport panel: scan, select, explain, export, save baseline | DONE | P1 | — | Operators registered + tested | `ui.py`, `operators.py` | — |
 | UI-02 | Usability testing (beginner users) + polish pass | PARTIAL | P1 | UI-01 | Findings from ≥3 users folded in | — | 2–4 |
@@ -223,7 +245,7 @@ proven rollback — including any EXTERNAL files touched.**
 | UI-04 | **Cancellation** of long scans (responsive stop) | OUTSTANDING | P1 | UI-01 | A long scan is cancellable without a hang or partial-corrupt state | — | 1–2 |
 | QA-01 | Headless assertion suite (954 cases) + 4-version matrix | DONE | P0 | — | 954/0 on 4 versions via CI | `run_tests.py`, CI | — |
 | QA-02 | GUI/operator automated coverage | PARTIAL | P1 | — | Operators exercised headlessly + a real GUI pass | `win_acceptance.py` | 2–3 |
-| QA-03 | **Cross-platform regression integrated THROUGHOUT** (macOS + Linux CI alongside Windows, not a late phase) | PARTIAL | P0 | — | Every feature lands green on Win+mac+Linux CI as it ships | Windows CI only | 2–3 + ongoing |
+| QA-03 | **Cross-platform CI established EARLY, then run THROUGHOUT** (macOS + Linux CI alongside Windows, a foundation before expanded checks — not a late phase) | PARTIAL | **P0** | — | macOS+Linux CI stood up before RPF work; every feature then lands green on Win+mac+Linux as it ships | Windows CI only | 2–3 + ongoing |
 | QA-04 | Local four-version Mac matrix (4.2.9/4.5.9/5.0.1 builds absent) | OUTSTANDING | P2 | — | Builds installed; `run_all_versions.sh` green locally | README | 0.5 |
 | QA-05 | **Large-scene performance benchmarks** (scan time/memory on heavy scenes) | OUTSTANDING | P2 | — | Benchmark suite; documented bounds; no pathological blowup | — | 1–2 |
 | QA-06 | **Upgrade / uninstall testing** (install over a prior version; clean uninstall; baseline/sidecar migration) | OUTSTANDING | P1 | — | Upgrade preserves settings/baselines; uninstall leaves no orphan state | — | 1–2 |
@@ -240,15 +262,16 @@ proven rollback — including any EXTERNAL files touched.**
 
 Weights fixed to **remove the core/cache double-credit** (now one combined
 "implemented core" weight) and to **raise the expanded-scope share**. This converges
-with the reviewer's independent **42.6% (40–50% provisional)** estimate. Weights remain
-the owner's main lever; the math is explicit.
+with the reviewer's independent **42.46%** recomputation. Weights remain the owner's
+main lever; the math is explicit and each workstream's % is rolled up from its tasks
+(§8.1).
 
 | Workstream | Weight | Completion | Contribution |
 |---|--:|--:|--:|
 | Implemented physics+cache core (checks #1–27, cache_inspect/SHA/baseline) — **single, non-overlapping credit** | 20% | 92% | 18.40 |
 | Certification hardening | 7% | 86% | 6.02 |
 | Headless CLI / batch / pipeline core | 5% | 85% | 4.25 |
-| General render preflight (RPF-01..17, incl. new items) | 16% | 6% | 0.96 |
+| General render preflight (RPF-01..18, incl. new items) | 16% | 6% | 0.96 |
 | Optional repairs (REP-00..05, transactional) | 13% | 0% | 0.00 |
 | Deeper sim coverage (Dyn Paint/hair/multi-scene/Alembic/USD/payload) | 9% | 13% | 1.17 |
 | Reporting (HTML/CSV/profiles/suppressions) | 6% | 32% | 1.92 |
@@ -257,60 +280,106 @@ the owner's main lever; the math is explicit.
 | Competitive research (feature-level, COMP-04) | 3% | 62% | 1.86 |
 | QA — cross-platform / upgrade-uninstall / benchmarks | 4% | 53% | 2.12 |
 | Docs / packaging / pricing / commercial | 5% | 36% | 1.80 |
-| **Total** | **100%** | — | **≈42.5%** |
+| **Total** | **100%** | — | **≈42.5% (reviewer-verified 42.46%)** |
 
 **Overall completion against the expanded, category-leading directive: ~42% (range
-40–45%, provisional).** Against the *narrow* physics/sim-cache product it remains ~90%.
-The difference is the expanded scope: general render preflight (RPF), transactional
-repairs (REP), deeper sim coverage, HTML/CSV + profiles + suppressions, render-manager
-integration, cross-platform QA, and commercial readiness.
+40–45%, provisional; reviewer-verified point estimate 42.46%).** Against the *narrow*
+physics/sim-cache product it remains ~90%. The difference is the expanded scope: general
+render preflight (RPF), transactional repairs (REP), deeper sim coverage, HTML/CSV +
+profiles + suppressions, render-manager integration, cross-platform QA, and commercial
+readiness.
 
-**Remaining effort (corrected).** The pre-revision P0–P2 task estimates summed to
-**61.5–95.5 ideal days** (the earlier "55–85" was an under-sum). The capabilities added
-in this revision (RPF-07..13, PHYS-04, REP-00 transactional strengthening, OUT-05,
-ENG-01, UI-04, QA-05/06) add **~18–34** more. **Planning allowance: ~85–130 ideal
-engineering-days**, pending detailed per-task estimates, plus owner decisions (scope is
-settled; pricing, acceptance remain) and usability testing. Excludes P3 speculative
-items.
+**Remaining effort (corrected, reviewer-verified).** The **P0–P2** tasks sum to
+**~78.5–127.5 ideal engineering-days** (independently recomputed by the reviewer;
+**+17–32** over rev 1's 61.5–95.5, from the rev-2/rev-3 additions: RPF-11..18, PHYS-04
+promotion, REP-00 transactional strengthening, OUT-05, ENG-01, UI-04, QA-05/06).
+**Planning allowance: ~85–130 ideal engineering-days** (provisionally accepted by the
+reviewer), pending detailed per-task estimates, plus owner decisions (scope is settled;
+pricing, acceptance remain) and usability testing. Excludes P3 speculative items.
+
+### 8.1 Per-workstream progress roll-up (how each % is derived)
+
+Each workstream % is a task-level roll-up: DONE = 100%, PARTIAL ≈ 40–60% (per note),
+OUTSTANDING = 0%, averaged across that workstream's tasks (P0/P1 weighted slightly
+higher within a workstream). This is the method behind §8's "Completion" column.
+
+| Workstream | Tasks (DONE / PARTIAL / OUTSTANDING) | Derived % |
+|---|---|--:|
+| Implemented core | PHYS-01, CACHE-01/02/03 DONE (4/0/0); residual polish | 92% |
+| Certification | CERT-01/02/03/05 DONE, CERT-04/07 PARTIAL, CERT-06 OUT (4/2/1) | 86% |
+| CLI / pipeline core | AUTO-01, OUT-01 DONE (2/0/0); minor hardening | 85% |
+| Render preflight | RPF-05 PARTIAL, RPF-01..04/06..18 OUT (0/1/17) | 6% |
+| Repairs | REP-00..05 all OUT (0/0/6) | 0% |
+| Deeper sim | PHYS-04/CACHE-06 PARTIAL, PHYS-02/03, CACHE-04/05/07 OUT (0/2/5) | 13% |
+| Reporting | OUT-01/04 DONE, OUT-02/03/05 OUT (2/0/3) | 32% |
+| Automation | AUTO-01/02 DONE, AUTO-03/04, ENG-01 OUT (2/0/3) | 18% |
+| UI | UI-01 DONE, UI-02/03 PARTIAL, UI-04 OUT (1/2/1) | 48% |
+| Competitive research | COMP-01/02/03 DONE, COMP-05 PARTIAL, COMP-04 OUT (3/1/1) | 62% |
+| QA | QA-01 DONE, QA-02/03 PARTIAL, QA-04/05/06 OUT (1/2/3) | 53% |
+| Docs / commercial | DOC-01 DONE, DOC-02/05 PARTIAL, DOC-03/04, COMMERCE-01 OUT (1/2/3) | 36% |
 
 ---
 
 ## 9. Innovations beyond competitor parity (each with an acceptance criterion)
 
-| ID | Innovation | Why it leads | Acceptance criterion | Prio |
+Superiority wording is removed where unverified; comparative claims are deferred to
+COMP-04 and only kept where a rival states the contrast on its own page.
+
+| ID | Innovation | Why it matters | Acceptance criterion | Prio |
 |---|---|---|---|---|
-| INNO-01 | Honest "Couldn't verify" as a first-class trust contract | No rival leads with "never a false PASS" | Every check can emit UNKNOWN with reason+next-step; a published "no false PASS" claim backed by the gate | P0 (keep) |
-| INNO-02 | Per-frame, required-range cache verification (vs sampled) | The provable wedge vs Cache Guardian | A reproducible demo + test: a missing middle frame FAILs Failsafe and (shown) passes a sampled checker | P0 (keep) |
-| INNO-03 | Single-cause, type-sensitive certification harness | A credibility asset rare in add-ons | A written, published threat-model doc + the controlled-negative harness open to inspection (CERT-07) | P1 |
-| INNO-04 | Baselined per-frame SHA-256 integrity across point/fluid-stage/GN bakes | Detects silent corruption rivals don't attempt | Byte-change detection test across all three cache families on 4 versions (DONE for #27) | P1 (keep) |
-| INNO-05 | Repair with provable rollback (preview→backup→verify→undo, incl. external files) | Turns detect into safely-fix without betraying read-only trust | REP-00 acceptance met: rollback proven incl. external files + interrupted-repair recovery | P1 |
+| INNO-01 | Honest "Couldn't verify" as a first-class trust contract | Makes "never a false PASS" the product's own contract (whether rivals match it is a COMP-04 question, not asserted here) | Every check can emit UNKNOWN with reason+next-step; a published "no false PASS" claim backed by the gate | P0 (keep) |
+| INNO-02 | Per-frame, required-range cache verification (vs sampled) | A candidate wedge; the "vs sampled" contrast rests on Cache Guardian's own page and is **pending COMP-04** | A reproducible demo + test: a missing middle frame FAILs Failsafe and (shown) passes a sampled checker | P0 (keep) |
+| INNO-03 | Single-cause, type-sensitive certification harness | A credibility asset rare in add-ons | A written, published bounded threat-model doc + the controlled-negative harness open to inspection (CERT-07) | P1 |
+| INNO-04 | Baselined per-frame SHA-256 **change** detection across point/fluid-stage/GN bakes | Detects byte-level **change** since baseline (a change signal, **not** a corruption judgment; whether rivals attempt this is unverified → not claimed) | Byte-change detection test across all three cache families; **DONE for #27 on 5.2.3 locally + verified on the 4-version CI matrix** (coverage qualified by Blender version) | P1 (keep) |
+| INNO-05 | Repair with provable rollback (preview→authorize→pre-flight→backup→verify→undo, incl. external files + crash recovery) | Turns detect into safely-fix without betraying read-only trust | REP-00 acceptance met: rollback proven incl. external files + interrupted-repair recovery via fault injection | P1 |
 | INNO-06 | Pipeline-native verdict profiles + render-manager recipes | Moves Failsafe from artist tool to studio gate | ≥1 render manager documented + a profile that changes severity gating in CI | P2 |
-| INNO-07 | Cross-scene, owner-aware scene cache overview (Blender has an open request for this) | Fills a real Blender gap | A single view listing every cache across all scenes with owner + disk size + verdict | P2 |
+| INNO-07 | Cross-scene, owner-aware scene cache overview | Fills a real workflow gap (surfacing every cache across scenes) | A single view listing every cache across all scenes with owner + disk size + verdict | P2 |
 
 ---
 
-## 10. Recommended execution sequence (revised)
+## 10. Recommended execution sequence (revised, rev 3)
 
-Cross-platform QA (QA-03) is **continuous throughout**, not a phase. Competitor
-verification (COMP-04) comes **before** expanded feature development.
+Cross-platform CI (QA-03) and the multi-scene scan architecture (PHYS-04) are
+**foundations established before expanded checks**, not late phases. Competitor
+verification (COMP-04) comes **before** expanded feature development. Every P0–P2 task
+is scheduled below.
 
 1. **Close certification (Phase A).** Agree + meet §2.2 on a frozen candidate
-   (CERT-06), finish CERT-04, publish CERT-07. *Then stop the loop.*
+   (CERT-06), finish CERT-04, publish the bounded CERT-07 matrix. *Then stop the loop.*
 2. **Verify the competition (Phase B, promoted).** COMP-04 — confirm every feature cell
    and superiority claim first-party, so build priorities and marketing rest on fact.
-3. **Render-preflight table stakes (Phase D core).** RPF-01/02/03/04/05/06/07/08/09/10/11
-   — cheap, read-only, high-visibility parity; the biggest weighted gap, fastest.
-4. **Reporting + stale/suppress UX (Phase F).** OUT-02 HTML, OUT-03 CSV, OUT-05
+3. **Foundations (Phase 0).** Stand up **macOS + Linux CI (QA-03)** and the
+   **multi-scene/view-layer scan architecture (PHYS-04)** *before* any expanded check,
+   so every new check traverses all scenes and lands green cross-platform as it ships.
+4. **Render-preflight table stakes (Phase D core).** RPF-01/02/03/04/05/06 +
+   RPF-11/12/13/14/15 — cheap, read-only, high-visibility parity; the biggest weighted
+   gap, fastest to close.
+5. **Reporting + stale/suppress UX (Phase F).** OUT-02 HTML, OUT-03 CSV, OUT-05
    suppressions, ENG-01 stale scans, UI-04 cancellation.
-5. **Repairs framework (Phase E).** REP-00 first (authorize/preview/backup/verify/
-   rollback incl. external), then REP-01/02/03 — strictly opt-in, transactional.
-6. **Deeper sim + deep preflight (Phases C, D).** PHYS-02/03/04, CACHE-04; RPF-12..17.
-7. **Automation + integration (Phase F).** AUTO-03 render-manager, AUTO-04 profiles,
-   RPF-13 test render.
-8. **UI polish + usability (Phase G).** UI-02/03, QA-02, QA-05 benchmarks.
-9. **Owner acceptance + release (Phases H, I).** QA-04 local matrix, QA-06 upgrade/
-   uninstall, DOC-02/03/05, DOC-04 pricing, COMMERCE-01. *(QA-03 cross-platform ran
-   throughout.)*
+6. **Repairs framework (Phase E).** REP-00 first (preview→authorize→pre-flight→backup→
+   verify→rollback incl. external + fault injection), then REP-01/02/03/**04** — strictly
+   opt-in, transactional.
+7. **Deeper sim + deep preflight (Phases C, D).** PHYS-02/03, CACHE-04, **CACHE-06**;
+   RPF-07/08/09/16/18.
+8. **Automation + integration (Phase F).** AUTO-03 render-manager, AUTO-04 profiles,
+   RPF-10 workflow profiles, RPF-17 isolated test render.
+9. **UI polish + usability (Phase G).** UI-02/03, QA-02, QA-05 benchmarks.
+10. **Owner acceptance + release (Phases H, I).** QA-04 local matrix, QA-06 upgrade/
+    uninstall, DOC-02/03/05, DOC-04 pricing, COMMERCE-01. *(QA-03 cross-platform ran
+    throughout from Phase 0.)*
+
+### 10.1 Acceptance milestones (explicit gates)
+
+| Milestone | Definition of done | Covers |
+|---|---|---|
+| **M1 — Certification closed** | §2.2 met on a frozen candidate (two independent PASS, zero carried blockers); CERT-04 100%; bounded CERT-07 matrix published | CERT-04/06/07 |
+| **M2 — Competition verified** | COMP-04 complete; no unverified ✖ or "we beat X" claim survives in any doc or listing | COMP-04/05 |
+| **M3 — Foundations ready** | macOS+Linux CI green; multi-scene/view-layer traversal in place and used by the check core | QA-03, PHYS-04 |
+| **M4 — Preflight parity** | RPF-01..06 + RPF-11..15 shipping, green on Win+mac+Linux | RPF table stakes |
+| **M5 — Reporting & UX** | HTML + CSV + suppressions + stale-scan + cancellation shipped | OUT-02/03/05, ENG-01, UI-04 |
+| **M6 — Repairs GA-safe** | REP-00 rollback proven incl. external files + crash fault injection; REP-01..04 opt-in | REP-00..04 |
+| **M7 — Depth** | deeper sim (PHYS-02/03, CACHE-04/06) + deep preflight (RPF-07/08/09/16/18) | Phases C/D |
+| **M8 — Release candidate** | automation + UI polish + docs + pricing + owner go/no-go | AUTO-03/04, UI-02/03, QA-02/04/05/06, DOC-*, COMMERCE-01 |
 
 ---
 
