@@ -56,7 +56,27 @@ _SENTINEL_TMPL = (
     r"(?: expected=(?P<expected>\d+))? "
     r"consistent=(?P<consistent>\w+) ok=(?P<ok>\w+)")
 
-SUMMARY_RE = re.compile(r"\b\d+ passed, \d+ failed, \d+ total\b")
+SUMMARY_RE = re.compile(r"\b(?P<passed>\d+) passed, (?P<failed>\d+) failed, "
+                        r"(?P<total>\d+) total\b")
+
+
+def _no_dupe_pairs(pairs):
+    """R45-3: object_pairs_hook that REJECTS a JSON object with a duplicate key.
+    Ordinary json.loads silently keeps the last value for a repeated key, so a
+    report with ``"schema": false, "schema": 1`` decodes to a clean ``schema==1``
+    and the malformed first value vanishes. A certified report/evidence must be
+    unambiguous, so a duplicate key anywhere in the object tree is fatal."""
+    d = {}
+    for k, v in pairs:
+        if k in d:
+            raise ValueError("duplicate JSON key: %r (ambiguous report/evidence)" % k)
+        d[k] = v
+    return d
+
+
+def _loads_strict(text):
+    """json.loads that rejects duplicate keys at every object level (R45-3)."""
+    return json.loads(text, object_pairs_hook=_no_dupe_pairs)
 
 # Fatal crash signatures. Verified absent from clean passing runs on
 # 4.5.9 / 5.0.1 / 5.2.3, so their presence always means a real crash.
@@ -238,8 +258,29 @@ def evaluate_log(text, exit_code=None, min_total=1, expected_version=None,
     if expected_version and version != expected_version:
         reasons.append("version mismatch: log=%s expected=%s"
                        % (version, expected_version))
-    if not SUMMARY_RE.search(text):
+    # R45-1: the human-readable "N passed, M failed, T total" summary line must
+    # exist AND AGREE with the sentinel, and must independently report zero
+    # failures. Previously only the sentinel counts were trusted and the summary
+    # line was checked for mere PRESENCE, so a log whose summary honestly said
+    # "953 passed, 1 failed" while a forged sentinel claimed "passed=954 failed=0"
+    # certified. Every summary line is now cross-checked; any disagreement or any
+    # recorded failure in the summary is fatal.
+    summary_matches = list(SUMMARY_RE.finditer(text))
+    if not summary_matches:
         reasons.append("no 'N passed, M failed, T total' summary line")
+    else:
+        for sm in summary_matches:
+            s_passed = int(sm.group("passed"))
+            s_failed = int(sm.group("failed"))
+            s_total = int(sm.group("total"))
+            if s_failed != 0:
+                reasons.append("summary line reports %d failed test(s)" % s_failed)
+            if (s_passed, s_failed, s_total) != (passed, failed, total):
+                reasons.append(
+                    "summary line (%d passed, %d failed, %d total) disagrees with "
+                    "%s sentinel (%d passed, %d failed, %d total)"
+                    % (s_passed, s_failed, s_total, sentinel_keyword,
+                       passed, failed, total))
     if exit_code is not None and int(exit_code) != 0:
         reasons.append("process exit code %s != 0" % exit_code)
 
@@ -261,8 +302,16 @@ def require_marker(text, marker, forbidden=(), exit_code=None):
     for bad in forbidden:
         if bad and bad in text:
             reasons.append("forbidden marker present: %r" % bad)
-    if marker not in text:
-        reasons.append("required completion marker absent: %r" % marker)
+    # R45-2: the marker must appear as a LINE PREFIX, not an arbitrary substring.
+    # The genuine proof prints it at the start of a line (optionally followed by a
+    # suffix like " (real subprocesses)"), so a left-stripped line must START WITH
+    # the marker. Plain substring matching let a NEGATION smuggle it through:
+    # "NOT ALL CHECKS PASSED" contains "ALL CHECKS PASSED" and used to satisfy the
+    # marker. A negation does not start the line with the marker, so it is rejected.
+    present = any(line.lstrip().startswith(marker) for line in text.splitlines())
+    if not present:
+        reasons.append("required completion marker absent (as a line prefix): %r"
+                       % marker)
     if exit_code is not None and int(exit_code) != 0:
         reasons.append("process exit code %s != 0" % exit_code)
     return Verdict(len(reasons) == 0, reasons, info)
@@ -345,7 +394,7 @@ def valid_cli_report(returncode, text, expected_checks=27, min_executed=1,
         reasons.append("empty report (the scan produced no output)")
         return Verdict(False, reasons, info)
     try:
-        jd = json.loads(text)
+        jd = _loads_strict(text)  # R45-3: reject duplicate keys
     except Exception as e:
         reasons.append("report is not valid JSON: %s" % e)
         return Verdict(False, reasons, info)
@@ -755,7 +804,7 @@ def valid_cli_scan(returncode, text, invoked_ids, returned_findings, expected_id
         _ev_seen[cid] = k
         ev[cid] = rows
     try:
-        jd = json.loads(text)
+        jd = _loads_strict(text)  # R45-3: reject duplicate keys
         checks = jd.get("checks") if isinstance(jd, dict) else None
     except Exception:
         checks = None

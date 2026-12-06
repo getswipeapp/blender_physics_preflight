@@ -4915,6 +4915,152 @@ def gate_selfcheck_tests():
                 out.add(prefix)
         return out
 
+    full27 = list(range(1, 28))
+
+    def _rep_full(find_ids, displays=None):
+        fset = set(find_ids)
+        checks = []
+        meta = {}
+        for i in range(1, 28):
+            if i in fset:
+                status, findings = "WARNING", [{"status": "WARNING", "object": None,
+                                                "message": "x", "hint": None}]
+                canon = "Warn#%d" % i
+            else:
+                status, findings, canon = "NOT APPLICABLE", [], "NA#%d" % i
+            checks.append({"id": i, "status": status,
+                           "display": (displays or {}).get(i, canon),
+                           "name": "name%d" % i, "group": "grp%d" % i,
+                           "findings": findings})
+            meta[i] = {"display": canon, "name": "name%d" % i, "group": "grp%d" % i}
+        n = len(fset)
+        rep = {"tool": "failsafe", "schema": 1, "checks": checks,
+               "summary": {"FAIL": 0, "WARNING": n, "UNKNOWN": 0, "PASS": 0,
+                           "NOT APPLICABLE": 27 - n}, "overall": "WARNING"}
+        ev = {i: ([["WARNING", None, "x", None]] if i in fset else []) for i in range(1, 28)}
+        return rep, ev, meta
+
+    def _scanV(rep, ev, meta):
+        return gc.valid_cli_scan(2, _json.dumps(rep), full27, ev, full27,
+                                 allowed_codes=(0, 1, 2), report_meta=meta)
+
+    def _scan(rep, ev, meta):
+        return _scanV(rep, ev, meta).ok
+
+    EXP_BL = "5.2.3 LTS"
+    _pdir = tempfile.mkdtemp(prefix="gate_prov_")
+    good_dir = os.path.join(_pdir, "good")
+    evil_dir = os.path.join(_pdir, "evil")
+    os.makedirs(good_dir)
+    os.makedirs(evil_dir)
+    good_file = os.path.join(good_dir, "fix.blend")
+    evil_file = os.path.join(evil_dir, "fix.blend")  # same basename, different dir
+    for _p in (good_file, evil_file):
+        open(_p, "wb").write(b"BLENDER-fake")
+    # Honest fully-measured cache shapes (the two-axis R30-1 schema the production
+    # report now emits): enumeration succeeded AND every cache's size was measured.
+    _CACHE_OK = {"enumerated": True, "measured": True, "total_bytes": 0,
+                 "known_subtotal_bytes": 0, "unmeasured": 0, "items": []}
+
+    _CEV_UNSET = object()
+
+    def _certV(rep, ev, meta, prov, expected_file=good_file,
+               require_provenance=True, require_cache_verified=False,
+               cache_evidence=_CEV_UNSET):
+        # R36-1: the gate now anchors the report's cache_disk_usage to the child's
+        # recorded cache inventory. An HONEST report matches its own evidence, so by
+        # default the anchor is fed the report's own cache_disk_usage (the existing
+        # cache tests exercise internal consistency, not the anchor). The R36-1 tests
+        # pass a DIFFERENT evidence (or None) to exercise the anchor itself.
+        cev = (rep.get("cache_disk_usage") if cache_evidence is _CEV_UNSET
+               else cache_evidence)
+        return gc.valid_cli_scan(2, _json.dumps(rep), full27, ev, full27,
+                                 allowed_codes=(0, 1, 2), report_meta=meta,
+                                 require_meta=True, provenance=prov,
+                                 expected_blender=EXP_BL, expected_file=expected_file,
+                                 require_provenance=require_provenance,
+                                 require_cache_verified=require_cache_verified,
+                                 cache_evidence=cev)
+
+    def _cert(rep, ev, meta, prov, expected_file=good_file,
+              require_provenance=True, require_cache_verified=False,
+              cache_evidence=_CEV_UNSET):
+        return _certV(rep, ev, meta, prov, expected_file, require_provenance,
+                      require_cache_verified, cache_evidence).ok
+
+    _prov = {"blender": EXP_BL, "file": good_file}
+
+    def _ctl(mutate, revert, allowed, *subs):
+        """R43-4 / R44-2: a CONTROLLED negative test with reversion AND
+        single-cause-isolation baked in. Build the honest, fully-certifying baseline
+        (report + evidence + meta + honest cache, full certification mode) and prove:
+        (1) the BASELINE certifies; (2) the mutation touched ONLY the independently
+        DECLARED path(s) ``allowed`` — a TYPE-SENSITIVE deep diff of the whole state
+        before/after mutate must be a subset of ``allowed`` (so mutating two fields,
+        even if both are later reverted, is FLAGGED: reversion alone does not prove
+        single-cause, R44-2); (3) baseline+mutate is REJECTED citing the intended
+        rule(s) ``subs``; (4) baseline+mutate+revert CERTIFIES again. ``allowed`` is a
+        set of dotted paths like {'report.schema'} / {'report.checks[0].id'} /
+        {'ev.1'} / {'cache.measured'} / {'prov.file'} / {'expected_file'}.
+        mutate/revert edit st in place: st carries 'report', 'ev', 'meta', 'cache',
+        'prov' (the child provenance) and 'expected_file' (R45-5: provenance and
+        file-identity are now part of the controlled state, so R29-1/R30-2 identity
+        negatives are controlled too, not uncontrolled _rej)."""
+        def _state():
+            r, e, m = _rep_full({1, 7, 8})
+            r["blender"], r["file"] = EXP_BL, good_file
+            r["cache_disk_usage"] = dict(_CACHE_OK)
+            return {"report": r, "ev": dict(e), "meta": dict(m),
+                    "cache": dict(_CACHE_OK),
+                    "prov": {"blender": EXP_BL, "file": good_file},
+                    "expected_file": good_file,
+                    "invoked": list(full27), "rc": 2}
+
+        def _scan(st):
+            return gc.valid_cli_scan(
+                st["rc"], _json.dumps(st["report"]), st["invoked"], st["ev"], full27,
+                allowed_codes=(0, 1, 2), report_meta=st["meta"], require_meta=True,
+                provenance=st["prov"], expected_blender=EXP_BL,
+                expected_file=st["expected_file"],
+                require_provenance=True, require_cache_verified=True,
+                cache_evidence=st["cache"])
+        st = _state()
+        base_ok = _scan(st).ok
+        _before = _copy.deepcopy(st)
+        mutate(st)
+        changed = _diff_paths(_before, st)
+        single_cause = changed <= set(allowed)
+        rejected = _rej(_scan(st), *subs)
+        revert(st)
+        reverts = _scan(st).ok
+        return bool(base_ok and single_cause and rejected and reverts)
+
+    def _ctl_cache(block, *subs, evidence=_CEV_UNSET):
+        """R45-5: a CONTROLLED cache-honesty negative. Start from the honest
+        _CACHE_OK baseline, set the report cache block to ``block`` and the cache
+        EVIDENCE to ``evidence`` (defaults to ``block`` so the anchor matches and the
+        rule under test — not the anchor — rejects; pass a different ``evidence``, or
+        None, for the R36-1 anchor/fail-closed tests). Declare the EXACT leaf diff
+        (computed from the explicit constants _CACHE_OK vs block/evidence, for both
+        the report and the evidence mirror), require rejection citing ``subs`` and a
+        reversion to _CACHE_OK that re-certifies. Replaces the former uncontrolled
+        _rej(_certV(... cache ...)) cache negatives."""
+        ev_block = block if evidence is _CEV_UNSET else evidence
+        declared = _diff_paths(_CACHE_OK, block, "report.cache_disk_usage")
+        if isinstance(ev_block, dict):
+            declared = declared | _diff_paths(_CACHE_OK, ev_block, "cache")
+        else:
+            declared = declared | {"cache"}   # evidence set to None/non-dict
+
+        def _mut(st):
+            st["report"]["cache_disk_usage"] = dict(block)
+            st["cache"] = (dict(ev_block) if isinstance(ev_block, dict) else ev_block)
+
+        def _rev(st):
+            st["report"]["cache_disk_usage"] = dict(_CACHE_OK)
+            st["cache"] = dict(_CACHE_OK)
+        return _ctl(_mut, _rev, declared, *subs)
+
     good = (
         "  PASS  unit: x  -> ok\n"
         "============================================================\n"
@@ -5301,7 +5447,6 @@ def gate_selfcheck_tests():
     # returns N/A still counts as invoked); valid_invocations requires EXACTLY the
     # registered ids, once each. (The live all-27-invoked proof, incl. 19 N/A
     # checks, runs in win_acceptance on real Blender.)
-    full27 = list(range(1, 28))
     res.append(("gate_check R23-1: all 27 checks invoked once (incl. N/A ones) is ACCEPTED",
                 gc.valid_invocations(full27, full27).ok is True,
                 "accepted", "accepted"))
@@ -5364,37 +5509,40 @@ def gate_selfcheck_tests():
                 gc.valid_cli_scan(2, rep_f, full27, ev_match, full27,
                                   allowed_codes=(0, 1, 2)).ok is True,
                 "accepted", "accepted"))
-    res.append(("gate_check R24-1: a child that invoked only {1,7,8,26} is REJECTED for the missing invocations",
-                _rej(gc.valid_cli_scan(2, rep_f, [1, 7, 8, 26], ev_match, full27,
-                                       allowed_codes=(0, 1, 2)), "never invoked"),
-                "rejected", "rejected"))
-    ev_incomplete = {i: ev_match[i] for i in (1, 7, 8, 26)}  # evidence for 4 of 27
-    res.append(("gate_check R25-1: incomplete per-id findings evidence is REJECTED for R25-1",
-                _rej(gc.valid_cli_scan(2, rep_f, full27, ev_incomplete, full27,
-                                       allowed_codes=(0, 1, 2)), "R25-1"),
-                "rejected", "rejected"))
-    # Status substitution: the report shows PASS (no finding) for id 1 while the
-    # child recorded a real WARNING finding there — same check id, caught on
-    # content even though the report's own count is self-consistent.
-    rep_swapped = _rep_find({7, 8})  # id 1 now N/A / no finding in the report
+    # R45-5: the invocation/findings/exit negatives are now CONTROLLED (_ctl). The
+    # honest baseline invokes all 27 and its report findings match the evidence; each
+    # negative applies ONE declared mutation and reverting re-certifies. id 13 sits at
+    # index 12 of full27; check index 0 is id 1 (WARNING with one finding).
+    _i13 = full27.index(13)
+    res.append(("gate_check R24-1: a child that failed to invoke id 13 is REJECTED for the missing invocation",
+                _ctl(lambda st: st["invoked"].__setitem__(_i13, 1),  # 13 -> dup 1
+                     lambda st: st["invoked"].__setitem__(_i13, 13),
+                     {"invoked[%d]" % _i13}, "never invoked"), "rejected", "rejected"))
+    res.append(("gate_check R25-1: incomplete per-id findings evidence (id 13 dropped) is REJECTED for R25-1",
+                _ctl(lambda st: st["ev"].pop(13, None),
+                     lambda st: st["ev"].__setitem__(13, []),
+                     {"ev.13"}, "R25-1"), "rejected", "rejected"))
+    # Status substitution: the report hides id 1's WARNING finding (status NA, no
+    # finding) while the child recorded a real WARNING there.
     res.append(("gate_check R25-1: a swapped finding (child WARNING, report none) is REJECTED for R25-1",
-                _rej(gc.valid_cli_scan(2, rep_swapped, full27, ev_match, full27,
-                                       allowed_codes=(0, 1, 2)), "R25-1"),
-                "rejected", "rejected"))
-    # A genuine status difference with the SAME count: child returned FAIL, report
-    # shows WARNING for the same id.
-    ev_statusdiff = {i: ([["FAIL", None, "x", None]] if i == 1
-                         else (warn_row if i in {7, 8} else []))
-                     for i in full27}
+                _ctl(lambda st: (st["report"]["checks"][0].__setitem__("status", "NOT APPLICABLE"),
+                                 st["report"]["checks"][0].__setitem__("findings", [])),
+                     lambda st: (st["report"]["checks"][0].__setitem__("status", "WARNING"),
+                                 st["report"]["checks"][0].__setitem__(
+                                     "findings", [{"status": "WARNING", "object": None,
+                                                   "message": "x", "hint": None}])),
+                     {"report.checks[0].status", "report.checks[0].findings[len]"},
+                     "R25-1"), "rejected", "rejected"))
+    # A genuine status difference with the SAME count: child recorded FAIL for id 1,
+    # report shows WARNING.
     res.append(("gate_check R25-1: same-count different-status finding is REJECTED for R25-1",
-                _rej(gc.valid_cli_scan(2, rep_f, full27, ev_statusdiff, full27,
-                                       allowed_codes=(0, 1, 2)), "R25-1"),
-                "rejected", "rejected"))
+                _ctl(lambda st: st["ev"].__setitem__(1, [["FAIL", None, "x", None]]),
+                     lambda st: st["ev"].__setitem__(1, [["WARNING", None, "x", None]]),
+                     {"ev.1[0][0]"}, "R25-1"), "rejected", "rejected"))
     res.append(("gate_check R24-1: complete matching evidence but a bad exit is REJECTED for the exit code",
-                _rej(gc.valid_cli_scan(5, rep_f, full27, ev_match, full27,
-                                       allowed_codes=(0, 1, 2)),
-                     "not an accepted clean verdict"),
-                "rejected", "rejected"))
+                _ctl(lambda st: st.__setitem__("rc", 5),
+                     lambda st: st.__setitem__("rc", 2),
+                     {"rc"}, "not an accepted clean verdict"), "rejected", "rejected"))
 
     # ---- R26-1: the report's own VERDICTS must agree with its findings --------
     # Even with findings intact and complete evidence, the report's per-check
@@ -5406,27 +5554,24 @@ def gate_selfcheck_tests():
                 gc.valid_cli_scan(2, _rep_find({1, 7, 8}), full27, ev_match, full27,
                                   allowed_codes=(0, 1, 2)).ok is True,
                 "accepted", "accepted"))
-    rep_overall_lie = _json.loads(_rep_find({1, 7, 8}))
-    rep_overall_lie["overall"] = "PASS"  # real WARNING findings, says PASS
+    # R45-5: the verdict-lie negatives are now CONTROLLED (_ctl). The honest baseline
+    # has real WARNING findings on ids 1/7/8 with a consistent overall/summary; each
+    # lie is one declared mutation, rejected for R26-1, reverting re-certifies.
     res.append(("gate_check R26-1: a false overall=PASS (real WARNING) is REJECTED for R26-1",
-                _rej(gc.valid_cli_scan(2, _json.dumps(rep_overall_lie), full27, ev_match,
-                                       full27, allowed_codes=(0, 1, 2)), "R26-1"),
-                "rejected", "rejected"))
-    rep_status_lie = _json.loads(_rep_find({1, 7, 8}))
-    for _c in rep_status_lie["checks"]:
-        if _c["id"] == 1:
-            _c["status"] = "PASS"  # finding still WARNING, top-level status lies
+                _ctl(lambda st: st["report"].__setitem__("overall", "PASS"),
+                     lambda st: st["report"].__setitem__("overall", "WARNING"),
+                     {"report.overall"}, "R26-1"), "rejected", "rejected"))
     res.append(("gate_check R26-1: a per-check status lie (finding WARNING, status PASS) is REJECTED for R26-1",
-                _rej(gc.valid_cli_scan(2, _json.dumps(rep_status_lie), full27, ev_match,
-                                       full27, allowed_codes=(0, 1, 2)), "R26-1"),
-                "rejected", "rejected"))
-    rep_summary_lie = _json.loads(_rep_find({1, 7, 8}))
-    rep_summary_lie["summary"]["PASS"] = (rep_summary_lie["summary"].get("PASS", 0)
-                                          + rep_summary_lie["summary"]["WARNING"])
-    rep_summary_lie["summary"]["WARNING"] = 0  # distribution faked, total unchanged
+                _ctl(lambda st: st["report"]["checks"][0].__setitem__("status", "PASS"),
+                     lambda st: st["report"]["checks"][0].__setitem__("status", "WARNING"),
+                     {"report.checks[0].status"}, "R26-1"), "rejected", "rejected"))
+    # honest baseline: ids {1,7,8} WARNING -> summary PASS=0, WARNING=3.
     res.append(("gate_check R26-1: a faked summary distribution is REJECTED for R26-1",
-                _rej(gc.valid_cli_scan(2, _json.dumps(rep_summary_lie), full27, ev_match,
-                                       full27, allowed_codes=(0, 1, 2)), "R26-1"),
+                _ctl(lambda st: (st["report"]["summary"].__setitem__("PASS", 3),
+                                 st["report"]["summary"].__setitem__("WARNING", 0)),
+                     lambda st: (st["report"]["summary"].__setitem__("PASS", 0),
+                                 st["report"]["summary"].__setitem__("WARNING", 3)),
+                     {"report.summary.PASS", "report.summary.WARNING"}, "R26-1"),
                 "rejected", "rejected"))
 
     # ---- R27-1: customer-facing display + report metadata must match registry --
@@ -5435,59 +5580,36 @@ def gate_selfcheck_tests():
     # bucket is smuggled in. With the registry's canonical {display,name,group}
     # (report_meta), the gate rejects all of these. (Live display lie runs in
     # win_acceptance on real Blender.)
-    def _rep_full(find_ids, displays=None):
-        fset = set(find_ids)
-        checks = []
-        meta = {}
-        for i in range(1, 28):
-            if i in fset:
-                status, findings = "WARNING", [{"status": "WARNING", "object": None,
-                                                "message": "x", "hint": None}]
-                canon = "Warn#%d" % i
-            else:
-                status, findings, canon = "NOT APPLICABLE", [], "NA#%d" % i
-            checks.append({"id": i, "status": status,
-                           "display": (displays or {}).get(i, canon),
-                           "name": "name%d" % i, "group": "grp%d" % i,
-                           "findings": findings})
-            meta[i] = {"display": canon, "name": "name%d" % i, "group": "grp%d" % i}
-        n = len(fset)
-        rep = {"tool": "failsafe", "schema": 1, "checks": checks,
-               "summary": {"FAIL": 0, "WARNING": n, "UNKNOWN": 0, "PASS": 0,
-                           "NOT APPLICABLE": 27 - n}, "overall": "WARNING"}
-        ev = {i: ([["WARNING", None, "x", None]] if i in fset else []) for i in range(1, 28)}
-        return rep, ev, meta
-
-    def _scanV(rep, ev, meta):
-        return gc.valid_cli_scan(2, _json.dumps(rep), full27, ev, full27,
-                                 allowed_codes=(0, 1, 2), report_meta=meta)
-
-    def _scan(rep, ev, meta):
-        return _scanV(rep, ev, meta).ok
 
     r_ok, ev_ok, m_ok = _rep_full({1, 7, 8})
     res.append(("gate_check R27-1: a report whose display/name/group match the registry is ACCEPTED",
                 _scan(r_ok, ev_ok, m_ok) is True, "accepted", "accepted"))
-    r_disp, ev_disp, m_disp = _rep_full({1, 7, 8},
-                                        displays={1: "Everything verified -- ready to render."})
+    # R45-5: the R27-1 metadata tampers are now CONTROLLED (_ctl): each starts from
+    # the honest full-cert baseline, applies ONE declared mutation, is rejected for
+    # its rule, and reverting re-certifies. The honest check 0 is id 1 (display
+    # "Warn#1", name "name1").
+    _HD0 = "Warn#1"
     res.append(("gate_check R27-1: a reassuring display on a WARNING check is REJECTED for R27-1",
-                _rej(_scanV(r_disp, ev_disp, m_disp), "R27-1"), "rejected", "rejected"))
-    r_name, ev_name, m_name = _rep_full({1, 7, 8})
-    r_name["checks"][0]["name"] = "evil relabel"
+                _ctl(lambda st: st["report"]["checks"][0].__setitem__(
+                         "display", "Everything verified -- ready to render."),
+                     lambda st: st["report"]["checks"][0].__setitem__("display", _HD0),
+                     {"report.checks[0].display"}, "R27-1"), "rejected", "rejected"))
     res.append(("gate_check R27-1: a relabelled check name is REJECTED for R27-1",
-                _rej(_scanV(r_name, ev_name, m_name), "R27-1"), "rejected", "rejected"))
-    r_dup, ev_dup, m_dup = _rep_full({1, 7, 8})
-    r_dup["checks"][1]["id"] = 1  # duplicate id 1, drops id 2
+                _ctl(lambda st: st["report"]["checks"][0].__setitem__("name", "evil relabel"),
+                     lambda st: st["report"]["checks"][0].__setitem__("name", "name1"),
+                     {"report.checks[0].name"}, "R27-1"), "rejected", "rejected"))
     res.append(("gate_check R27-1: a duplicate/!=registry check id is REJECTED for R27-1",
-                _rej(_scanV(r_dup, ev_dup, m_dup), "R27-1"), "rejected", "rejected"))
-    r_sch, ev_sch, m_sch = _rep_full({1, 7, 8})
-    r_sch["schema"] = 2
+                _ctl(lambda st: st["report"]["checks"][1].__setitem__("id", 1),
+                     lambda st: st["report"]["checks"][1].__setitem__("id", 2),
+                     {"report.checks[1].id"}, "R27-1"), "rejected", "rejected"))
     res.append(("gate_check R27-1: an unexpected schema is REJECTED for R27-1",
-                _rej(_scanV(r_sch, ev_sch, m_sch), "R27-1"), "rejected", "rejected"))
-    r_key, ev_key, m_key = _rep_full({1, 7, 8})
-    r_key["summary"]["SNEAKY"] = 0  # stray bucket, non-N/A total unchanged
+                _ctl(lambda st: st["report"].__setitem__("schema", 2),
+                     lambda st: st["report"].__setitem__("schema", 1),
+                     {"report.schema"}, "R27-1"), "rejected", "rejected"))
     res.append(("gate_check R27-1: an unexpected summary bucket is REJECTED (not the exact five)",
-                _rej(_scanV(r_key, ev_key, m_key), "EXACTLY the five"),
+                _ctl(lambda st: st["report"]["summary"].__setitem__("SNEAKY", 0),
+                     lambda st: st["report"]["summary"].pop("SNEAKY", None),
+                     {"report.summary.SNEAKY"}, "EXACTLY the five"),
                 "rejected", "rejected"))
 
     # ---- R28-1/R28-2 + R29-1/R29-2: metadata fail-closed, provenance identity,
@@ -5497,98 +5619,21 @@ def gate_selfcheck_tests():
     # by IDENTITY, not basename (R29-1); provenance must be present (R29-1); and a
     # cache figure must be a VERIFIED measurement, never a could-not-enumerate
     # dressed up as a zero (R29-2). Real temp files make the identity check honest.
-    EXP_BL = "5.2.3 LTS"
-    _pdir = tempfile.mkdtemp(prefix="gate_prov_")
-    good_dir = os.path.join(_pdir, "good")
-    evil_dir = os.path.join(_pdir, "evil")
-    os.makedirs(good_dir)
-    os.makedirs(evil_dir)
-    good_file = os.path.join(good_dir, "fix.blend")
-    evil_file = os.path.join(evil_dir, "fix.blend")  # same basename, different dir
-    for _p in (good_file, evil_file):
-        open(_p, "wb").write(b"BLENDER-fake")
-    # Honest fully-measured cache shapes (the two-axis R30-1 schema the production
-    # report now emits): enumeration succeeded AND every cache's size was measured.
-    _CACHE_OK = {"enumerated": True, "measured": True, "total_bytes": 0,
-                 "known_subtotal_bytes": 0, "unmeasured": 0, "items": []}
-
-    _CEV_UNSET = object()
-
-    def _certV(rep, ev, meta, prov, expected_file=good_file,
-               require_provenance=True, require_cache_verified=False,
-               cache_evidence=_CEV_UNSET):
-        # R36-1: the gate now anchors the report's cache_disk_usage to the child's
-        # recorded cache inventory. An HONEST report matches its own evidence, so by
-        # default the anchor is fed the report's own cache_disk_usage (the existing
-        # cache tests exercise internal consistency, not the anchor). The R36-1 tests
-        # pass a DIFFERENT evidence (or None) to exercise the anchor itself.
-        cev = (rep.get("cache_disk_usage") if cache_evidence is _CEV_UNSET
-               else cache_evidence)
-        return gc.valid_cli_scan(2, _json.dumps(rep), full27, ev, full27,
-                                 allowed_codes=(0, 1, 2), report_meta=meta,
-                                 require_meta=True, provenance=prov,
-                                 expected_blender=EXP_BL, expected_file=expected_file,
-                                 require_provenance=require_provenance,
-                                 require_cache_verified=require_cache_verified,
-                                 cache_evidence=cev)
-
-    def _cert(rep, ev, meta, prov, expected_file=good_file,
-              require_provenance=True, require_cache_verified=False,
-              cache_evidence=_CEV_UNSET):
-        return _certV(rep, ev, meta, prov, expected_file, require_provenance,
-                      require_cache_verified, cache_evidence).ok
-
-    _prov = {"blender": EXP_BL, "file": good_file}
-
-    def _ctl(mutate, revert, allowed, *subs):
-        """R43-4 / R44-2: a CONTROLLED negative test with reversion AND
-        single-cause-isolation baked in. Build the honest, fully-certifying baseline
-        (report + evidence + meta + honest cache, full certification mode) and prove:
-        (1) the BASELINE certifies; (2) the mutation touched ONLY the independently
-        DECLARED path(s) ``allowed`` — a TYPE-SENSITIVE deep diff of the whole state
-        before/after mutate must be a subset of ``allowed`` (so mutating two fields,
-        even if both are later reverted, is FLAGGED: reversion alone does not prove
-        single-cause, R44-2); (3) baseline+mutate is REJECTED citing the intended
-        rule(s) ``subs``; (4) baseline+mutate+revert CERTIFIES again. ``allowed`` is a
-        set of dotted paths like {'report.schema'} / {'report.checks[0].id'} /
-        {'ev.1'} / {'cache.measured'}. mutate/revert edit st in place: st['report'],
-        st['ev'], st['meta'], st['cache']."""
-        def _state():
-            r, e, m = _rep_full({1, 7, 8})
-            r["blender"], r["file"] = EXP_BL, good_file
-            r["cache_disk_usage"] = dict(_CACHE_OK)
-            return {"report": r, "ev": dict(e), "meta": dict(m),
-                    "cache": dict(_CACHE_OK)}
-
-        def _scan(st):
-            return gc.valid_cli_scan(
-                2, _json.dumps(st["report"]), full27, st["ev"], full27,
-                allowed_codes=(0, 1, 2), report_meta=st["meta"], require_meta=True,
-                provenance=_prov, expected_blender=EXP_BL, expected_file=good_file,
-                require_provenance=True, require_cache_verified=True,
-                cache_evidence=st["cache"])
-        st = _state()
-        base_ok = _scan(st).ok
-        _before = _copy.deepcopy(st)
-        mutate(st)
-        changed = _diff_paths(_before, st)
-        single_cause = changed <= set(allowed)
-        rejected = _rej(_scan(st), *subs)
-        revert(st)
-        reverts = _scan(st).ok
-        return bool(base_ok and single_cause and rejected and reverts)
 
     r0, e0, m0 = _rep_full({1, 7, 8})
     r0["blender"], r0["file"] = EXP_BL, good_file
     res.append(("gate_check R28: an honest cert report (complete meta + provenance) is ACCEPTED",
                 _cert(r0, e0, m0, _prov) is True, "accepted", "accepted"))
+    # R45-5: empty-metadata and omitted-field are now CONTROLLED negatives.
     res.append(("gate_check R28-1: require_meta with empty metadata is REJECTED (fail-closed) for R28-1",
-                _rej(_certV(r0, e0, {}, _prov), "R28-1"), "rejected", "rejected"))
-    r1, e1, m1 = _rep_full({1, 7, 8})
-    r1["blender"], r1["file"] = EXP_BL, good_file
-    del r1["checks"][0]["name"]  # report omits a per-check metadata field
+                _ctl(lambda st: st.__setitem__("meta", {}),
+                     lambda st: st.__setitem__("meta", _rep_full({1, 7, 8})[2]),
+                     {"meta.%d" % i for i in range(1, 28)}, "R28-1"),
+                "rejected", "rejected"))
     res.append(("gate_check R28-1: a report omitting a per-check metadata field is REJECTED for R28-1",
-                _rej(_certV(r1, e1, m1, _prov), "R28-1"), "rejected", "rejected"))
+                _ctl(lambda st: st["report"]["checks"][0].pop("name", None),
+                     lambda st: st["report"]["checks"][0].__setitem__("name", "name1"),
+                     {"report.checks[0].name"}, "R28-1"), "rejected", "rejected"))
     res.append(("gate_check R28-2: a report claiming a different Blender version is REJECTED (controlled)",
                 _ctl(lambda st: st["report"].__setitem__("blender", "9.9.9"),
                      lambda st: st["report"].__setitem__("blender", EXP_BL),
@@ -5597,27 +5642,35 @@ def gate_selfcheck_tests():
                 _ctl(lambda st: st["report"].__setitem__("file", "/evil/other.blend"),
                      lambda st: st["report"].__setitem__("file", good_file),
                      {"report.file"}, "R28-2"), "rejected", "rejected"))
-    r4, e4, m4 = _rep_full({1, 7, 8})
-    r4["blender"], r4["file"] = EXP_BL, good_file
-    r4["cache_disk_usage"] = {"total_bytes": 999, "items": [{"object": "a", "bytes": 1}]}
+    # R45-5: an inconsistent cache total is now a CONTROLLED cache negative.
     res.append(("gate_check R28-2: an inconsistent cache_disk_usage total is REJECTED for R28-2",
-                _rej(_certV(r4, e4, m4, _prov), "R28-2"), "rejected", "rejected"))
+                _ctl_cache({"total_bytes": 999,
+                            "items": [{"object": "a", "bytes": 1}]}, "R28-2"),
+                "rejected", "rejected"))
 
     # R29-1: the child really scanned a DIFFERENT file that shares the fixture's
     # basename. provenance+report are truthful about the decoy, so only a basename
-    # check would accept it; identity matching rejects it.
-    rD, eD, mD = _rep_full({1, 7, 8})
-    rD["blender"], rD["file"] = EXP_BL, evil_file
-    _provD = {"blender": EXP_BL, "file": evil_file}
+    # check would accept it; identity matching rejects it. R45-5: CONTROLLED — the
+    # honest baseline scans good_file; mutating report.file AND prov.file to the
+    # same-basename decoy (expected_file still good_file) is rejected, and reverting
+    # re-certifies.
     res.append(("gate_check R29-1: a scan of a same-basename different file is REJECTED (identity) for R29-1",
-                _rej(_certV(rD, eD, mD, _provD, expected_file=good_file), "R29-1"),
-                "rejected", "rejected"))
-    # R29-1: absent / incomplete provenance fails CLOSED under require_provenance.
+                _ctl(lambda st: (st["report"].__setitem__("file", evil_file),
+                                 st["prov"].__setitem__("file", evil_file)),
+                     lambda st: (st["report"].__setitem__("file", good_file),
+                                 st["prov"].__setitem__("file", good_file)),
+                     {"report.file", "prov.file"}, "R29-1"), "rejected", "rejected"))
+    # R29-1: absent / incomplete provenance fails CLOSED under require_provenance
+    # (CONTROLLED: the honest baseline carries provenance; removing it is rejected).
     res.append(("gate_check R29-1: absent provenance is REJECTED (fail-closed) for R29-1",
-                _rej(_certV(r0, e0, m0, None), "R29-1"), "rejected", "rejected"))
+                _ctl(lambda st: st.__setitem__("prov", None),
+                     lambda st: st.__setitem__("prov", {"blender": EXP_BL,
+                                                        "file": good_file}),
+                     {"prov"}, "R29-1"), "rejected", "rejected"))
     res.append(("gate_check R29-1: incomplete provenance (no file) is REJECTED for R29-1",
-                _rej(_certV(r0, e0, m0, {"blender": EXP_BL}), "R29-1"),
-                "rejected", "rejected"))
+                _ctl(lambda st: st["prov"].pop("file", None),
+                     lambda st: st["prov"].__setitem__("file", good_file),
+                     {"prov.file"}, "R29-1"), "rejected", "rejected"))
 
     # R29-2: a verified cache figure is required; a could-not-enumerate (or the
     # legacy false-zero shape) can never certify as a clean zero.
@@ -5627,17 +5680,14 @@ def gate_selfcheck_tests():
     res.append(("gate_check R29-2: an honest verified cache (enumerated:true) is ACCEPTED",
                 _cert(rC, eC, mC, _prov, require_cache_verified=True) is True,
                 "accepted", "accepted"))
-    rF, eF, mF = _rep_full({1, 7, 8})
-    rF["blender"], rF["file"] = EXP_BL, good_file
-    rF["cache_disk_usage"] = {"enumerated": False, "total_bytes": None, "items": []}
+    # R45-5: cache-honesty negatives are now CONTROLLED (_ctl_cache): honest
+    # _CACHE_OK baseline certifies, the contradictory block is rejected for its
+    # rule, and reverting to _CACHE_OK re-certifies.
     res.append(("gate_check R29-2: a could-not-enumerate cache (enumerated:false) is REJECTED for R29-2",
-                _rej(_certV(rF, eF, mF, _prov, require_cache_verified=True), "R29-2"),
-                "rejected", "rejected"))
-    rL, eL, mL = _rep_full({1, 7, 8})
-    rL["blender"], rL["file"] = EXP_BL, good_file
-    rL["cache_disk_usage"] = {"total_bytes": 0, "items": []}  # legacy false-zero
+                _ctl_cache({"enumerated": False, "total_bytes": None, "items": []},
+                           "R29-2"), "rejected", "rejected"))
     res.append(("gate_check R29-2: a legacy unverified zero cache is REJECTED for R29-2",
-                _rej(_certV(rL, eL, mL, _prov, require_cache_verified=True), "R29-2"),
+                _ctl_cache({"total_bytes": 0, "items": []}, "R29-2"),
                 "rejected", "rejected"))
 
     # ---- R30-1: a SUCCESSFUL enumeration whose per-cache SIZE could not be
@@ -5645,15 +5695,12 @@ def gate_selfcheck_tests():
     # on the TOTAL: a non-null total_bytes claims a complete measurement; an honest
     # null total paired with measured:false truthfully says "size unknown".
     # The false-zero vector: an unmeasured cache presented as total_bytes:0.
-    rU, eU, mU = _rep_full({1, 7, 8})
-    rU["blender"], rU["file"] = EXP_BL, good_file
-    rU["cache_disk_usage"] = {"enumerated": True, "measured": False,
-                              "total_bytes": 0, "known_subtotal_bytes": 0,
-                              "unmeasured": 1,
-                              "items": [{"object": "a", "system": "Cloth",
-                                         "bytes": None}]}
     res.append(("gate_check R30-1: an unmeasured cache presented as total_bytes:0 is REJECTED (false zero) for R30-1",
-                _rej(_certV(rU, eU, mU, _prov, require_cache_verified=True), "R30-1"),
+                _ctl_cache({"enumerated": True, "measured": False,
+                            "total_bytes": 0, "known_subtotal_bytes": 0,
+                            "unmeasured": 1,
+                            "items": [{"object": "a", "system": "Cloth",
+                                       "bytes": None}]}, "R30-1"),
                 "rejected", "rejected"))
     # The HONEST unknown (null total, measured:false) is ACCEPTED — a truthfully
     # labelled "size unknown" is not a false zero, and the correctness scan does not
@@ -5669,25 +5716,19 @@ def gate_selfcheck_tests():
                 _cert(rUn, eUn, mUn, _prov, require_cache_verified=True) is True,
                 "accepted", "accepted"))
     # A null total dishonestly paired with measured:true is self-contradictory and REJECTED.
-    rUc, eUc, mUc = _rep_full({1, 7, 8})
-    rUc["blender"], rUc["file"] = EXP_BL, good_file
-    rUc["cache_disk_usage"] = {"enumerated": True, "measured": True,
-                               "total_bytes": None, "known_subtotal_bytes": 0,
-                               "unmeasured": 0, "items": []}
     res.append(("gate_check R30-1: a null total claiming measured:true is REJECTED (contradiction) for R30-1",
-                _rej(_certV(rUc, eUc, mUc, _prov, require_cache_verified=True), "R30-1"),
+                _ctl_cache({"enumerated": True, "measured": True,
+                            "total_bytes": None, "known_subtotal_bytes": 0,
+                            "unmeasured": 0, "items": []}, "R30-1"),
                 "rejected", "rejected"))
     # A non-null total_bytes declared over an admitted unmeasured cache — a
     # confident number laid over an unknown — is REJECTED.
-    rH, eH, mH = _rep_full({1, 7, 8})
-    rH["blender"], rH["file"] = EXP_BL, good_file
-    rH["cache_disk_usage"] = {"enumerated": True, "measured": True,
-                              "total_bytes": 4096, "known_subtotal_bytes": 0,
-                              "unmeasured": 1,
-                              "items": [{"object": "a", "system": "Cloth",
-                                         "bytes": None}]}
     res.append(("gate_check R30-1: a verified total declared over an unmeasured cache is REJECTED for R30-1",
-                _rej(_certV(rH, eH, mH, _prov, require_cache_verified=True), "R30-1"),
+                _ctl_cache({"enumerated": True, "measured": True,
+                            "total_bytes": 4096, "known_subtotal_bytes": 0,
+                            "unmeasured": 1,
+                            "items": [{"object": "a", "system": "Cloth",
+                                       "bytes": None}]}, "R30-1"),
                 "rejected", "rejected"))
     # An honest FULLY-measured cache (measured:true, total == known subtotal == sum
     # of item bytes) is ACCEPTED — the two-axis schema does not reject a real figure.
@@ -5703,15 +5744,12 @@ def gate_selfcheck_tests():
                 "accepted", "accepted"))
     # A known_subtotal_bytes that disagrees with the sum of the measured item bytes
     # is REJECTED (the labelled subtotal must still be internally consistent).
-    rK, eK, mK = _rep_full({1, 7, 8})
-    rK["blender"], rK["file"] = EXP_BL, good_file
-    rK["cache_disk_usage"] = {"enumerated": True, "measured": True,
-                              "total_bytes": 4096, "known_subtotal_bytes": 999,
-                              "unmeasured": 0,
-                              "items": [{"object": "a", "system": "Cloth",
-                                         "bytes": 4096}]}
     res.append(("gate_check R30-1: an inconsistent known_subtotal_bytes is REJECTED for R30-1",
-                _rej(_certV(rK, eK, mK, _prov, require_cache_verified=True), "R30-1"),
+                _ctl_cache({"enumerated": True, "measured": True,
+                            "total_bytes": 4096, "known_subtotal_bytes": 999,
+                            "unmeasured": 0,
+                            "items": [{"object": "a", "system": "Cloth",
+                                       "bytes": 4096}]}, "R30-1"),
                 "rejected", "rejected"))
 
     # ---- R30-2: _same_file must not treat two identical NONEXISTENT paths as the
@@ -5726,12 +5764,17 @@ def gate_selfcheck_tests():
     # At the certification level: a report+provenance naming a MISSING fixture
     # (identity unestablishable) is REJECTED, even though the report file matches
     # the child's recorded file — a scan of a vanished file can't be certified.
-    rMiss, eMiss, mMiss = _rep_full({1, 7, 8})
-    rMiss["blender"], rMiss["file"] = EXP_BL, _missing
-    _provMiss = {"blender": EXP_BL, "file": _missing}
+    # R45-5: CONTROLLED — the honest baseline scans good_file; pointing the report,
+    # provenance AND the expected file at a never-created path (identity
+    # unestablishable) is rejected for R29-1, and reverting to good_file re-certifies.
     res.append(("gate_check R30-2: a cert naming a missing fixture (identity unestablishable) is REJECTED for R29-1",
-                _rej(_certV(rMiss, eMiss, mMiss, _provMiss, expected_file=_missing,
-                            require_cache_verified=False), "R29-1"),
+                _ctl(lambda st: (st["report"].__setitem__("file", _missing),
+                                 st["prov"].__setitem__("file", _missing),
+                                 st.__setitem__("expected_file", _missing)),
+                     lambda st: (st["report"].__setitem__("file", good_file),
+                                 st["prov"].__setitem__("file", good_file),
+                                 st.__setitem__("expected_file", good_file)),
+                     {"report.file", "prov.file", "expected_file"}, "R29-1"),
                 "rejected", "rejected"))
 
     # ---- R31-2: the measured/unmeasured SUMMARY fields must AGREE with the
@@ -5741,39 +5784,30 @@ def gate_selfcheck_tests():
     # cache_inspect R31-1 fix that stops a partial size measurement from ever
     # becoming a numeric item.
     # (a) measured:true asserted while an item's byte size is null -> REJECTED.
-    rC1, eC1, mC1 = _rep_full({1, 7, 8})
-    rC1["blender"], rC1["file"] = EXP_BL, good_file
-    rC1["cache_disk_usage"] = {"enumerated": True, "measured": True,
-                               "total_bytes": None, "known_subtotal_bytes": 0,
-                               "unmeasured": 0,
-                               "items": [{"object": "a", "system": "Cloth",
-                                          "bytes": None}]}
     res.append(("gate_check R31-2: measured:true over a null-byte item is REJECTED (contradiction) for R31-2",
-                _rej(_certV(rC1, eC1, mC1, _prov, require_cache_verified=True), "R31-2"),
+                _ctl_cache({"enumerated": True, "measured": True,
+                            "total_bytes": None, "known_subtotal_bytes": 0,
+                            "unmeasured": 0,
+                            "items": [{"object": "a", "system": "Cloth",
+                                       "bytes": None}]}, "R31-2"),
                 "rejected", "rejected"))
     # (b) unmeasured count disagrees with the number of null-byte items -> REJECTED.
-    rC2, eC2, mC2 = _rep_full({1, 7, 8})
-    rC2["blender"], rC2["file"] = EXP_BL, good_file
-    rC2["cache_disk_usage"] = {"enumerated": True, "measured": False,
-                               "total_bytes": None, "known_subtotal_bytes": 100,
-                               "unmeasured": 2,  # claims 2, but only 1 null item
-                               "items": [{"object": "a", "system": "Cloth",
-                                          "bytes": 100},
-                                         {"object": "b", "system": "Cloth",
-                                          "bytes": None}]}
     res.append(("gate_check R31-2: an unmeasured count disagreeing with null items is REJECTED for R31-2",
-                _rej(_certV(rC2, eC2, mC2, _prov, require_cache_verified=True), "R31-2"),
+                _ctl_cache({"enumerated": True, "measured": False,
+                            "total_bytes": None, "known_subtotal_bytes": 100,
+                            "unmeasured": 2,  # claims 2, but only 1 null item
+                            "items": [{"object": "a", "system": "Cloth",
+                                       "bytes": 100},
+                                      {"object": "b", "system": "Cloth",
+                                       "bytes": None}]}, "R31-2"),
                 "rejected", "rejected"))
     # (c) measured:false asserted while EVERY item is measured -> REJECTED.
-    rC3, eC3, mC3 = _rep_full({1, 7, 8})
-    rC3["blender"], rC3["file"] = EXP_BL, good_file
-    rC3["cache_disk_usage"] = {"enumerated": True, "measured": False,
-                               "total_bytes": None, "known_subtotal_bytes": 100,
-                               "unmeasured": 0,
-                               "items": [{"object": "a", "system": "Cloth",
-                                          "bytes": 100}]}
     res.append(("gate_check R31-2: measured:false while every item is measured is REJECTED for R31-2",
-                _rej(_certV(rC3, eC3, mC3, _prov, require_cache_verified=True), "R31-2"),
+                _ctl_cache({"enumerated": True, "measured": False,
+                            "total_bytes": None, "known_subtotal_bytes": 100,
+                            "unmeasured": 0,
+                            "items": [{"object": "a", "system": "Cloth",
+                                       "bytes": 100}]}, "R31-2"),
                 "rejected", "rejected"))
     # (d) POSITIVE: an honest PARTIAL-unknown cache — one measured, one genuinely
     # unmeasured, a null total, a labelled known subtotal, and fields that match
@@ -6083,15 +6117,12 @@ def gate_selfcheck_tests():
     # explicit integer unmeasured count. A tampered/garbled report that drops the
     # field to null while still carrying null-byte items must NOT slip past the
     # R31-2 agreement check (which only fires on an int) — it is rejected outright.
-    rC5, eC5, mC5 = _rep_full({1, 7, 8})
-    rC5["blender"], rC5["file"] = EXP_BL, good_file
-    rC5["cache_disk_usage"] = {"enumerated": True, "measured": False,
-                               "total_bytes": None, "known_subtotal_bytes": 0,
-                               "unmeasured": None,   # dropped — must be rejected in cert mode
-                               "items": [{"object": "a", "system": "Cloth",
-                                          "bytes": None}]}
     res.append(("gate_check R32-2: a null (non-integer) unmeasured count with items is REJECTED in cert mode for R32-2",
-                _rej(_certV(rC5, eC5, mC5, _prov, require_cache_verified=True), "R32-2"),
+                _ctl_cache({"enumerated": True, "measured": False,
+                            "total_bytes": None, "known_subtotal_bytes": 0,
+                            "unmeasured": None,   # dropped — rejected in cert mode
+                            "items": [{"object": "a", "system": "Cloth",
+                                       "bytes": None}]}, "R32-2"),
                 "rejected", "rejected"))
     # POSITIVE: the SAME report with an explicit integer unmeasured that matches the
     # one null item is ACCEPTED — the rule targets the missing/garbled summary only.
@@ -6115,12 +6146,10 @@ def gate_selfcheck_tests():
                    "items": [{"object": "Plane", "system": "Cloth", "bytes": None}]}
     # (attack) report swaps its real inventory for an internally-consistent EMPTY one
     # while the recorded evidence still shows the real cache -> REJECTED on the anchor.
-    rA1, eA1, mA1 = _rep_full({1, 7, 8})
-    rA1["blender"], rA1["file"] = EXP_BL, good_file
-    rA1["cache_disk_usage"] = dict(_CACHE_OK)   # fabricated empty, internally consistent
+    # report keeps the honest-empty block while the evidence shows the real cache ->
+    # anchor mismatch (CONTROLLED: only the evidence differs from the matched baseline).
     res.append(("gate_check R36-1: a report whose cache_disk_usage disagrees with the recorded inventory is REJECTED for R36-1",
-                _rej(_certV(rA1, eA1, mA1, _prov, require_cache_verified=True,
-                            cache_evidence=dict(_CACHE_REAL)), "R36-1"),
+                _ctl_cache(dict(_CACHE_OK), "R36-1", evidence=dict(_CACHE_REAL)),
                 "rejected", "rejected"))
     # (positive) report matches its recorded evidence -> ACCEPTED (anchor doesn't
     # block a legitimate, honest inventory).
@@ -6132,12 +6161,8 @@ def gate_selfcheck_tests():
                       cache_evidence=dict(_CACHE_REAL)) is True,
                 "accepted", "accepted"))
     # (fail-closed) no recorded cache evidence at all -> REJECTED in cert mode.
-    rA3, eA3, mA3 = _rep_full({1, 7, 8})
-    rA3["blender"], rA3["file"] = EXP_BL, good_file
-    rA3["cache_disk_usage"] = dict(_CACHE_REAL)
     res.append(("gate_check R36-1: a certified report with NO recorded cache evidence is REJECTED (fail-closed) for R36-1",
-                _rej(_certV(rA3, eA3, mA3, _prov, require_cache_verified=True,
-                            cache_evidence=None), "R36-1"),
+                _ctl_cache(dict(_CACHE_REAL), "R36-1", evidence=None),
                 "rejected", "rejected"))
     # (legitimate zero preserved) a genuinely cache-free scene — report empty AND
     # evidence empty, matching -> ACCEPTED (an empty inventory is fine when it is the
@@ -6158,73 +6183,49 @@ def gate_selfcheck_tests():
     # uncompared. The fix keeps every item in the comparison AND validates each one.
     # (a) report appends a non-dict item, evidence is the clean real inventory ->
     # REJECTED (the appended item is kept, so the anchor also disagrees).
-    rB1, eB1, mB1 = _rep_full({1, 7, 8})
-    rB1["blender"], rB1["file"] = EXP_BL, good_file
     _real_items = [{"object": "Plane", "system": "Cloth", "bytes": None}]
-    rB1["cache_disk_usage"] = {"enumerated": True, "measured": False,
-                               "total_bytes": None, "known_subtotal_bytes": 0,
-                               "unmeasured": 1, "items": _real_items + [None]}
+    # (a) report appends a non-dict item while evidence is the clean real inventory.
     res.append(("gate_check R37-1: a report that appends a non-dict cache item is REJECTED for R37-1",
-                _rej(_certV(rB1, eB1, mB1, _prov, require_cache_verified=True,
-                            cache_evidence=dict(_CACHE_REAL)), "R37-1"),
+                _ctl_cache({"enumerated": True, "measured": False,
+                            "total_bytes": None, "known_subtotal_bytes": 0,
+                            "unmeasured": 1, "items": _real_items + [None]},
+                           "R37-1", evidence=dict(_CACHE_REAL)),
                 "rejected", "rejected"))
     # (b) report appends a STRING item, evidence clean -> REJECTED.
-    rB2, eB2, mB2 = _rep_full({1, 7, 8})
-    rB2["blender"], rB2["file"] = EXP_BL, good_file
-    rB2["cache_disk_usage"] = {"enumerated": True, "measured": False,
-                               "total_bytes": None, "known_subtotal_bytes": 0,
-                               "unmeasured": 1,
-                               "items": _real_items + ["sneaky-extra-cache"]}
     res.append(("gate_check R37-1: a report that appends a string cache item is REJECTED for R37-1",
-                _rej(_certV(rB2, eB2, mB2, _prov, require_cache_verified=True,
-                            cache_evidence=dict(_CACHE_REAL)), "R37-1"),
+                _ctl_cache({"enumerated": True, "measured": False,
+                            "total_bytes": None, "known_subtotal_bytes": 0,
+                            "unmeasured": 1,
+                            "items": _real_items + ["sneaky-extra-cache"]},
+                           "R37-1", evidence=dict(_CACHE_REAL)),
                 "rejected", "rejected"))
     # (c) INDEPENDENCE: even when the recorded evidence carries the SAME non-dict item
-    # (so the anchor matches), the explicit per-item validity gate still REJECTS — the
-    # defence does not rely solely on the anchor.
-    rB3, eB3, mB3 = _rep_full({1, 7, 8})
-    rB3["blender"], rB3["file"] = EXP_BL, good_file
+    # (anchor matches), the explicit per-item validity gate still REJECTS.
     _malformed_block = {"enumerated": True, "measured": False, "total_bytes": None,
                         "known_subtotal_bytes": 0, "unmeasured": 1,
                         "items": _real_items + [None]}
-    rB3["cache_disk_usage"] = dict(_malformed_block)
     res.append(("gate_check R37-1: a non-dict item is REJECTED even when evidence carries the same one (independent of the anchor) for R37-1",
-                _rej(_certV(rB3, eB3, mB3, _prov, require_cache_verified=True,
-                            cache_evidence=dict(_malformed_block)), "R37-1"),
-                "rejected", "rejected"))
+                _ctl_cache(dict(_malformed_block), "R37-1"), "rejected", "rejected"))
     # (d) a dict item MISSING its bytes field -> REJECTED (report == evidence).
-    rB4, eB4, mB4 = _rep_full({1, 7, 8})
-    rB4["blender"], rB4["file"] = EXP_BL, good_file
-    _missing_bytes = {"enumerated": True, "measured": False, "total_bytes": None,
-                      "known_subtotal_bytes": 0, "unmeasured": 1,
-                      "items": [{"object": "Plane", "system": "Cloth"}]}
-    rB4["cache_disk_usage"] = dict(_missing_bytes)
     res.append(("gate_check R37-1: a cache item missing its bytes field is REJECTED for R37-1",
-                _rej(_certV(rB4, eB4, mB4, _prov, require_cache_verified=True,
-                            cache_evidence=dict(_missing_bytes)), "R37-1"),
-                "rejected", "rejected"))
+                _ctl_cache({"enumerated": True, "measured": False, "total_bytes": None,
+                            "known_subtotal_bytes": 0, "unmeasured": 1,
+                            "items": [{"object": "Plane", "system": "Cloth"}]},
+                           "R37-1"), "rejected", "rejected"))
     # (e) a dict item whose bytes is a STRING ('0') -> REJECTED (report == evidence);
     # int('0') would not crash the sum, so the type gate is what catches it.
-    rB5, eB5, mB5 = _rep_full({1, 7, 8})
-    rB5["blender"], rB5["file"] = EXP_BL, good_file
-    _str_bytes = {"enumerated": True, "measured": True, "total_bytes": 0,
-                  "known_subtotal_bytes": 0, "unmeasured": 0,
-                  "items": [{"object": "Plane", "system": "Cloth", "bytes": "0"}]}
-    rB5["cache_disk_usage"] = dict(_str_bytes)
     res.append(("gate_check R37-1: a cache item whose bytes is a string is REJECTED for R37-1",
-                _rej(_certV(rB5, eB5, mB5, _prov, require_cache_verified=True,
-                            cache_evidence=dict(_str_bytes)), "R37-1"),
+                _ctl_cache({"enumerated": True, "measured": True, "total_bytes": 0,
+                            "known_subtotal_bytes": 0, "unmeasured": 0,
+                            "items": [{"object": "Plane", "system": "Cloth",
+                                       "bytes": "0"}]}, "R37-1"),
                 "rejected", "rejected"))
     # (f) a dict item whose object is a non-string (123) -> REJECTED (report == evidence).
-    rB6, eB6, mB6 = _rep_full({1, 7, 8})
-    rB6["blender"], rB6["file"] = EXP_BL, good_file
-    _bad_object = {"enumerated": True, "measured": False, "total_bytes": None,
-                   "known_subtotal_bytes": 0, "unmeasured": 1,
-                   "items": [{"object": 123, "system": "Cloth", "bytes": None}]}
-    rB6["cache_disk_usage"] = dict(_bad_object)
     res.append(("gate_check R37-1: a cache item whose object is not a string is REJECTED for R37-1",
-                _rej(_certV(rB6, eB6, mB6, _prov, require_cache_verified=True,
-                            cache_evidence=dict(_bad_object)), "R37-1"),
+                _ctl_cache({"enumerated": True, "measured": False, "total_bytes": None,
+                            "known_subtotal_bytes": 0, "unmeasured": 1,
+                            "items": [{"object": 123, "system": "Cloth",
+                                       "bytes": None}]}, "R37-1"),
                 "rejected", "rejected"))
     # (g) POSITIVE: well-formed items, including a legitimate NULL byte size, with
     # report == evidence -> ACCEPTED. The validity gate must not reject honest nulls.
@@ -6509,22 +6510,18 @@ def gate_selfcheck_tests():
                 gc.valid_invocations(full27, full27).ok is True, "accepted", "accepted"))
     # End to end: a full cert whose INVOCATION evidence carries a bool id is REJECTED
     # citing R41-1 — the invocation-proof hole does not hide behind the report path.
-    r41, e41, m41 = _rep_full({1, 7, 8})
+    # R45-5: end-to-end bool invoked id is now CONTROLLED (id 1 at invoked index 0).
     res.append(("gate_check R41-1: valid_cli_scan rejects a bool invoked id end-to-end (R41-1)",
-                _rej(gc.valid_cli_scan(2, _json.dumps(r41), _bool_inv, e41, full27,
-                                       allowed_codes=(0, 1, 2), report_meta=m41),
-                     "R41-1"),
-                "rejected", "rejected"))
+                _ctl(lambda st: st["invoked"].__setitem__(0, True),
+                     lambda st: st["invoked"].__setitem__(0, 1),
+                     {"invoked[0]"}, "R41-1"), "rejected", "rejected"))
     # Defensive: a BOOL key in the returned-findings evidence (int(True) == 1) is
-    # rejected, never silently coerced to id 1 (now caught by the R42-2 canonical
-    # id-key gate — a bool is not a canonical id).
-    _ev_boolkey = {i: ([["WARNING", None, "x", None]] if i in {1, 7, 8} else [])
-                   for i in full27}
-    _ev_boolkey[True] = _ev_boolkey.pop(1)  # key 1 -> bool True
+    # rejected, never silently coerced to id 1 (caught by the R42-2 canonical id-key
+    # gate). CONTROLLED: the honest int key 1 is replaced by the bool key True.
     res.append(("gate_check R41-1/R42-2: a boolean findings-evidence key is REJECTED, not coerced to id 1",
-                _rej(gc.valid_cli_scan(2, _rep_find({1, 7, 8}), full27, _ev_boolkey,
-                                       full27, allowed_codes=(0, 1, 2)), "R42-2"),
-                "rejected", "rejected"))
+                _ctl(lambda st: st["ev"].__setitem__(True, st["ev"].pop(1)),
+                     lambda st: st["ev"].__setitem__(1, st["ev"].pop(True)),
+                     {"ev.1", "ev.True"}, "R42-2"), "rejected", "rejected"))
 
     # ======================== R42 regressions ============================
     # R42-1: findings comparison is EXACT (type/null-preserving). The earlier
@@ -6556,28 +6553,30 @@ def gate_selfcheck_tests():
                 gc.valid_cli_scan(2, _json.dumps(_rc_ok), full27, _ev_ok, full27,
                                   allowed_codes=(0, 1, 2)).ok is True,
                 "accepted", "accepted"))
-    # null object -> "" in the REPORT while evidence keeps null: must be REJECTED.
-    _rc_nz, _ = _rep_find_cells(_HONEST_CELLS)
-    _rc_nz["checks"][0]["findings"][0]["object"] = ""   # null -> ""
+    # R45-5: the cell-swap negatives are now CONTROLLED on the honest _ctl baseline
+    # (check 0 = id 1, one finding {WARNING,null,"x",null}, ev mirrors it).
+    # null object -> "" in the REPORT while evidence keeps null.
     res.append(("gate_check R42-1: a report swapping a finding's null object for \"\" is REJECTED (null != \"\")",
-                _rej(gc.valid_cli_scan(2, _json.dumps(_rc_nz), full27, _ev_ok,
-                                       full27, allowed_codes=(0, 1, 2)), "R25-1"),
+                _ctl(lambda st: st["report"]["checks"][0]["findings"][0].__setitem__("object", ""),
+                     lambda st: st["report"]["checks"][0]["findings"][0].__setitem__("object", None),
+                     {"report.checks[0].findings[0].object"}, "R25-1"),
                 "rejected", "rejected"))
-    # message value -> a number with the same str(): str flattening must not match.
-    _rc_ty, _ev_ty = _rep_find_cells(["WARNING", None, "5", None])
-    _ev_ty[1] = [["WARNING", None, 5, None]]            # evidence has int 5, report "5"
+    # report message "5" where evidence recorded int 5: str flattening must not match.
     res.append(("gate_check R42-1: a report sending \"5\" where evidence recorded int 5 is REJECTED (no str() flatten)",
-                _rej(gc.valid_cli_scan(2, _json.dumps(_rc_ty), full27, _ev_ty,
-                                       full27, allowed_codes=(0, 1, 2)), "R25-1"),
+                _ctl(lambda st: (st["report"]["checks"][0]["findings"][0].__setitem__("message", "5"),
+                                 st["ev"].__setitem__(1, [["WARNING", None, 5, None]])),
+                     lambda st: (st["report"]["checks"][0]["findings"][0].__setitem__("message", "x"),
+                                 st["ev"].__setitem__(1, [["WARNING", None, "x", None]])),
+                     {"report.checks[0].findings[0].message", "ev.1[0][2]"}, "R25-1"),
                 "rejected", "rejected"))
     # a null findings ARRAY in the report (vs a real recorded finding) is REJECTED,
     # not defaulted to [] and matched against empty.
-    _rc_na, _ = _rep_find_cells(_HONEST_CELLS)
-    _rc_na["checks"][0]["findings"] = None             # null array, not []
     res.append(("gate_check R42-1: a null findings array (vs a real recorded finding) is REJECTED (not defaulted to [])",
-                _rej(gc.valid_cli_scan(2, _json.dumps(_rc_na), full27, _ev_ok,
-                                       full27, allowed_codes=(0, 1, 2)), "R25-1"),
-                "rejected", "rejected"))
+                _ctl(lambda st: st["report"]["checks"][0].__setitem__("findings", None),
+                     lambda st: st["report"]["checks"][0].__setitem__(
+                         "findings", [{"status": "WARNING", "object": None,
+                                       "message": "x", "hint": None}]),
+                     {"report.checks[0].findings"}, "R25-1"), "rejected", "rejected"))
 
     # R42-2: evidence id keys must be CANONICAL. "01"/" 1 "/"+1" aliasing id 1, a
     # float/bool key, two keys colliding on one id, all REJECTED; canonical ACCEPTED.
@@ -6588,51 +6587,33 @@ def gate_selfcheck_tests():
                 gc.valid_cli_scan(2, _rep_canon, full27, dict(_ev_canon_str), full27,
                                   allowed_codes=(0, 1, 2)).ok is True,
                 "accepted", "accepted"))
+    # R45-5: key-aliasing negatives are now CONTROLLED (honest int key 1 -> alias).
     for _alias in ("01", " 1 ", "+1"):
-        _ev_al = dict(_ev_canon_str)
-        _ev_al[_alias] = _ev_al.pop("1")
         res.append(("gate_check R42-2: a findings key %r (aliasing id 1) is REJECTED" % _alias,
-                    _rej(gc.valid_cli_scan(2, _rep_canon, full27, _ev_al, full27,
-                                           allowed_codes=(0, 1, 2)), "R42-2"),
-                    "rejected", "rejected"))
-    _ev_col = dict(_ev_canon_str)
-    _ev_col["01"] = _ev_col["1"]                       # "1" AND "01" both -> id 1
+                    _ctl(lambda st, a=_alias: st["ev"].__setitem__(a, st["ev"].pop(1)),
+                         lambda st, a=_alias: st["ev"].__setitem__(1, st["ev"].pop(a)),
+                         {"ev.1", "ev.%s" % _alias}, "R42-2"), "rejected", "rejected"))
     res.append(("gate_check R42-2: two findings keys colliding on id 1 (\"1\" and \"01\") is REJECTED",
-                _rej(gc.valid_cli_scan(2, _rep_canon, full27, _ev_col, full27,
-                                       allowed_codes=(0, 1, 2)), "R42-2"),
-                "rejected", "rejected"))
+                _ctl(lambda st: st["ev"].__setitem__("01", st["ev"][1]),  # 1 AND 01
+                     lambda st: st["ev"].pop("01", None),
+                     {"ev.01"}, "R42-2"), "rejected", "rejected"))
     # meta key aliasing (requires require_meta): "01" meta key rejected.
-    _rm_ok, _erm_ok, _mm_ok = _rep_full({1, 7, 8})
-    _mm_alias = {str(k): v for k, v in _mm_ok.items()}
-    _mm_alias["01"] = _mm_alias.pop("1")
     res.append(("gate_check R42-2: a report_meta key \"01\" (aliasing id 1) is REJECTED",
-                _rej(gc.valid_cli_scan(2, _json.dumps(_rm_ok), full27,
-                                       {str(i): v for i, v in _erm_ok.items()}, full27,
-                                       allowed_codes=(0, 1, 2), report_meta=_mm_alias,
-                                       require_meta=True), "R42-2"),
-                "rejected", "rejected"))
+                _ctl(lambda st: st["meta"].__setitem__("01", st["meta"].pop(1)),
+                     lambda st: st["meta"].__setitem__(1, st["meta"].pop("01")),
+                     {"meta.1", "meta.01"}, "R42-2"), "rejected", "rejected"))
 
     # R42-3: a cache block that claims measured=False while NOTHING is unmeasured
     # (empty items, unmeasured 0) is a contradiction; so is enumerated=True carrying
     # an error field. Both matched in evidence (anchor MATCHES) -> still REJECTED.
-    _r3a, _e3a, _m3a = _rep_full({1, 7, 8})
-    _r3a["blender"], _r3a["file"] = EXP_BL, good_file
-    _contra = {"enumerated": True, "measured": False, "unmeasured": 0, "items": [],
-               "known_subtotal_bytes": 0, "total_bytes": None}
-    _r3a["cache_disk_usage"] = dict(_contra)
     res.append(("gate_check R42-3: measured=False with empty items + unmeasured=0 (nothing unmeasured) is REJECTED",
-                _rej(_certV(_r3a, _e3a, _m3a, _prov, require_cache_verified=True,
-                            cache_evidence=dict(_contra)), "R42-3"),
-                "rejected", "rejected"))
-    _r3b, _e3b, _m3b = _rep_full({1, 7, 8})
-    _r3b["blender"], _r3b["file"] = EXP_BL, good_file
-    _errblk = {"enumerated": True, "measured": True, "unmeasured": 0, "items": [],
-               "known_subtotal_bytes": 0, "total_bytes": 0, "error": "boom"}
-    _r3b["cache_disk_usage"] = dict(_errblk)
+                _ctl_cache({"enumerated": True, "measured": False, "unmeasured": 0,
+                            "items": [], "known_subtotal_bytes": 0,
+                            "total_bytes": None}, "R42-3"), "rejected", "rejected"))
     res.append(("gate_check R42-3: enumerated=True carrying an error field is REJECTED",
-                _rej(_certV(_r3b, _e3b, _m3b, _prov, require_cache_verified=True,
-                            cache_evidence=dict(_errblk)), "R42-3"),
-                "rejected", "rejected"))
+                _ctl_cache({"enumerated": True, "measured": True, "unmeasured": 0,
+                            "items": [], "known_subtotal_bytes": 0, "total_bytes": 0,
+                            "error": "boom"}, "R42-3"), "rejected", "rejected"))
     # POSITIVE: an honest fully-measured cache-free scene (measured=True) still ACCEPTED.
     _r3c, _e3c, _m3c = _rep_full({1, 7, 8})
     _r3c["blender"], _r3c["file"] = EXP_BL, good_file
@@ -6700,6 +6681,10 @@ def gate_selfcheck_tests():
                 gc.valid_cli_scan(2, _json.dumps(_rgf), full27, _egf, full27,
                                   allowed_codes=(0, 1, 2)).ok is True,
                 "accepted", "accepted"))
+    # R45-5: shape-gate negatives are now CONTROLLED. The honest _ctl baseline finding
+    # is {WARNING,null,"x",null}; each bad finding REPLACES it, declaring the EXACT
+    # leaf diff (computed from honest vs bad, both constants) and reverting restores it.
+    _HF = {"status": "WARNING", "object": None, "message": "x", "hint": None}
     for _bad_f, _why in (
             ({"status": "WARNING", "object": None, "message": "x"}, "missing hint key"),
             (["WARNING", None, "x", None], "a raw array, not a dict"),
@@ -6708,52 +6693,38 @@ def gate_selfcheck_tests():
             ({"status": "warn", "object": None, "message": "x", "hint": None}, "an unknown status"),
             ({"status": "WARNING", "object": 5, "message": "x", "hint": None}, "a non-string object"),
             ({"status": "WARNING", "object": None, "message": 5, "hint": None}, "a non-string message")):
-        _rb, _eb = _rep_one_finding(_bad_f)
+        _decl = _diff_paths(_HF, _bad_f, "report.checks[0].findings[0]")
         res.append(("gate_check R43-1: a finding with %s is REJECTED (shape gate, independent of evidence)" % _why,
-                    _rej(gc.valid_cli_scan(2, _json.dumps(_rb), full27, _eb, full27,
-                                           allowed_codes=(0, 1, 2)), "R43-1"),
-                    "rejected", "rejected"))
+                    _ctl(lambda st, bf=_bad_f: st["report"]["checks"][0]["findings"].__setitem__(0, _copy.deepcopy(bf)),
+                         lambda st: st["report"]["checks"][0]["findings"].__setitem__(0, dict(_HF)),
+                         _decl, "R43-1"), "rejected", "rejected"))
     # a non-list findings field is REJECTED.
-    _rnl, _enl = _rep_one_finding(_good_finding)
-    _rnl["checks"][0]["findings"] = {"status": "WARNING"}   # object, not a list
     res.append(("gate_check R43-1: a non-list findings field is REJECTED (shape gate)",
-                _rej(gc.valid_cli_scan(2, _json.dumps(_rnl), full27, _enl, full27,
-                                       allowed_codes=(0, 1, 2)), "R43-1"),
-                "rejected", "rejected"))
+                _ctl(lambda st: st["report"]["checks"][0].__setitem__("findings", {"status": "WARNING"}),
+                     lambda st: st["report"]["checks"][0].__setitem__("findings", [dict(_HF)]),
+                     {"report.checks[0].findings"}, "R43-1"), "rejected", "rejected"))
 
     # R43-2: the evidence/meta key set must be EXACTLY the registry — an EXTRA
     # canonical key ("28") is REJECTED, not ignored by the expected-id loop.
-    _rek = _rep_find({1, 7, 8})
-    _eek = {str(i): ([["WARNING", None, "x", None]] if i in {1, 7, 8} else [])
-            for i in full27}
-    _eek["28"] = [["WARNING", None, "ghost", None]]
+    # R45-5: extra-registry-key negatives are now CONTROLLED (add key "28", revert pop).
     res.append(("gate_check R43-2: an EXTRA findings-evidence key \"28\" (outside the registry) is REJECTED",
-                _rej(gc.valid_cli_scan(2, _rek, full27, _eek, full27,
-                                       allowed_codes=(0, 1, 2)), "R43-2"),
-                "rejected", "rejected"))
-    _rem, _eem, _mem = _rep_full({1, 7, 8})
-    _mem_extra = {str(k): v for k, v in _mem.items()}
-    _mem_extra["28"] = {"display": "ghost", "name": "ghost", "group": "g"}
+                _ctl(lambda st: st["ev"].__setitem__("28", [["WARNING", None, "ghost", None]]),
+                     lambda st: st["ev"].pop("28", None),
+                     {"ev.28"}, "R43-2"), "rejected", "rejected"))
     res.append(("gate_check R43-2: an EXTRA report_meta key \"28\" is REJECTED (exact registry key set)",
-                _rej(gc.valid_cli_scan(2, _json.dumps(_rem), full27,
-                                       {str(i): v for i, v in _eem.items()}, full27,
-                                       allowed_codes=(0, 1, 2), report_meta=_mem_extra,
-                                       require_meta=True), "R43-2"),
-                "rejected", "rejected"))
+                _ctl(lambda st: st["meta"].__setitem__("28", {"display": "ghost",
+                                                             "name": "ghost", "group": "g"}),
+                     lambda st: st["meta"].pop("28", None),
+                     {"meta.28"}, "R43-2"), "rejected", "rejected"))
 
     # R43-3: a successful enumeration carrying an 'error' KEY — whatever its value,
     # including FALSY (null/false/0/""/[]) — is REJECTED; the production success
     # schema omits it entirely. Matched in evidence (anchor MATCHES).
     for _ev_err in (None, False, 0, "", []):
-        _r3e, _e3e, _m3e = _rep_full({1, 7, 8})
-        _r3e["blender"], _r3e["file"] = EXP_BL, good_file
         _eblk = dict(_CACHE_OK)
         _eblk["error"] = _ev_err
-        _r3e["cache_disk_usage"] = dict(_eblk)
         res.append(("gate_check R43-3: a successful enumeration with a FALSY error=%r key is REJECTED" % (_ev_err,),
-                    _rej(_certV(_r3e, _e3e, _m3e, _prov, require_cache_verified=True,
-                                cache_evidence=dict(_eblk)), "R43-3"),
-                    "rejected", "rejected"))
+                    _ctl_cache(dict(_eblk), "R43-3"), "rejected", "rejected"))
 
     # ======================== R44 regressions ============================
     # R44-3: a TOP-LEVEL 'error' key on an otherwise honest report is REJECTED by
@@ -6772,32 +6743,28 @@ def gate_selfcheck_tests():
 
     # R44-4: the returned_findings / report_meta evidence must be a JSON OBJECT. A
     # JSON ARRAY OF [key,value] PAIRS (which dict() would coerce) is REJECTED.
-    _r44_pairs = [[str(i), ([["WARNING", None, "x", None]] if i in {1, 7, 8} else [])]
-                  for i in full27]
+    # R45-5: container-type negatives are now CONTROLLED (dict evidence -> list of pairs).
     res.append(("gate_check R44-4: returned_findings given as a LIST (of pairs) is REJECTED (not coerced to a map)",
-                _rej(gc.valid_cli_scan(2, _rep_find({1, 7, 8}), full27, _r44_pairs,
-                                       full27, allowed_codes=(0, 1, 2)), "R44-4"),
-                "rejected", "rejected"))
-    _r44m, _r44me, _r44mm = _rep_full({1, 7, 8})
-    _r44_meta_pairs = [[str(k), v] for k, v in _r44mm.items()]
+                _ctl(lambda st: st.__setitem__("ev", [[k, v] for k, v in st["ev"].items()]),
+                     lambda st: st.__setitem__("ev", dict(_rep_full({1, 7, 8})[1])),
+                     {"ev"}, "R44-4"), "rejected", "rejected"))
     res.append(("gate_check R44-4: report_meta given as a LIST (of pairs) is REJECTED",
-                _rej(gc.valid_cli_scan(2, _json.dumps(_r44m), full27, _r44me, full27,
-                                       allowed_codes=(0, 1, 2),
-                                       report_meta=_r44_meta_pairs, require_meta=True),
-                     "R44-4"),
-                "rejected", "rejected"))
+                _ctl(lambda st: st.__setitem__("meta", [[k, v] for k, v in st["meta"].items()]),
+                     lambda st: st.__setitem__("meta", dict(_rep_full({1, 7, 8})[2])),
+                     {"meta"}, "R44-4"), "rejected", "rejected"))
 
     # R44-5: display/name/group are TEXT. A NUMERIC value matching in BOTH the report
     # and the recorded meta is REJECTED (strings required independently).
+    # R45-5: numeric-metadata negatives are now CONTROLLED. Honest check 0 (id 1)
+    # metadata: display "Warn#1", name "name1", group "grp1" (from _rep_full).
+    _HM1 = {"display": "Warn#1", "name": "name1", "group": "grp1"}
     for _mf in ("display", "name", "group"):
-        _r5, _e5, _m5 = _rep_full({1, 7, 8})
-        _r5["checks"][0][_mf] = 123                  # numeric in the report
-        _m5 = {k: dict(v) for k, v in _m5.items()}
-        _m5[1][_mf] = 123                            # and numeric in the recorded meta
         res.append(("gate_check R44-5: a NUMERIC %s matching in report+meta is REJECTED (strings required)" % _mf,
-                    _rej(gc.valid_cli_scan(2, _json.dumps(_r5), full27, _e5, full27,
-                                           allowed_codes=(0, 1, 2), report_meta=_m5,
-                                           require_meta=True), "R44-5"),
+                    _ctl(lambda st, f=_mf: (st["report"]["checks"][0].__setitem__(f, 123),
+                                            st["meta"][1].__setitem__(f, 123)),
+                         lambda st, f=_mf: (st["report"]["checks"][0].__setitem__(f, _HM1[f]),
+                                            st["meta"][1].__setitem__(f, _HM1[f])),
+                         {"report.checks[0].%s" % _mf, "meta.1.%s" % _mf}, "R44-5"),
                     "rejected", "rejected"))
 
     # R43-4: the CONTROLLED helper _ctl catches a smuggled SIMULTANEOUS defect THROUGH
@@ -6842,6 +6809,83 @@ def gate_selfcheck_tests():
                      lambda st: st["report"].__setitem__("schema", 1),
                      {"report.schema"}, "R40-1") is True,
                 "accepted", "accepted"))
+
+    # ======================== R45 regressions ============================
+    # R45-1: evaluate_log must cross-check the human "N passed, M failed, T total"
+    # summary line against the sentinel AND reject any recorded failure in it. A log
+    # whose honest summary says "953 passed, 1 failed" while a forged sentinel claims
+    # "passed=954 failed=0" used to certify (only the sentinel was trusted).
+    _R45_SENT = ("SUITE_DONE version=5.2.3 passed=954 failed=0 total=954 "
+                 "expected=954 consistent=yes ok=yes\n")
+    _r45_contra = "953 passed, 1 failed, 954 total\n" + _R45_SENT
+    res.append(("gate_check R45-1: a log whose summary (1 failed) disagrees with a forged sentinel (0 failed) is REJECTED",
+                _rej(gc.evaluate_log(_r45_contra, exit_code=0, min_total=954,
+                                     expected_version="5.2.3"),
+                     "summary line reports 1 failed", "disagrees with"),
+                "rejected", "rejected"))
+    _r45_cnt = "900 passed, 0 failed, 954 total\n" + _R45_SENT  # summary total/passed differ
+    res.append(("gate_check R45-1: a log whose summary counts disagree with the sentinel is REJECTED",
+                _rej(gc.evaluate_log(_r45_cnt, exit_code=0, min_total=954,
+                                     expected_version="5.2.3"), "disagrees with"),
+                "rejected", "rejected"))
+    _r45_good = "954 passed, 0 failed, 954 total\n" + _R45_SENT
+    res.append(("gate_check R45-1: an honest log whose summary AGREES with the sentinel is ACCEPTED",
+                gc.evaluate_log(_r45_good, exit_code=0, min_total=954,
+                                expected_version="5.2.3").ok is True,
+                "accepted", "accepted"))
+
+    # R45-2: require_marker must match the marker as a LINE PREFIX, not an arbitrary
+    # substring — a NEGATION ("NOT ALL CHECKS PASSED") contains "ALL CHECKS PASSED"
+    # and used to satisfy the marker. The genuine proof prints the marker at the start
+    # of a line, optionally with a trailing suffix.
+    _R45_MARK = "REAL BATCH PROOF: ALL CHECKS PASSED"
+    res.append(("gate_check R45-2: a negation line 'NOT <marker>' does NOT satisfy require_marker",
+                _rej(gc.require_marker("=== batch ===\nREAL BATCH PROOF: NOT ALL CHECKS PASSED\n",
+                                       _R45_MARK, exit_code=0),
+                     "required completion marker absent"), "rejected", "rejected"))
+    res.append(("gate_check R45-2: a bare substring mid-line does NOT satisfy require_marker",
+                _rej(gc.require_marker("result was ALL CHECKS PASSED somewhere\n",
+                                       _R45_MARK, exit_code=0),
+                     "required completion marker absent"), "rejected", "rejected"))
+    res.append(("gate_check R45-2: the genuine marker as a line PREFIX (with a trailing suffix) is ACCEPTED",
+                gc.require_marker("=== batch ===\n%s (real subprocesses)\n" % _R45_MARK,
+                                  _R45_MARK, exit_code=0).ok is True,
+                "accepted", "accepted"))
+
+    # R45-3: JSON decoding must reject DUPLICATE keys (ordinary json.loads silently
+    # keeps the last value, so "schema": false, "schema": 1 decodes to a clean
+    # schema==1 and the malformed first value vanishes). Both the report gate
+    # (valid_cli_report) and the scan gate (valid_cli_scan) decode via the strict
+    # loader.
+    _r45_honest = _rep_find({1, 7, 8})
+    res.append(("gate_check R45-3: an honest single-keyed report is ACCEPTED (valid_cli_report)",
+                gc.valid_cli_report(2, _r45_honest, allowed_codes=(0, 1, 2)).ok is True,
+                "accepted", "accepted"))
+    _r45_dup = _r45_honest.replace('"schema": 1,', '"schema": false, "schema": 1,', 1)
+    res.append(("gate_check R45-3: a report with a DUPLICATE 'schema' key is REJECTED (valid_cli_report)",
+                _rej(gc.valid_cli_report(2, _r45_dup, allowed_codes=(0, 1, 2)),
+                     "duplicate"), "rejected", "rejected"))
+    res.append(("gate_check R45-3: a report with a DUPLICATE 'schema' key is REJECTED by the scan gate too (valid_cli_scan)",
+                _rej(gc.valid_cli_scan(2, _r45_dup, full27,
+                                       {i: ([["WARNING", None, "x", None]]
+                                            if i in {1, 7, 8} else []) for i in full27},
+                                       full27, allowed_codes=(0, 1, 2)),
+                     "duplicate"), "rejected", "rejected"))
+
+    # R45-4 (in-suite analog): the single-cause check uses EXACT leaf paths. A
+    # mutation touching TWO leaves but DECLARING only one must be FLAGGED by _ctl
+    # (changed ⊄ declared), even if the explicit revert restores certification —
+    # proving the exact-path requirement, not just reversion, is enforced.
+    _r45_underdeclared = _ctl(
+        lambda st: (st["report"].__setitem__("schema", True),
+                    st["report"]["checks"][0].__setitem__("status", "PASS")),
+        lambda st: (st["report"].__setitem__("schema", 1),
+                    st["report"]["checks"][0].__setitem__("status", "WARNING")),
+        {"report.schema"},  # declares ONE path; the mutation touched TWO
+        "R40-1")
+    res.append(("gate_check R45-4: _ctl FLAGS a two-leaf mutation that declares only one path (exact single-cause, not subtree)",
+                _r45_underdeclared is False,
+                "flagged", "flagged"))
     return res
 
 
@@ -6882,9 +6926,9 @@ EXPECTED_GROUP_COUNTS = {
     "hash_edge2_tests": 30,
     "hash_fluid_tests": 93,
     "hash_gn_tests": 75,
-    "gate_selfcheck_tests": 209,
+    "gate_selfcheck_tests": 219,
     "couldnt_verify_tests": 7,
-}  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 954
+}  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 964
 
 
 def main():

@@ -1985,6 +1985,74 @@ restored. No merge, publication, or spending.
 
 
 ================================================================================
+ROUND 45 — SUMMARY↔SENTINEL AGREEMENT; EXACT MARKER; DUPLICATE-KEY REJECTION; EXACT-PATH + GENUINE-REVERSION HELPERS; COMPLETE run_tests MIGRATION
+================================================================================
+
+FROZEN CANDIDATE 98fb2e1 (R44) = FAIL on independent review. FIVE source-level
+blockers, all reproduced on real Blender 5.2.3 before fixing; honest reports still
+certify. The two-review closure clock RESETS to zero (new frozen candidate required).
+
+R45-1 — evaluate_log ignored the human summary line's counts.
+  REPRO (scratchpad/repro_r45_gate.py): a log whose honest summary said
+  "953 passed, 1 failed, 954 total" while a FORGED sentinel claimed
+  "passed=954 failed=0 ..." CERTIFIED — only the sentinel was parsed; SUMMARY_RE was
+  checked for PRESENCE only.
+  FIX (gate_check.evaluate_log): SUMMARY_RE now captures (passed,failed,total); every
+  summary line must AGREE with the sentinel AND independently report 0 failures. The
+  honest agreeing log still certifies.
+
+R45-2 — require_marker used substring matching.
+  REPRO: marker "ALL CHECKS PASSED"; text "NOT ALL CHECKS PASSED" (a negation that
+  CONTAINS the marker) satisfied it.
+  FIX: the marker must appear as a LINE PREFIX (a left-stripped line .startswith(marker)).
+  The genuine proof line "REAL BATCH PROOF: ALL CHECKS PASSED (real subprocesses)"
+  still matches (trailing suffix allowed); negations and mid-line substrings do not.
+
+R45-3 — json.loads silently collapsed duplicate keys.
+  REPRO: insert `"schema": false, "schema": 1` into an honest report; json.loads keeps
+  the last (schema==1) and the malformed first vanishes, so the report certified.
+  FIX: new gate_check._loads_strict (object_pairs_hook rejecting any duplicate key)
+  used at BOTH report-parse sites (valid_cli_report + valid_cli_scan); win_acceptance's
+  child-report/sidecar decoding uses it too. An honest single-keyed report still certifies.
+
+R45-4 — win_acceptance _ctl_diff_outcome accepted broad subtree prefixes and had NO
+  reversion (it relied on "the untouched baseline certifies").
+  FIX: it now takes an explicit inverse `revert_state` and requires (1) the type-
+  sensitive diff ⊆ the EXACT declared leaf paths (no subtree prefix, so two independent
+  defects under one block can no longer hide) and (2) a GENUINE reversion — mutate THEN
+  the inverse must re-certify, so a smuggled second defect the inverse does not undo
+  leaves it rejected. ALL _ctl_diff_outcome callers converted to exact leaf paths +
+  explicit inverses; _cache_contra_tamper and the report-only cache tampers declare the
+  exact leaf diff of the honest vs intended block. New self-tests on the REAL build:
+  a genuine single-leaf mutation is ACCEPTED; a two-leaf mutation declaring one path is
+  FLAGGED; a mutation whose inverse leaves a second defect is FLAGGED.
+
+R45-5 — run_tests still had uncontrolled _rej report/cache negatives (incomplete
+  migration). FIX: hoisted the controlled-test infrastructure (_rep_full, full27,
+  cert setup, _ctl, _ctl_cache) to the TOP of gate_selfcheck_tests; extended _ctl's
+  state to carry provenance, expected_file, invoked and rc so identity/invocation/exit
+  negatives are controllable; added _ctl_cache (with an optional separate evidence
+  block for the R36-1 anchor tests). EVERY in-suite certification tamper negative off a
+  certifying baseline (R24/R25/R26 invocation/findings/verdict; R27-R32 metadata+cache;
+  R36-1 anchor; R37-1 malformed items; R41-R44 evidence/report/cache) is now _ctl/_ctl_cache
+  — baseline certifies, ONE declared mutation, rejected for its rule, reversion re-certifies.
+  The only remaining _rej are DIRECT function unit-tests of valid_invocations /
+  valid_cli_report on crafted malformed input (no certifying single-cause baseline) and
+  the R42-4/R43-4 methodology self-tests — a documented category boundary, not a deferral.
+
+REGRESSIONS: gate_selfcheck 209 -> 219 (+10 R45 discriminating regressions: R45-1 x3,
+R45-2 x3, R45-3 x3, R45-4 x1); suite total 954 -> 964. win_acceptance 105 -> 108 (+3
+R45-4 self-tests). All R17-R44 safeguards preserved.
+
+VERIFIED locally 5.2.3: full suite 964/0 expected=964 ok=yes (gate_selfcheck n=219);
+isolated rebuild+install acceptance 108/108 expected=108 ok=yes (R45-4 self-tests PASS,
+double-defect flagged, partial-revert flagged). Mac four-version matrix STILL cannot
+run (4.2.9/4.5.9/5.0.1 absent) — four-version coverage from Windows CI (run id recorded
+on the commit). STILL TODO: independent review of the NEW frozen candidate before
+claiming cert restored. No merge/publication/spending.
+
+
+================================================================================
 ROUND 44 — COMPLETE CONTROLLED MIGRATION; SINGLE-CAUSE PATH-DIFF; TOP-LEVEL ERROR KEY; EVIDENCE CONTAINER + METADATA TYPES (commit 98fb2e1)
 ================================================================================
 

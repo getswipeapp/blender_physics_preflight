@@ -154,7 +154,7 @@ results = []  # (name, ok, detail)
 # confinement] — no uncontrolled _tamper remains except the R39-2/R40-2 completeness
 # self-tests; and R44-2 adds the TYPE-SENSITIVE single-cause path-diff so a both-
 # mutated+both-reverted double-defect is FLAGGED. Those strengthen existing checks.)
-EXPECTED_ACCEPT_CHECKS = 105
+EXPECTED_ACCEPT_CHECKS = 108
 
 # R22-1: the saved cloth fixture structurally guarantees these registered checks
 # EXECUTE (reach a non-N/A verdict), so a scan that ran fewer (e.g. engine.run_all
@@ -302,7 +302,7 @@ def main():
     txt = next((t for t in bpy.data.texts if t.name.startswith("failsafe_report")), None)
     blob = txt.as_string() if txt else ""
     try:
-        jd = json.loads(blob)
+        jd = gate_check._loads_strict(blob)  # R45-3: reject duplicate keys
         jok = True
     except Exception:
         jd, jok = {}, False
@@ -639,7 +639,8 @@ def main():
         # that COMPLETED and wrote a parseable JSON report yields a non-empty,
         # loadable ``raw_``; a crashed child leaves it empty/garbage.
         try:
-            _parsed = json.loads(raw_) if (raw_ and raw_.strip()) else None
+            _parsed = (gate_check._loads_strict(raw_)  # R45-3: reject duplicate keys
+                       if (raw_ and raw_.strip()) else None)
         except Exception:
             _parsed = None
         # (2) valid process outcome, no crash.
@@ -737,42 +738,72 @@ def main():
         ok, detail = _ctl_report_outcome(mutate, revert, allowed, *tags)
         check(label, ok, detail)
 
-    # R44-1/R44-2: a CONTROLLED negative by SINGLE-CAUSE PATH-DIFF, for dynamic-
-    # location mutations where an inverse revert is awkward. mutate_state edits a copy
-    # of the honest baseline (st['report'] + st['inv']); the type-sensitive diff of
-    # every touched path must be NON-EMPTY and confined to the declared ``prefixes``
-    # (a smuggled defect elsewhere makes a path OUTSIDE the prefixes and FLAGS the
-    # test); the result must be REJECTED citing the intended rule(s). The pristine
-    # baseline certifies (v_ok), which is the reversion.
-    def _ctl_diff_outcome(mutate_state, prefixes, *tags):
-        base = {"report": json.loads(raw_ok),
-                "inv": json.loads(json.dumps(inv_ok))}
-        base_ok = _certify(rc_ok, decl_ok, json.dumps(base["report"]), out_ok,
-                           base["inv"], required_ids=CLOTH_REQUIRED_IDS).ok
-        st = json.loads(json.dumps(base))
-        mutate_state(st)
-        changed = _diff_paths(base, st)
+    # R44-2 / R45-4: a CONTROLLED negative by SINGLE-CAUSE PATH-DIFF with a GENUINE
+    # reversion. mutate_state edits a copy of the honest baseline (st['report'] +
+    # st['inv']); revert_state is an INDEPENDENT inverse that undoes exactly the
+    # intended change. The helper proves ALL of:
+    #   (1) the honest baseline certifies;
+    #   (2) the type-sensitive diff of every touched path is NON-EMPTY and a subset
+    #       of the EXACT leaf paths ``declared`` — declared are precise leaf/key
+    #       paths, NOT subtree prefixes. R45-4: a broad prefix (e.g. the whole cache
+    #       block) used to admit two independent defects under one subtree; exact
+    #       leaves force every changed field to be named, so a smuggled extra defect
+    #       makes a path OUTSIDE ``declared`` and FLAGS the test;
+    #   (3) baseline+mutate is REJECTED citing the intended rule(s);
+    #   (4) baseline+mutate+``revert_state`` CERTIFIES again — R45-4: a real
+    #       reversion of the specific mutation, not merely "the untouched baseline
+    #       certifies." Because the inverse is written to undo ONLY the intended
+    #       change, a smuggled independent defect it does not touch survives and
+    #       leaves the copy rejected (reverts=False), so it cannot ride along.
+    def _ctl_diff_outcome(mutate_state, revert_state, declared, *tags):
+        def _mk():
+            return {"report": json.loads(raw_ok),
+                    "inv": json.loads(json.dumps(inv_ok))}
 
-        def _under(p):
-            return any(p == pre or p.startswith(pre + ".") or p.startswith(pre + "[")
-                       for pre in prefixes)
-        single = bool(changed) and all(_under(p) for p in changed)
-        v = _certify(rc_ok, decl_ok, json.dumps(st["report"]), out_ok, st["inv"],
-                     required_ids=CLOTH_REQUIRED_IDS)
+        def _run(st):
+            return _certify(rc_ok, decl_ok, json.dumps(st["report"]), out_ok,
+                            st["inv"], required_ids=CLOTH_REQUIRED_IDS)
+        base = _mk()
+        base_ok = _run(base).ok
+        st = _mk()
+        _before = json.loads(json.dumps(st))
+        mutate_state(st)
+        changed = _diff_paths(_before, st)
+        single = bool(changed) and changed <= set(declared)
+        v = _run(st)
         rejected = (not v.ok) and all(any(t in r for r in v.reasons) for t in tags)
-        ok = bool(base_ok and single and rejected)
+        strv = _mk()
+        mutate_state(strv)
+        revert_state(strv)
+        reverts = _run(strv).ok
+        ok = bool(base_ok and single and rejected and reverts)
         return ok, v, sorted(changed)
 
-    def _report_cache_or_find_tamper(label, mutate, prefixes, *tags):
-        """Controlled report-dict tamper (R42-1/R43-1/cache): ``mutate`` edits the
-        report in place; single-cause is confined to ``prefixes`` and the result
-        must be REJECTED citing the intended rule(s)."""
+    def _report_cache_or_find_tamper(label, mutate, revert, declared, *tags):
+        """Controlled report-dict tamper (R42-1/R43-1/R44-3): ``mutate``/``revert``
+        edit the report in place; single-cause is the EXACT leaf set ``declared``
+        and the result must be REJECTED citing the intended rule(s), with the
+        reversion re-certifying (R45-4)."""
         ok, v, changed = _ctl_diff_outcome(
-            lambda st: mutate(st["report"]), prefixes, *tags)
+            lambda st: mutate(st["report"]),
+            lambda st: revert(st["report"]), declared, *tags)
         check(label, ok, "changed=%s honest=%s -> %s"
               % (changed, v_ok.ok, "; ".join(v.reasons)[:130]))
 
     _H = json.loads(raw_ok)   # pristine honest report, for reversion to honest values
+    _HC = _H.get("cache_disk_usage") or {}
+
+    def _report_cache_block_tamper(label, block, *tags):
+        """R45-4/R45-5: a report-ONLY cache-block tamper. Replace the report's
+        cache_disk_usage with ``block`` (evidence left honest, so the R36-1 anchor
+        also fires alongside the specific rule), declaring the EXACT leaf diff of the
+        honest cache block vs ``block`` and reverting to the honest block."""
+        declared = _diff_paths(_HC, block, "report.cache_disk_usage")
+        _report_cache_or_find_tamper(
+            label,
+            lambda _d: _d.__setitem__("cache_disk_usage", json.loads(json.dumps(block))),
+            lambda _d: _d.__setitem__("cache_disk_usage", json.loads(json.dumps(_HC))),
+            declared, *tags)
     # index of the first non-PASS check (for status/display tampers) and its path.
     _np_i = next((i for i, c in enumerate(_H["checks"])
                   if c.get("status") in ("UNKNOWN", "WARNING", "FAIL")), 0)
@@ -916,9 +947,12 @@ def main():
     # R29-1 repro: the child's recorded provenance is dropped. require_provenance
     # must fail CLOSED — an absent provenance cannot certify which file ran, so it
     # is a hard failure, never a silently skipped check.
+    _hon_prov = json.loads(json.dumps(inv_ok.get("provenance", {})))
     _pc_ok, _pc_v, _pc_ch = _ctl_diff_outcome(
         lambda st: st["inv"].__setitem__("provenance", {}),
-        {"inv.provenance"}, "R29-1")
+        lambda st: st["inv"].__setitem__("provenance",
+                                         json.loads(json.dumps(_hon_prov))),
+        {"inv.provenance.%s" % k for k in _hon_prov}, "R29-1")
     check("CLI child that omits its provenance is REJECTED, not skipped "
           "(R29-1, controlled)", _pc_ok,
           "changed=%s -> %s" % (_pc_ch, "; ".join(r for r in _pc_v.reasons
@@ -948,26 +982,21 @@ def main():
     # unverified zero cannot certify.
     # Report-only cache tampers (controlled: single-cause confined to the cache block;
     # evidence left honest, so the R36-1 anchor also fires alongside the specific rule).
-    _report_cache_or_find_tamper(
+    _report_cache_block_tamper(
         "CLI child whose report claims an unverified zero cache is REJECTED (R29-2)",
-        lambda _d: _d.__setitem__("cache_disk_usage", {"total_bytes": 0, "items": []}),
-        {"report.cache_disk_usage"}, "R29-2")
-    _report_cache_or_find_tamper(
+        {"total_bytes": 0, "items": []}, "R29-2")
+    _report_cache_block_tamper(
         "CLI child whose report presents total_bytes:0 for an unmeasured cache is "
         "REJECTED (R30-1 false zero)",
-        lambda _d: _d.__setitem__("cache_disk_usage", {
-            "enumerated": True, "measured": False, "total_bytes": 0,
-            "known_subtotal_bytes": 0, "unmeasured": 1,
-            "items": [{"object": "Cloth", "system": "Cloth", "bytes": None}]}),
-        {"report.cache_disk_usage"}, "R30-1")
-    _report_cache_or_find_tamper(
+        {"enumerated": True, "measured": False, "total_bytes": 0,
+         "known_subtotal_bytes": 0, "unmeasured": 1,
+         "items": [{"object": "Cloth", "system": "Cloth", "bytes": None}]}, "R30-1")
+    _report_cache_block_tamper(
         "CLI child whose report declares a verified total over an unmeasured cache is "
         "REJECTED (R30-1)",
-        lambda _d: _d.__setitem__("cache_disk_usage", {
-            "enumerated": True, "measured": True, "total_bytes": 4096,
-            "known_subtotal_bytes": 0, "unmeasured": 1,
-            "items": [{"object": "Cloth", "system": "Cloth", "bytes": None}]}),
-        {"report.cache_disk_usage"}, "R30-1")
+        {"enumerated": True, "measured": True, "total_bytes": 4096,
+         "known_subtotal_bytes": 0, "unmeasured": 1,
+         "items": [{"object": "Cloth", "system": "Cloth", "bytes": None}]}, "R30-1")
 
     # R30-1 positive: a report that HONESTLY reports an unmeasured cache as unknown
     # (total_bytes:null, measured:false) is ACCEPTED — the honest unknown is not a
@@ -1028,23 +1057,19 @@ def main():
     # actual items. measured:true asserted over a null-byte (unread) item is a
     # contradiction and must be REJECTED — the gate's companion to the R31-1 fix
     # that stops a partial size measurement from ever becoming a numeric item.
-    _report_cache_or_find_tamper(
+    _report_cache_block_tamper(
         "CLI child claiming measured:true over a null-byte cache item is REJECTED "
         "(R31-2 contradiction)",
-        lambda _d: _d.__setitem__("cache_disk_usage", {
-            "enumerated": True, "measured": True, "total_bytes": None,
-            "known_subtotal_bytes": 0, "unmeasured": 0,
-            "items": [{"object": "Cloth", "system": "Cloth", "bytes": None}]}),
-        {"report.cache_disk_usage"}, "R31-2")
-    _report_cache_or_find_tamper(
+        {"enumerated": True, "measured": True, "total_bytes": None,
+         "known_subtotal_bytes": 0, "unmeasured": 0,
+         "items": [{"object": "Cloth", "system": "Cloth", "bytes": None}]}, "R31-2")
+    _report_cache_block_tamper(
         "CLI child whose unmeasured count disagrees with its null-byte items is "
         "REJECTED (R31-2)",
-        lambda _d: _d.__setitem__("cache_disk_usage", {
-            "enumerated": True, "measured": False, "total_bytes": None,
-            "known_subtotal_bytes": 100, "unmeasured": 2,
-            "items": [{"object": "A", "system": "Cloth", "bytes": 100},
-                      {"object": "B", "system": "Cloth", "bytes": None}]}),
-        {"report.cache_disk_usage"}, "R31-2")
+        {"enumerated": True, "measured": False, "total_bytes": None,
+         "known_subtotal_bytes": 100, "unmeasured": 2,
+         "items": [{"object": "A", "system": "Cloth", "bytes": 100},
+                   {"object": "B", "system": "Cloth", "bytes": None}]}, "R31-2")
 
     # R31-2 positive: an HONEST partial-unknown cache — one stage/frame measured,
     # another genuinely unmeasured, a null total, a labelled known subtotal, and
@@ -1277,12 +1302,16 @@ def main():
     # also surfaces the displaced id as "never invoked" proves the mutation is what
     # caused it (R41-2 discrimination). The report itself is untouched (still the real
     # certifying report), so only the invocation-evidence type is under test.
+    _i1 = next((i for i, x in enumerate(inv_ok.get("invoked", []))
+                if type(x) is int and x == 1), 0)
+
     def _invoked_tamper(label, repl):
         def _mut(st):
-            st["inv"]["invoked"] = [repl if i == 1 else i
-                                    for i in st["inv"].get("invoked", [])]
-        ok, v, changed = _ctl_diff_outcome(_mut, {"inv.invoked"}, "R41-1",
-                                           "never invoked")
+            st["inv"]["invoked"][_i1] = repl           # id 1 -> impersonating value
+        def _rev(st):
+            st["inv"]["invoked"][_i1] = 1
+        ok, v, changed = _ctl_diff_outcome(_mut, _rev, {"inv.invoked[%d]" % _i1},
+                                           "R41-1", "never invoked")
         check(label, ok, "changed=%s honest=%s -> %s"
               % (changed, v_ok.ok, "; ".join(r for r in v.reasons
                                              if "R41-1" in r or "never invoked" in r)[:110]))
@@ -1298,30 +1327,44 @@ def main():
     # object/hint for "" (or a value for its string form) no longer matches the
     # recorded evidence. The honest baseline (v_ok) certifies; the swap is REJECTED
     # for R25-1. The report stays complete and the recorded evidence is untouched.
-    def _swap_null_cell(_d):
-        for c in _d.get("checks", []):
-            for f in (c.get("findings") or []):
-                if f.get("object") is None:
-                    f["object"] = ""           # null -> "" (evidence keeps null)
-                    return "object"
-                if f.get("hint") is None:
-                    f["hint"] = ""
-                    return "hint"
+    # Deterministically locate a honest finding cell to tamper, so the controlled
+    # negatives declare EXACT leaf paths (R45-4). _nf = (check-index, finding-index)
+    # of the first finding whose object (preferred) or hint is null in the honest
+    # report; _ff = (check-index, finding-index) of the first finding of any kind.
+    def _locate(field):
+        for _ci, _c in enumerate(_H.get("checks", [])):
+            for _fi, _f in enumerate(_c.get("findings") or []):
+                if _f.get(field) is None:
+                    return _ci, _fi
         return None
+    _nf_field = "object" if _locate("object") else "hint"
+    _nf_ci, _nf_fi = _locate(_nf_field)
+    _ff_ci, _ff_fi = next(((ci, 0) for ci, c in enumerate(_H.get("checks", []))
+                           if (c.get("findings") or [])), (0, 0))
+
+    def _swap_null_cell(_d):
+        _d["checks"][_nf_ci]["findings"][_nf_fi][_nf_field] = ""   # null -> ""
+    def _unswap_null_cell(_d):
+        _d["checks"][_nf_ci]["findings"][_nf_fi][_nf_field] = None
     _report_cache_or_find_tamper(
-        "CLI child whose report swaps a finding's null object/hint for \"\" is "
-        "REJECTED for R25-1 (exact, type/null-preserving findings match) (R42-1)",
-        _swap_null_cell, {"report.checks"}, "R25-1")
+        "CLI child whose report swaps a finding's null %s for \"\" is "
+        "REJECTED for R25-1 (exact, type/null-preserving findings match) (R42-1)"
+        % _nf_field,
+        _swap_null_cell, _unswap_null_cell,
+        {"report.checks[%d].findings[%d].%s" % (_nf_ci, _nf_fi, _nf_field)}, "R25-1")
 
     # R42-2 on the REAL INSTALLED build: a findings-evidence id key must be CANONICAL.
     # Aliasing the recorded key "1" to "01" / " 1 " (both int('..')==1) is REJECTED
     # for R42-2, where the honest baseline certifies.
     def _evidence_key_tamper(label, newkey):
         def _mut(st):
-            f = st["inv"].get("findings", {})
-            if "1" in f:
-                f[newkey] = f.pop("1")             # key "1" -> alias
-        ok, v, changed = _ctl_diff_outcome(_mut, {"inv.findings"}, "R42-2")
+            f = st["inv"]["findings"]
+            f[newkey] = f.pop("1")                 # key "1" -> alias
+        def _rev(st):
+            f = st["inv"]["findings"]
+            f["1"] = f.pop(newkey)
+        ok, v, changed = _ctl_diff_outcome(
+            _mut, _rev, {"inv.findings.1", "inv.findings.%s" % newkey}, "R42-2")
         check(label, ok, "changed=%s honest=%s -> %s"
               % (changed, v_ok.ok,
                  "; ".join(r for r in v.reasons if "R42-2" in r)[:130]))
@@ -1337,12 +1380,24 @@ def main():
     # enumeration carrying an error field, is a contradiction. Set BOTH the report
     # and the recorded evidence to the block (anchor MATCHES) so R42-3 — not the
     # R36-1 anchor — is what rejects. Honest baseline certifies.
+    _hon_cu = json.loads(json.dumps(_H.get("cache_disk_usage") or {}))
+    _hon_ic = json.loads(json.dumps(inv_ok.get("cache") or {}))
+
     def _cache_contra_tamper(label, block, *tags):
+        # R45-4: declare the EXACT leaf paths this contradiction changes, computed
+        # from two explicit constants (the honest cache block and the intended
+        # contradictory block) — NOT the whole-subtree prefix the reviewer flagged,
+        # which admitted unrelated independent defects. The inverse restores the
+        # honest block, so the reversion re-certifies (R45-4).
+        declared = (_diff_paths(_hon_cu, block, "report.cache_disk_usage")
+                    | _diff_paths(_hon_ic, block, "inv.cache"))
         def _mut(st):
             st["report"]["cache_disk_usage"] = dict(block)
             st["inv"]["cache"] = dict(block)
-        ok, v, changed = _ctl_diff_outcome(
-            _mut, {"report.cache_disk_usage", "inv.cache"}, *tags)
+        def _rev(st):
+            st["report"]["cache_disk_usage"] = json.loads(json.dumps(_hon_cu))
+            st["inv"]["cache"] = json.loads(json.dumps(_hon_ic))
+        ok, v, changed = _ctl_diff_outcome(_mut, _rev, declared, *tags)
         ok = ok and v.info.get("cache_anchored") is True
         check(label, ok, "anchored=%s changed=%s -> %s"
               % (v.info.get("cache_anchored"), changed,
@@ -1362,30 +1417,29 @@ def main():
     # R43-1: the report's finding SHAPE/TYPES are validated independently of the
     # evidence match. On the genuine report, drop a finding's "hint" key or replace
     # a finding dict with a raw array -> REJECTED for R43-1, honest baseline certifies.
+    _hon_hint = _H["checks"][_ff_ci]["findings"][_ff_fi].get("hint")
     def _drop_a_hint(_d):
-        for _c in _d.get("checks", []):
-            for _f in (_c.get("findings") or []):
-                if "hint" in _f:
-                    del _f["hint"]
-                    return "hint"
-        return None
+        del _d["checks"][_ff_ci]["findings"][_ff_fi]["hint"]
+    def _restore_a_hint(_d):
+        _d["checks"][_ff_ci]["findings"][_ff_fi]["hint"] = _hon_hint
     _report_cache_or_find_tamper(
         "CLI child whose report drops a finding's 'hint' key is REJECTED for R43-1 "
         "(finding-shape gate, independent of evidence)",
-        _drop_a_hint, {"report.checks"}, "R43-1")
+        _drop_a_hint, _restore_a_hint,
+        {"report.checks[%d].findings[%d].hint" % (_ff_ci, _ff_fi)}, "R43-1")
 
+    _hon_find = json.loads(json.dumps(
+        _H["checks"][_ff_ci]["findings"][_ff_fi]))
     def _raw_array_finding(_d):
-        for _c in _d.get("checks", []):
-            _fs = _c.get("findings") or []
-            if _fs and isinstance(_fs[0], dict):
-                _f = _fs[0]
-                _fs[0] = [_f.get("status"), _f.get("object"), _f.get("message"),
-                          _f.get("hint")]
-                return "array"
-        return None
+        _f = _d["checks"][_ff_ci]["findings"][_ff_fi]
+        _d["checks"][_ff_ci]["findings"][_ff_fi] = [
+            _f.get("status"), _f.get("object"), _f.get("message"), _f.get("hint")]
+    def _unraw_finding(_d):
+        _d["checks"][_ff_ci]["findings"][_ff_fi] = json.loads(json.dumps(_hon_find))
     _report_cache_or_find_tamper(
         "CLI child whose report replaces a finding dict with a raw array is REJECTED "
-        "for R43-1", _raw_array_finding, {"report.checks"}, "R43-1")
+        "for R43-1", _raw_array_finding, _unraw_finding,
+        {"report.checks[%d].findings[%d]" % (_ff_ci, _ff_fi)}, "R43-1")
 
     # R43-2: an EXTRA findings-evidence key "28" (outside the 1..27 registry) is
     # REJECTED, not ignored by the expected-id loop. Honest baseline certifies.
@@ -1394,7 +1448,10 @@ def main():
             st["inv"].setdefault(which, {})["28"] = (
                 [["WARNING", None, "ghost", None]] if which == "findings"
                 else {"display": "g", "name": "g", "group": "g"})
-        ok, v, changed = _ctl_diff_outcome(_mut, {"inv.%s" % which}, "R43-2")
+        def _rev(st):
+            st["inv"][which].pop("28", None)
+        ok, v, changed = _ctl_diff_outcome(
+            _mut, _rev, {"inv.%s.28" % which}, "R43-2")
         check(label, ok, "changed=%s honest=%s -> %s"
               % (changed, v_ok.ok,
                  "; ".join(r for r in v.reasons if "R43-2" in r)[:130]))
@@ -1440,18 +1497,56 @@ def main():
           "clean=%s dirty=%s | clean:%s | dirty:%s"
           % (_clean_ok, _dirty_ok, _clean_det[:50], _dirty_det[:50]))
 
+    # R45-4: _ctl_diff_outcome now requires EXACT declared leaf paths AND a genuine
+    # reversion (mutate THEN the explicit inverse must re-certify), closing the two
+    # holes the R45 review found in the prior helper: broad subtree prefixes admitted
+    # independent defects under one block, and "the untouched baseline certifies" was
+    # standing in for an actual reversion. Prove on the REAL build:
+    #  (a) a genuine single-leaf mutation with a matching inverse is ACCEPTED.
+    _d45a_ok, _, _ = _ctl_diff_outcome(
+        lambda st: st["report"].__setitem__("schema", True),
+        lambda st: st["report"].__setitem__("schema", _H["schema"]),
+        {"report.schema"}, "R40-1")
+    check("R45-4: _ctl_diff_outcome ACCEPTS a genuine single-leaf mutation with a "
+          "matching inverse", _d45a_ok is True, "accepted=%s" % _d45a_ok)
+    #  (b) a TWO-leaf mutation DECLARING only one path is FLAGGED (changed ⊄ declared),
+    #      even though its inverse reverts both — exact single-cause, not a subtree.
+    _d45b_ok, _, _ = _ctl_diff_outcome(
+        lambda st: (st["report"].__setitem__("schema", True),
+                    st["report"].__setitem__("blender", "9.9.9")),
+        lambda st: (st["report"].__setitem__("schema", _H["schema"]),
+                    st["report"].__setitem__("blender", _H["blender"])),
+        {"report.schema"}, "R40-1")      # declares ONE path; mutation touched TWO
+    check("R45-4: _ctl_diff_outcome FLAGS a two-leaf mutation that declares only one "
+          "path (exact leaf paths, no subtree prefix)", _d45b_ok is False,
+          "flagged=%s" % (not _d45b_ok))
+    #  (c) a mutation whose inverse does NOT fully undo (a smuggled second defect the
+    #      revert leaves behind) FAILS the reversion and is FLAGGED.
+    _d45c_ok, _, _ = _ctl_diff_outcome(
+        lambda st: (st["report"].__setitem__("schema", True),
+                    st["report"].__setitem__("blender", "9.9.9")),
+        lambda st: st["report"].__setitem__("schema", _H["schema"]),  # blender NOT reverted
+        {"report.schema", "report.blender"}, "R40-1")
+    check("R45-4: _ctl_diff_outcome FLAGS a mutation whose inverse leaves a second "
+          "defect (genuine reversion, not the untouched baseline)", _d45c_ok is False,
+          "flagged=%s" % (not _d45c_ok))
+
     # ===================== R44 on the REAL INSTALLED build =====================
     # R44-3: a TOP-LEVEL 'error' key (even null) on an otherwise honest report is
     # REJECTED by presence — the production schema omits it. Controlled (single-cause).
     _report_cache_or_find_tamper(
         "CLI child whose report carries a top-level error=null key is REJECTED for "
         "R44-3 (key presence, not truthiness)",
-        lambda _d: _d.__setitem__("error", None), {"report.error"}, "R44-3")
+        lambda _d: _d.__setitem__("error", None),
+        lambda _d: _d.pop("error", None), {"report.error"}, "R44-3")
     # R44-4: the findings/meta evidence must be a JSON OBJECT. A LIST (of pairs)
     # cannot impersonate the map (no dict() coercion). Controlled (single-cause).
+    _hon_fe = json.loads(json.dumps(inv_ok.get("findings")))
+    _hon_me = json.loads(json.dumps(inv_ok.get("meta")))
     _r44f_ok, _r44f_v, _r44f_ch = _ctl_diff_outcome(
         lambda st: st["inv"].__setitem__(
             "findings", [[k, v] for k, v in st["inv"]["findings"].items()]),
+        lambda st: st["inv"].__setitem__("findings", json.loads(json.dumps(_hon_fe))),
         {"inv.findings"}, "R44-4")
     check("CLI child whose findings-evidence is a LIST (of pairs) is REJECTED for "
           "R44-4 (container type validated, not coerced)", _r44f_ok,
@@ -1460,6 +1555,7 @@ def main():
     _r44mt_ok, _r44mt_v, _r44mt_ch = _ctl_diff_outcome(
         lambda st: st["inv"].__setitem__(
             "meta", [[k, v] for k, v in st["inv"]["meta"].items()]),
+        lambda st: st["inv"].__setitem__("meta", json.loads(json.dumps(_hon_me))),
         {"inv.meta"}, "R44-4")
     check("CLI child whose meta-evidence is a LIST (of pairs) is REJECTED for R44-4",
           _r44mt_ok, "changed=%s -> %s"
@@ -1467,11 +1563,17 @@ def main():
     # R44-5: display/name/group are TEXT — a NUMERIC value matching in BOTH the report
     # and the recorded meta is REJECTED. Touches the report check and the meta entry
     # for id 1 (two declared paths). Controlled (single-cause).
+    _hon_disp0 = _H["checks"][0]["display"]
+    _hon_meta1_disp = inv_ok["meta"]["1"]["display"]
     def _r44_numeric_meta(st):
         st["report"]["checks"][0]["display"] = 123
         st["inv"]["meta"]["1"]["display"] = 123
+    def _r44_numeric_meta_rev(st):
+        st["report"]["checks"][0]["display"] = _hon_disp0
+        st["inv"]["meta"]["1"]["display"] = _hon_meta1_disp
     _r44n_ok, _r44n_v, _r44n_ch = _ctl_diff_outcome(
-        _r44_numeric_meta, {"report.checks[0].display", "inv.meta.1.display"}, "R44-5")
+        _r44_numeric_meta, _r44_numeric_meta_rev,
+        {"report.checks[0].display", "inv.meta.1.display"}, "R44-5")
     check("CLI child with a NUMERIC display matching in report+meta is REJECTED for "
           "R44-5 (strings required independently)", _r44n_ok,
           "changed=%s -> %s" % (_r44n_ch, "; ".join(r for r in _r44n_v.reasons
@@ -1713,14 +1815,12 @@ def main():
     # cache block is genuinely rewritten and the gate genuinely catches it (R32-2 on
     # the garbled summary, plus R38-1 on the null unmeasured count and R36-1 on the
     # now-divergent anchor).)
-    _report_cache_or_find_tamper(
+    _report_cache_block_tamper(
         "A certified cache_disk_usage with items but a null (non-integer) unmeasured "
         "count is REJECTED (R32-2, controlled)",
-        lambda _d: _d.__setitem__("cache_disk_usage", {
-            "enumerated": True, "measured": False, "total_bytes": None,
-            "known_subtotal_bytes": 0, "unmeasured": None,
-            "items": [{"object": "a", "system": "Cloth", "bytes": None}]}),
-        {"report.cache_disk_usage"}, "R32-2")
+        {"enumerated": True, "measured": False, "total_bytes": None,
+         "known_subtotal_bytes": 0, "unmeasured": None,
+         "items": [{"object": "a", "system": "Cloth", "bytes": None}]}, "R32-2")
 
     # Real child-failure repro (R20-1): a child that exits 0 but produces NO
     # report (the crash-exit-0 class) must be REJECTED by the very same gate.
