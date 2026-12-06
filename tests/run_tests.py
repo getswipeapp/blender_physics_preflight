@@ -5025,14 +5025,20 @@ def gate_selfcheck_tests():
                 require_provenance=True, require_cache_verified=True,
                 cache_evidence=st["cache"])
         st = _state()
-        base_ok = _scan(st).ok
         _before = _copy.deepcopy(st)
+        base_ok = _scan(st).ok
         mutate(st)
         changed = _diff_paths(_before, st)
-        single_cause = changed <= set(allowed)
+        # R46-6: the mutation must touch EXACTLY the independently declared leaf
+        # path(s) — NONEMPTY and EQUAL to ``allowed``, not merely a subset (a no-op
+        # empty mutation satisfied ``changed <= allowed`` vacuously).
+        single_cause = bool(changed) and changed == set(allowed)
         rejected = _rej(_scan(st), *subs)
+        # R46-4: revert the ACTUAL mutated state (not a fresh re-mutation) and require
+        # it to both re-certify AND be restored EXACTLY to the pre-mutation baseline
+        # (a stateful mutation that did not fully reverse is caught by the diff).
         revert(st)
-        reverts = _scan(st).ok
+        reverts = _scan(st).ok and _diff_paths(_before, st) == set()
         return bool(base_ok and single_cause and rejected and reverts)
 
     def _ctl_cache(block, *subs, evidence=_CEV_UNSET):
@@ -5045,15 +5051,31 @@ def gate_selfcheck_tests():
         the report and the evidence mirror), require rejection citing ``subs`` and a
         reversion to _CACHE_OK that re-certifies. Replaces the former uncontrolled
         _rej(_certV(... cache ...)) cache negatives."""
-        ev_block = block if evidence is _CEV_UNSET else evidence
-        declared = _diff_paths(_CACHE_OK, block, "report.cache_disk_usage")
+        # R46-6: MERGE the caller's override onto the honest _CACHE_OK baseline
+        # rather than REPLACING the whole block. A whole-block replacement differed
+        # from honest in every key the block happened to omit, and those incidental
+        # diffs were swept into the auto-derived ``declared`` so an entire replacement
+        # was treated as single-cause even when it was broken in several ways at once.
+        # With a merge, ONLY the leaves the caller explicitly overrides change, so the
+        # mutation is genuinely single-cause and ``block`` states exactly the leaf
+        # values under test. (A block that merges to the honest baseline leaves an
+        # EMPTY diff and is flagged by _ctl's nonempty requirement, so a no-op "tamper"
+        # can never pass.)
+        rep_block = {**_CACHE_OK, **block}
+        if evidence is _CEV_UNSET:
+            ev_block = rep_block
+        elif isinstance(evidence, dict):
+            ev_block = {**_CACHE_OK, **evidence}
+        else:
+            ev_block = evidence
+        declared = _diff_paths(_CACHE_OK, rep_block, "report.cache_disk_usage")
         if isinstance(ev_block, dict):
             declared = declared | _diff_paths(_CACHE_OK, ev_block, "cache")
         else:
             declared = declared | {"cache"}   # evidence set to None/non-dict
 
         def _mut(st):
-            st["report"]["cache_disk_usage"] = dict(block)
+            st["report"]["cache_disk_usage"] = dict(rep_block)
             st["cache"] = (dict(ev_block) if isinstance(ev_block, dict) else ev_block)
 
         def _rev(st):
@@ -5171,10 +5193,11 @@ def gate_selfcheck_tests():
     # ---- R18-3: require_marker fail-closed for non-suite proof steps -------
     MARK = "REAL BATCH PROOF: ALL CHECKS PASSED"
     FORBID = ("REAL BATCH PROOF: FAILED",)
+    SUFFIX = [" (real subprocesses)"]   # R46-1: the genuine permitted suffix
     ok_proof = "=== REAL batch ===\n%s (real subprocesses)\n" % MARK
     res.append(("gate_check R18-3: a proof printing its success marker is ACCEPTED",
                 gc.require_marker(ok_proof, MARK, forbidden=FORBID,
-                                  exit_code=0).ok is True,
+                                  exit_code=0, allowed_suffixes=SUFFIX).ok is True,
                 "accepted", "accepted"))
     crash_proof = (
         "=== REAL batch ===\n"
@@ -5193,7 +5216,8 @@ def gate_selfcheck_tests():
                 "rejected", "rejected"))
     res.append(("gate_check R18-3: a proof with its marker but nonzero exit is REJECTED for the exit code",
                 _rej(gc.require_marker(ok_proof, MARK, forbidden=FORBID,
-                                       exit_code=1), "process exit code"),
+                                       exit_code=1, allowed_suffixes=SUFFIX),
+                     "process exit code"),
                 "rejected", "rejected"))
     res.append(("gate_check R18-3: a proof missing its success marker is REJECTED for the absent marker",
                 _rej(gc.require_marker("nothing ran\n", MARK, forbidden=FORBID,
@@ -5686,8 +5710,8 @@ def gate_selfcheck_tests():
     res.append(("gate_check R29-2: a could-not-enumerate cache (enumerated:false) is REJECTED for R29-2",
                 _ctl_cache({"enumerated": False, "total_bytes": None, "items": []},
                            "R29-2"), "rejected", "rejected"))
-    res.append(("gate_check R29-2: a legacy unverified zero cache is REJECTED for R29-2",
-                _ctl_cache({"total_bytes": 0, "items": []}, "R29-2"),
+    res.append(("gate_check R29-2: a failed enumeration dressed as a zero (enumerated:false, total:0) is REJECTED for R29-2",
+                _ctl_cache({"enumerated": False, "total_bytes": 0}, "R29-2"),
                 "rejected", "rejected"))
 
     # ---- R30-1: a SUCCESSFUL enumeration whose per-cache SIZE could not be
@@ -6516,12 +6540,21 @@ def gate_selfcheck_tests():
                      lambda st: st["invoked"].__setitem__(0, 1),
                      {"invoked[0]"}, "R41-1"), "rejected", "rejected"))
     # Defensive: a BOOL key in the returned-findings evidence (int(True) == 1) is
-    # rejected, never silently coerced to id 1 (caught by the R42-2 canonical id-key
-    # gate). CONTROLLED: the honest int key 1 is replaced by the bool key True.
+    # rejected by the R42-2 canonical id-key gate, never silently coerced to id 1.
+    # This is a DIRECT validator unit-test (the documented _rej category), NOT a
+    # controlled _ctl negative: the mutation (dict key 1 -> True) is INVISIBLE to the
+    # single-cause structural diff, because a Python dict cannot distinguish 1 from
+    # True (``{1: x} == {True: x}`` and they share a hash), so _diff_paths sees no
+    # change — yet valid_cli_scan's ``.items()`` iteration sees the bool key and
+    # rejects it. A mutation with no observable single-cause diff has no honest _ctl
+    # representation, so it stays a direct validator unit-test on crafted input.
+    _r42k_ev = {(True if i == 1 else i):
+                ([["WARNING", None, "x", None]] if i in {1, 7, 8} else [])
+                for i in full27}            # honest key 1 replaced by the bool True
     res.append(("gate_check R41-1/R42-2: a boolean findings-evidence key is REJECTED, not coerced to id 1",
-                _ctl(lambda st: st["ev"].__setitem__(True, st["ev"].pop(1)),
-                     lambda st: st["ev"].__setitem__(1, st["ev"].pop(True)),
-                     {"ev.1", "ev.True"}, "R42-2"), "rejected", "rejected"))
+                _rej(gc.valid_cli_scan(2, _rep_find({1, 7, 8}), list(full27), _r42k_ev,
+                                       full27, allowed_codes=(0, 1, 2)), "R42-2"),
+                "rejected", "rejected"))
 
     # ======================== R42 regressions ============================
     # R42-1: findings comparison is EXACT (type/null-preserving). The earlier
@@ -6817,18 +6850,19 @@ def gate_selfcheck_tests():
     # "passed=954 failed=0" used to certify (only the sentinel was trusted).
     _R45_SENT = ("SUITE_DONE version=5.2.3 passed=954 failed=0 total=954 "
                  "expected=954 consistent=yes ok=yes\n")
-    _r45_contra = "953 passed, 1 failed, 954 total\n" + _R45_SENT
+    _r45_contra = "Blender 5.2.3 LTS  |  953 passed, 1 failed, 954 total\n" + _R45_SENT
     res.append(("gate_check R45-1: a log whose summary (1 failed) disagrees with a forged sentinel (0 failed) is REJECTED",
                 _rej(gc.evaluate_log(_r45_contra, exit_code=0, min_total=954,
                                      expected_version="5.2.3"),
                      "summary line reports 1 failed", "disagrees with"),
                 "rejected", "rejected"))
-    _r45_cnt = "900 passed, 0 failed, 954 total\n" + _R45_SENT  # summary total/passed differ
+    _r45_cnt = ("Blender 5.2.3 LTS  |  900 passed, 0 failed, 954 total\n"
+                + _R45_SENT)  # summary total/passed differ
     res.append(("gate_check R45-1: a log whose summary counts disagree with the sentinel is REJECTED",
                 _rej(gc.evaluate_log(_r45_cnt, exit_code=0, min_total=954,
                                      expected_version="5.2.3"), "disagrees with"),
                 "rejected", "rejected"))
-    _r45_good = "954 passed, 0 failed, 954 total\n" + _R45_SENT
+    _r45_good = "Blender 5.2.3 LTS  |  954 passed, 0 failed, 954 total\n" + _R45_SENT
     res.append(("gate_check R45-1: an honest log whose summary AGREES with the sentinel is ACCEPTED",
                 gc.evaluate_log(_r45_good, exit_code=0, min_total=954,
                                 expected_version="5.2.3").ok is True,
@@ -6847,9 +6881,10 @@ def gate_selfcheck_tests():
                 _rej(gc.require_marker("result was ALL CHECKS PASSED somewhere\n",
                                        _R45_MARK, exit_code=0),
                      "required completion marker absent"), "rejected", "rejected"))
-    res.append(("gate_check R45-2: the genuine marker as a line PREFIX (with a trailing suffix) is ACCEPTED",
+    res.append(("gate_check R45-2: the genuine marker as a COMPLETE line with a permitted suffix is ACCEPTED",
                 gc.require_marker("=== batch ===\n%s (real subprocesses)\n" % _R45_MARK,
-                                  _R45_MARK, exit_code=0).ok is True,
+                                  _R45_MARK, exit_code=0,
+                                  allowed_suffixes=[" (real subprocesses)"]).ok is True,
                 "accepted", "accepted"))
 
     # R45-3: JSON decoding must reject DUPLICATE keys (ordinary json.loads silently
@@ -6886,6 +6921,90 @@ def gate_selfcheck_tests():
     res.append(("gate_check R45-4: _ctl FLAGS a two-leaf mutation that declares only one path (exact single-cause, not subtree)",
                 _r45_underdeclared is False,
                 "flagged", "flagged"))
+
+    # ======================== R46 regressions ============================
+    # R46-1: require_marker must accept a COMPLETE line record (exact marker, or the
+    # marker plus an explicitly permitted suffix), not any line that merely STARTS
+    # with the marker. A line that begins with the marker but carries a
+    # CONTRADICTORY, unpermitted suffix ("... is FALSE") is rejected; the genuine
+    # marker with its permitted suffix is accepted.
+    _R46_MARK = "REAL BATCH PROOF: ALL CHECKS PASSED"
+    res.append(("gate_check R46-1: a line starting with the marker but a CONTRADICTORY suffix ('is FALSE') is REJECTED",
+                _rej(gc.require_marker("%s is FALSE\n" % _R46_MARK, _R46_MARK, exit_code=0),
+                     "required completion marker absent"), "rejected", "rejected"))
+    res.append(("gate_check R46-1: a marker line with an UNPERMITTED suffix is REJECTED (only declared suffixes allowed)",
+                _rej(gc.require_marker("%s right now\n" % _R46_MARK, _R46_MARK, exit_code=0,
+                                       allowed_suffixes=[" (real subprocesses)"]),
+                     "required completion marker absent"), "rejected", "rejected"))
+    res.append(("gate_check R46-1: the exact marker (no suffix) as a COMPLETE line is ACCEPTED",
+                gc.require_marker("%s\n" % _R46_MARK, _R46_MARK, exit_code=0).ok is True,
+                "accepted", "accepted"))
+
+    # R46-2: evaluate_log must require UNIQUELY-IDENTIFIED, line-anchored completion
+    # records. A sentinel prefixed with "INVALID_" no longer matches (the line does
+    # not START with the keyword); a summary narrated as "Expected result: ..." is not
+    # a recognized summary record, so the log is rejected for a missing summary.
+    _R46_SENT = ("INVALID_SUITE_DONE version=5.2.3 passed=964 failed=0 total=964 "
+                 "expected=964 consistent=yes ok=yes\n"
+                 "Expected result: 964 passed, 0 failed, 964 total\n")
+    res.append(("gate_check R46-2: an INVALID_-prefixed sentinel + narrated summary is REJECTED (no recognized records)",
+                _rej(gc.evaluate_log(_R46_SENT, exit_code=0, min_total=700,
+                                     expected_version="5.2.3"),
+                     "no SUITE_DONE completion sentinel"), "rejected", "rejected"))
+    _R46_NARR = ("Expected result: 954 passed, 0 failed, 954 total\n"
+                 "SUITE_DONE version=5.2.3 passed=954 failed=0 total=954 "
+                 "expected=954 consistent=yes ok=yes\n")
+    res.append(("gate_check R46-2: a summary narrated as 'Expected result: ...' is NOT a recognized record (REJECTED)",
+                _rej(gc.evaluate_log(_R46_NARR, exit_code=0, min_total=700,
+                                     expected_version="5.2.3"),
+                     "no 'N passed, M failed, T total' summary line"),
+                "rejected", "rejected"))
+
+    # R46-3: strict decoding rejects the nonstandard JSON constants NaN / Infinity /
+    # -Infinity at any nesting level — a certified report/evidence must be finite JSON.
+    for _nf in ("NaN", "Infinity", "-Infinity"):
+        _rej_ok = False
+        try:
+            gc._loads_strict('{"a": {"b": %s}}' % _nf)
+        except Exception as _e:
+            _rej_ok = "non-finite" in str(_e)
+        res.append(("gate_check R46-3: _loads_strict rejects nested %s" % _nf,
+                    _rej_ok, "rejected", "rejected"))
+    _r46_inf = _rep_find({1, 7, 8}).replace('"schema": 1,', '"schema": 1, "j": Infinity,', 1)
+    res.append(("gate_check R46-3: valid_cli_report rejects a report carrying Infinity",
+                _rej(gc.valid_cli_report(2, _r46_inf, allowed_codes=(0, 1, 2)),
+                     "non-finite"), "rejected", "rejected"))
+
+    # R46-4: a controlled negative must revert the ACTUAL mutated state and restore it
+    # EXACTLY. A mutation of two declared leaves whose revert undoes only ONE leaves a
+    # residual change, so _ctl FLAGS it (reversion is not exact restoration).
+    _r46_partial = _ctl(
+        lambda st: (st["report"].__setitem__("schema", True),
+                    st["report"]["checks"][0].__setitem__("status", "PASS")),
+        lambda st: st["report"].__setitem__("schema", 1),   # checks[0].status NOT reverted
+        {"report.schema", "report.checks[0].status"}, "R40-1")
+    res.append(("gate_check R46-4: _ctl FLAGS a mutation whose revert does not EXACTLY restore the baseline",
+                _r46_partial is False, "flagged", "flagged"))
+
+    # R46-5: valid_invocations validates the RAW invocation container BEFORE
+    # extraction — a non-list (object/None) is rejected, never coerced to keys/chars
+    # or crashed on.
+    res.append(("gate_check R46-5: valid_invocations REJECTS a non-list (object) invocation container",
+                _rej(gc.valid_invocations({"1": 1, "2": 1}, full27), "R46-5"),
+                "rejected", "rejected"))
+    res.append(("gate_check R46-5: valid_invocations REJECTS a null invocation container without crashing",
+                _rej(gc.valid_invocations(None, full27), "R46-5"),
+                "rejected", "rejected"))
+
+    # R46-6: a controlled mutation must be NONEMPTY and EXACTLY the declared leaves.
+    # A no-op mutation (declares a path but changes nothing) is FLAGGED by _ctl, and a
+    # cache override that merges back to the honest baseline (no change) is FLAGGED by
+    # _ctl_cache — an empty "tamper" can never vacuously pass.
+    res.append(("gate_check R46-6: _ctl FLAGS a no-op mutation that declares a path but changes nothing",
+                _ctl(lambda st: None, lambda st: None, {"report.schema"}, "R40-1") is False,
+                "flagged", "flagged"))
+    res.append(("gate_check R46-6: _ctl_cache FLAGS a cache override that merges back to the honest baseline (no change)",
+                _ctl_cache({"total_bytes": 0}, "R29-2") is False, "flagged", "flagged"))
     return res
 
 
@@ -6926,9 +7045,9 @@ EXPECTED_GROUP_COUNTS = {
     "hash_edge2_tests": 30,
     "hash_fluid_tests": 93,
     "hash_gn_tests": 75,
-    "gate_selfcheck_tests": 219,
+    "gate_selfcheck_tests": 233,
     "couldnt_verify_tests": 7,
-}  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 964
+}  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 978
 
 
 def main():

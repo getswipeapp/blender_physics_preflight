@@ -107,7 +107,7 @@ jobs:
           # its verdict while Blender still exits 0, so the exit code alone is not
           # trustworthy. Require the exact end-of-run success marker, forbid the
           # FAILED marker, reject crash signatures, and require a zero exit.
-          python tests/gate_check.py "real_batch_win_5.2.3.log" --exit-code $code --marker "REAL BATCH PROOF: ALL CHECKS PASSED" --forbid "REAL BATCH PROOF: FAILED"
+          python tests/gate_check.py "real_batch_win_5.2.3.log" --exit-code $code --marker "REAL BATCH PROOF: ALL CHECKS PASSED" --allow-suffix " (real subprocesses)" --forbid "REAL BATCH PROOF: FAILED"
           if ($LASTEXITCODE -ne 0) {
             Write-Host "Real-batch gate REJECTED the Windows multi-process proof"; exit 1
           }

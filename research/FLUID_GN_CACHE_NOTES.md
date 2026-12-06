@@ -1985,6 +1985,91 @@ restored. No merge, publication, or spending.
 
 
 ================================================================================
+ROUND 46 — EXACT MARKER RECORD; ANCHORED UNIQUE SENTINEL/SUMMARY; NON-FINITE JSON; EXACT-RESTORATION REVERSION; RAW-CONTAINER VALIDATION; MINIMAL-MERGE CACHE TAMPERS
+================================================================================
+
+FROZEN CANDIDATE 3c36a13 (R45) = FAIL on independent review. SIX source-level
+blockers, all reproduced on real Blender 5.2.3 before fixing; honest reports still
+certify (full suite 978/0 ×4, acceptance 112/112). The two-review closure clock
+RESETS to zero (new frozen candidate required).
+
+R46-1 — require_marker accepted contradictory suffixes.
+  BLOCKER: R45-2's line-PREFIX rule let a line that STARTS with the marker but
+    negates it pass. REPRO: require_marker("ALL CHECKS PASSED is FALSE", marker=
+    "ALL CHECKS PASSED", exit_code=0) -> ok=True.
+  FIX: a matching line, stripped, must EQUAL the marker exactly OR equal the marker
+    plus one EXPLICITLY-PERMITTED suffix (new allowed_suffixes= param; the real batch
+    proof permits " (real subprocesses)", wired through the gate CLI as
+    --allow-suffix). Arbitrary trailing text is no longer a match.
+
+R46-2 — evaluate_log used unanchored sentinel/summary searches.
+  BLOCKER: prefixing the sentinel with "INVALID_" and the summary with "Expected
+    result: " still matched the embedded substrings and certified a log a human
+    reads as explicitly invalid. REPRO: "INVALID_SUITE_DONE version=5.2.3 passed=964
+    ... \nExpected result: 964 passed, 0 failed, 964 total" -> ok=True.
+  FIX: the sentinel regex is LINE-ANCHORED (^[ \t]*KEYWORD, MULTILINE) so a leading
+    token like INVALID_ means the line no longer starts with the keyword. The summary
+    is now a UNIQUELY-IDENTIFIED, line- AND end-anchored record requiring one of the
+    two genuine lead-ins ("Blender <ver>  |  " or "Windows functional acceptance: ")
+    immediately before the count, with nothing trailing; a narrated prefix no longer
+    carries a count through. (Trailing class includes \r for Windows CRLF logs.)
+
+R46-3 — _loads_strict accepted NaN / Infinity / -Infinity.
+  BLOCKER: duplicate keys were rejected (R45-3) but Python json STILL accepts the
+    nonstandard constants, so "total_bytes": NaN decoded to a non-finite float.
+    REPRO: _loads_strict('{"a": {"b": NaN}}') -> {'a': {'b': nan}}.
+  FIX: parse_constant hook rejects NaN/Infinity/-Infinity at EVERY nesting level, in
+    both report and evidence/sidecar decoding (win_acceptance .inv read now uses
+    _loads_strict too).
+
+R46-4 — controlled helpers re-ran mutate on a FRESH baseline before reverting.
+  BLOCKER: win_acceptance _ctl_report_outcome / _ctl_diff_outcome mutated a second
+    fresh copy then reverted THAT, rather than reverting the actual rejected state —
+    a stateful mutation could behave differently on the second call, and a reversion
+    that merely RE-CERTIFIES (without exactly restoring) passed.
+  FIX: mutate ONCE, certify the rejection on that state, revert THAT SAME state, and
+    require EXACT restoration (type-sensitive diff back to the pre-mutation baseline
+    is empty) in addition to re-certification. Self-test proves a revert that
+    re-certifies but leaves a residual (gate-ignored) key is FLAGGED. (The in-suite
+    _ctl already reverted the actual state; it gained the exact-restoration check.)
+
+R46-5 — win_acceptance._evidence coerced invoked through list().
+  BLOCKER: list((inv).get("invoked", [])) silently turned a tampered dict into its
+    keys, a string into its characters, and raised on null — the raw container was
+    never validated.
+  FIX: _evidence passes the raw invoked/findings/meta/provenance/cache through; the
+    gate's valid_invocations now REJECTS a non-list invocation container (R46-5) and
+    fails closed (every expected id "never invoked") instead of coercing or crashing.
+
+R46-6 — _ctl_report_outcome permitted an empty changed set; cache-block replacements
+        were treated as inherently single-cause.
+  BLOCKER: changed <= allowed is True for an empty (no-op) mutation; and the cache
+    tampers REPLACED the whole block, so every incidental diff from honest was swept
+    into the auto-derived "declared" — any replacement passed as single-cause even if
+    broken several ways at once.
+  FIX: every controlled helper (_ctl, _ctl_cache, _ctl_report_outcome,
+    _ctl_diff_outcome) now requires the touched leaf set to be NONEMPTY and EXACTLY
+    the independently-declared leaves. All cache tampers (in-suite _ctl_cache, and
+    win_acceptance _report_cache_block_tamper / _cache_contra_tamper) apply a MINIMAL
+    MERGE of the override onto the honest block, so ONLY the named leaf(s) change and
+    the mutation is genuinely single-cause (verified: each report-only cache tamper
+    now changes exactly one leaf, e.g. report.cache_disk_usage.enumerated).
+
+REGRESSIONS: +14 in-suite gate_selfcheck (219->233; suite 964->978) and +4
+win_acceptance acceptance self-tests (108->112), each discriminating the exact
+blocker. One in-suite bool-findings-KEY negative reverted from _ctl to a DIRECT
+validator unit-test (documented _rej category): its mutation (dict key 1 -> True) is
+invisible to the structural single-cause diff because Python cannot distinguish 1
+from True as dict keys, so it has no honest controlled representation.
+
+VERIFICATION: all six blockers reproduced against the real gate module BEFORE the
+fix and closed after; honest logs/reports still certify. Local Blender 5.2.3: full
+suite 978/0 (SUITE_DONE ok=yes), isolated acceptance 112/112 (ACCEPT_DONE ok=yes, all
+R46 self-tests PASS). Four-version Windows CI content verified separately. No merge,
+publication, or spending.
+
+
+================================================================================
 ROUND 45 — SUMMARY↔SENTINEL AGREEMENT; EXACT MARKER; DUPLICATE-KEY REJECTION; EXACT-PATH + GENUINE-REVERSION HELPERS; COMPLETE run_tests MIGRATION
 ================================================================================
 

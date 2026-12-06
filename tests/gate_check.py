@@ -56,8 +56,25 @@ _SENTINEL_TMPL = (
     r"(?: expected=(?P<expected>\d+))? "
     r"consistent=(?P<consistent>\w+) ok=(?P<ok>\w+)")
 
-SUMMARY_RE = re.compile(r"\b(?P<passed>\d+) passed, (?P<failed>\d+) failed, "
-                        r"(?P<total>\d+) total\b")
+# R46-2: the human-readable "N passed, M failed, T total" summary must be a
+# COMPLETE, UNIQUELY-IDENTIFIED line record, not an arbitrary substring. An
+# unanchored search let a human-invalid line smuggle a genuine-looking count past
+# the cross-check: prefixing the summary with "Expected result: " (a hypothetical,
+# not the real result) still matched. The genuine summary is printed at the START
+# of its own line in exactly one of two recognized forms — the suite's
+# ``Blender <version>  |  N passed, M failed, T total`` or acceptance's
+# ``Windows functional acceptance: N passed, M failed, T total`` — and nothing
+# follows the count on that line. Anchor to the line start AND end (MULTILINE) and
+# require one of those recognized lead-ins, so a leading narration ("Expected
+# result: ...") no longer carries a count through and a trailing clause cannot ride
+# after "total". A certification gate knowing the exact genuine record is the point.
+# NB: the trailing class includes \r so the end-anchor also matches Windows CRLF
+# logs (the CI captures stdout as "...total\r\n"); \r is not \n, so a bare ``$``
+# would otherwise fail to match before the carriage return.
+SUMMARY_RE = re.compile(
+    r"^(?:Blender [^\n|]*\|[ \t]*|Windows functional acceptance:[ \t]*)"
+    r"(?P<passed>\d+) passed, (?P<failed>\d+) failed, (?P<total>\d+) total[ \t\r]*$",
+    re.MULTILINE)
 
 
 def _no_dupe_pairs(pairs):
@@ -74,9 +91,23 @@ def _no_dupe_pairs(pairs):
     return d
 
 
+def _reject_nonfinite(tok):
+    """R46-3: object_hook for json's nonstandard constants. Standard JSON has no
+    NaN / Infinity / -Infinity; Python's json ACCEPTS them by default via
+    ``parse_constant``, so a report or evidence blob carrying ``"total_bytes": NaN``
+    or ``Infinity`` decoded to a float that is not a real count and could slip a
+    byte/count comparison. A certified report/evidence must be standard, finite
+    JSON, so any such token is fatal — at every nesting level, since parse_constant
+    fires wherever the token appears."""
+    raise ValueError("non-finite JSON constant %r is not allowed in a certified "
+                     "report/evidence (NaN/Infinity/-Infinity rejected)" % (tok,))
+
+
 def _loads_strict(text):
-    """json.loads that rejects duplicate keys at every object level (R45-3)."""
-    return json.loads(text, object_pairs_hook=_no_dupe_pairs)
+    """json.loads that rejects duplicate keys at every object level (R45-3) AND the
+    nonstandard constants NaN / Infinity / -Infinity at any nesting level (R46-3)."""
+    return json.loads(text, object_pairs_hook=_no_dupe_pairs,
+                      parse_constant=_reject_nonfinite)
 
 # Fatal crash signatures. Verified absent from clean passing runs on
 # 4.5.9 / 5.0.1 / 5.2.3, so their presence always means a real crash.
@@ -178,7 +209,16 @@ def _same_file(a, b):
 
 
 def _sentinel_re(keyword):
-    return re.compile(_SENTINEL_TMPL % re.escape(keyword))
+    # R46-2: anchor the sentinel to the START of a line (MULTILINE). The genuine
+    # sentinel is printed at the start of its own line; an unanchored search let a
+    # human-invalid line pass by substring — prefixing "INVALID_" onto "SUITE_DONE"
+    # ("INVALID_SUITE_DONE version=...") still matched the embedded "SUITE_DONE ..."
+    # and certified a log a human would read as explicitly invalid. A leading
+    # token such as "INVALID_" means the line no longer STARTS with the keyword, so
+    # it is rejected; the genuine line (keyword at column 0, optional indentation)
+    # still matches.
+    return re.compile(r"^[ \t]*" + _SENTINEL_TMPL % re.escape(keyword),
+                      re.MULTILINE)
 
 
 class Verdict:
@@ -287,13 +327,24 @@ def evaluate_log(text, exit_code=None, min_total=1, expected_version=None,
     return Verdict(len(reasons) == 0, reasons, info)
 
 
-def require_marker(text, marker, forbidden=(), exit_code=None):
+def require_marker(text, marker, forbidden=(), exit_code=None, allowed_suffixes=()):
     """R18-3: fail-closed verdict for a certification step that prints an exact
     end-of-run success marker instead of a sentinel (e.g. the Windows REAL batch
     proof). ``ok`` is True only if the required marker is present AND no crash
     signature or forbidden marker appears AND the exit code (if given) is 0. A
     script that crashes before printing its marker while Blender exits 0 is
-    therefore rejected, not passed on the exit code."""
+    therefore rejected, not passed on the exit code.
+
+    R46-1: the marker must be a COMPLETE line record, not merely a line PREFIX. The
+    R45-2 line-prefix rule still let a CONTRADICTORY suffix smuggle the marker
+    through — a line that READS as a negation but STARTS with the marker, e.g.
+    "ALL CHECKS PASSED is FALSE", satisfied ``startswith`` and certified. A matching
+    line, after stripping surrounding whitespace, must now EQUAL the marker EXACTLY,
+    or equal the marker followed by one of ``allowed_suffixes`` — the explicitly
+    permitted genuine suffixes (the real batch proof prints
+    "...ALL CHECKS PASSED (real subprocesses)", so the caller permits
+    " (real subprocesses)"). Any other trailing text ("... is FALSE") is not an
+    allowed suffix, so the line does not match and the marker is treated as absent."""
     reasons = []
     info = {"marker": marker}
     for sig in CRASH_SIGNATURES:
@@ -302,16 +353,14 @@ def require_marker(text, marker, forbidden=(), exit_code=None):
     for bad in forbidden:
         if bad and bad in text:
             reasons.append("forbidden marker present: %r" % bad)
-    # R45-2: the marker must appear as a LINE PREFIX, not an arbitrary substring.
-    # The genuine proof prints it at the start of a line (optionally followed by a
-    # suffix like " (real subprocesses)"), so a left-stripped line must START WITH
-    # the marker. Plain substring matching let a NEGATION smuggle it through:
-    # "NOT ALL CHECKS PASSED" contains "ALL CHECKS PASSED" and used to satisfy the
-    # marker. A negation does not start the line with the marker, so it is rejected.
-    present = any(line.lstrip().startswith(marker) for line in text.splitlines())
+    # R46-1: accept a line iff it is EXACTLY the marker, or the marker plus one
+    # explicitly-permitted genuine suffix — never the marker plus arbitrary text.
+    accepted = {marker} | {marker + s for s in allowed_suffixes}
+    present = any(line.strip() in accepted for line in text.splitlines())
     if not present:
-        reasons.append("required completion marker absent (as a line prefix): %r"
-                       % marker)
+        reasons.append("required completion marker absent as a COMPLETE line "
+                       "(exact marker, optionally one permitted suffix %r): %r"
+                       % (tuple(allowed_suffixes), marker))
     if exit_code is not None and int(exit_code) != 0:
         reasons.append("process exit code %s != 0" % exit_code)
     return Verdict(len(reasons) == 0, reasons, info)
@@ -488,7 +537,21 @@ def valid_invocations(invoked_ids, expected_ids):
     function is proven to have run, an N/A in the report is unambiguously "ran and
     nothing applicable", which closes the whole missing-execution class."""
     reasons = []
-    invoked = list(invoked_ids)
+    # R46-5: validate the RAW invocation container BEFORE any extraction. The
+    # child's recorded ``invoked`` must be a JSON ARRAY. Coercing it with ``list(...)``
+    # silently turned a tampered dict into its KEYS, a string into its CHARACTERS, and
+    # crashed on null — so a malformed invocation container could mask the genuine
+    # evidence (or abort the gate) instead of being rejected. A non-list is fatal and
+    # treated as empty, so the proof then fails closed on every expected id "never
+    # invoked".
+    if not isinstance(invoked_ids, list):
+        reasons.append("invocation evidence is not a JSON array (got %s); the child's "
+                       "recorded invocations must be a list, never a coercible "
+                       "object/string/null (R46-5)"
+                       % (type(invoked_ids).__name__,))
+        invoked = []
+    else:
+        invoked = list(invoked_ids)
     # R41-1: an invoked id is a check IDENTIFIER and must be a REAL int — never a
     # bool and never a float/string. ``True == 1`` and ``hash(True) == hash(1)``, so
     # a recorded ``true`` would be counted as id 1 below (``counts.get(1)`` finds the
@@ -1414,13 +1477,18 @@ def _main(argv):
     ap.add_argument("--forbid", action="append", default=[],
                     help="a marker whose presence is a failure (repeatable); "
                          "marker mode only")
+    ap.add_argument("--allow-suffix", action="append", default=[],
+                    dest="allow_suffix",
+                    help="an explicitly-permitted genuine suffix after the marker on "
+                         "its line (repeatable); marker mode only (R46-1)")
     a = ap.parse_args(argv)
     with open(a.logfile, "r", errors="replace") as fh:
         text = fh.read()
 
     if a.marker is not None:
         v = require_marker(text, a.marker, forbidden=a.forbid,
-                           exit_code=a.exit_code)
+                           exit_code=a.exit_code,
+                           allowed_suffixes=a.allow_suffix)
         if v.ok:
             print("GATE PASS (marker): %r present, no crash/forbidden markers"
                   % a.marker)
