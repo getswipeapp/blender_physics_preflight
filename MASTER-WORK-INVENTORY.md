@@ -3,6 +3,16 @@
 > **DRAFT for independent review. Nothing here authorizes a merge, publication, or
 > spend.** Planning/reconciliation document, not a release.
 >
+> **Certification status (rev 4, 2026-12-05):** the R44 candidate `98fb2e1` was
+> FAILED by independent review (5 blockers). All five are fixed and verified in
+> round **R45** (new frozen candidate **`3c36a13`**): summary↔sentinel agreement,
+> exact line-prefix marker, duplicate-JSON-key rejection, exact-path + genuine-
+> reversion controlled helpers, and the COMPLETE run_tests controlled-negative
+> migration. Suite 964/0 and acceptance 108/108 verified on all four Blender
+> versions in Windows CI (run 47586850642, log-content checked). **The two-review
+> closure clock is RESET to 0 on `3c36a13`** — zero independent PASS so far;
+> certification remains "hardened, not yet closed."
+>
 > **Created:** 2026-12-05, after certification round R44 (`98fb2e1`). **Revised:**
 > 2026-12-05 (rev 3) incorporating the second independent inventory review
 > ("PASS WITH REQUIRED CORRECTIONS"): restored stable RPF IDs (new work appended,
@@ -80,11 +90,11 @@ and under-weighted the expanded scope; this revision corrects both — see §8.)
 |---|---|---|---|---|---|---|---|
 | CERT-01 | Fail-closed gate verdict (never trusts exit code; rejects crashed/short/inconsistent runs) | DONE | P0 | — | Gate rejects every crafted bad log, 4 versions | `gate_check.py`, `gate_selfcheck_tests` n=209 | — |
 | CERT-02 | CLI-child certification (report + same-child invocation/findings/provenance/cache evidence) | DONE | P0 | CERT-01 | Honest scan certifies; every tamper rejected for its rule | `win_acceptance.py` 105/105 | — |
-| CERT-03 | Type/coercion, evidence-impersonation, cache-honesty, finding-schema, container-type closures (R39–R44) | DONE | P0 | CERT-02 | Each closed + discriminating regression on real Blender | `FLUID_GN_CACHE_NOTES.md` R39–R44 | — |
-| CERT-04 | Controlled negative-test methodology (single-cause path-diff + revert) across BOTH test layers | PARTIAL | P0 | CERT-02 | win_acceptance 100% controlled; `run_tests` in-suite report/cache `_rej` negatives migrated too | R44 §R44-1 boundary note | 1–2 |
-| CERT-05 | Four-version Windows CI, log-content verified | DONE | P0 | CERT-01 | 4× SUITE_DONE ok=yes + ACCEPT_DONE verified in artifacts | CI run 47380554558 | — |
-| CERT-06 | **Finite cert-hardening completion criterion** (§2.2) | OUTSTANDING | P0 | CERT-04 | Criterion written, agreed, met on a **frozen candidate** | — | 0.5 |
-| CERT-07 | **Bounded** threat-model matrix: each enumerated false-verdict class → a controlled **INVALID**-mutation regression; out-of-scope classes stated | PARTIAL | P1 | CERT-03 | A bounded matrix (enumerated in-scope classes + explicit out-of-scope) proving no single-field **invalid** mutation of an honest report certifies | per-round notes | 1 |
+| CERT-03 | Type/coercion, evidence-impersonation, cache-honesty, finding-schema, container-type, log-summary/marker/duplicate-key closures (R39–R45) | DONE | P0 | CERT-02 | Each closed + discriminating regression on real Blender | `FLUID_GN_CACHE_NOTES.md` R39–R45 | — |
+| CERT-04 | Controlled negative-test methodology (EXACT-path single-cause + genuine reversion) across BOTH test layers | DONE | P0 | CERT-02 | win_acceptance 100% controlled; **every in-suite certification tamper negative (R24–R44) migrated to `_ctl`/`_ctl_cache` (R45-5)**; only direct validator unit-tests remain `_rej` by category | R45 notes; suite 964/0 | — |
+| CERT-05 | Four-version Windows CI, log-content verified | DONE | P0 | CERT-01 | 4× SUITE_DONE ok=yes + ACCEPT_DONE verified in artifacts | CI run 47586850642 (R45) | — |
+| CERT-06 | **Finite cert-hardening completion criterion** (§2.2) | OUTSTANDING | P0 | CERT-04 | Criterion written, agreed, met on a **frozen candidate** (`3c36a13`; 0/2 PASS) | — | 0.5 |
+| CERT-07 | **Bounded** threat-model matrix: each enumerated false-verdict class → a controlled **INVALID**-mutation regression; out-of-scope classes stated | PARTIAL | P1 | CERT-03 | A bounded matrix (enumerated in-scope classes + explicit out-of-scope) proving no single-field **invalid** mutation of an honest report certifies | per-round notes (§2.3) | 1 |
 
 ### 2.2 Finite certification-hardening completion criterion (revised, rev 3)
 
@@ -113,6 +123,39 @@ commit** (a specific SHA, not a moving branch):
    the affected certification; the frozen-candidate clock resets for the touched area.
 
 Until §2.2 is agreed and met, certification is "hardened, not yet closed."
+
+### 2.3 Bounded threat model (enumerated in-scope classes)
+
+Each class below has at least one controlled discriminating regression that fails on
+the unfixed code and passes on the fixed code, on real Blender. This list is the
+**bound** — classes outside it are explicitly out of scope (below).
+
+**In scope (closed, with regressions):**
+1. Exit-code trust (a child/suite that exits 0 after a crash) — R17/R20/R21.
+2. Completion-sentinel absence / inconsistency / self-reported not-ok — R17–R19.
+3. **Summary-line vs sentinel disagreement, or a recorded failure in the summary — R45-1.**
+4. **Completion-marker satisfied by a substring/negation (not a line prefix) — R45-2.**
+5. Crash/measurement-mode signatures in the log — R17/R19.
+6. Report validity: parseable, dict, tool marker, exactly 27 checks, summary present,
+   no internal-error marker, **no duplicate JSON keys — R45-3.**
+7. Executed-check proof (all-N/A, forged summary, required-id subset) — R21/R22.
+8. Invocation evidence: every registered check invoked; ids are real ints (no
+   bool/float/string impersonation) — R40/R41.
+9. Findings match (exact, type/null-preserving; schema/shape; container type) — R24–R26,
+   R42-1, R43-1, R44-4.
+10. Evidence/meta id-key canonicality and exact registry key-set — R42-2, R43-2.
+11. Metadata/display truthfulness and string types — R27-1, R44-5.
+12. Provenance presence + file identity (not basename; missing-file unestablishable) — R28/R29/R30-2.
+13. Cache honesty: verified-vs-unmeasured, false-zero, contradictions, error-key
+    presence, malformed items, anchor to recorded evidence — R29-2/R30/R31/R32/R36/R37/R42-3/R43-3.
+14. Test-methodology soundness: controlled negatives are single-cause (EXACT declared
+    leaf paths) with a genuine reversion — R42-4, R43-4, **R45-4.**
+
+**Out of scope (stated, not claimed closed):** a compromised build toolchain or
+tampered installed add-on bytes; a malicious Blender binary; collusion that rewrites
+BOTH the gate and the evidence in the same commit (mitigated only by independent
+review, not by the gate); OS/filesystem lies about file identity beyond `_same_file`;
+GPU/driver-level nondeterminism in real bakes.
 
 ---
 
