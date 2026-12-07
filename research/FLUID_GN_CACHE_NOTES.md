@@ -1985,6 +1985,159 @@ restored. No merge, publication, or spending.
 
 
 ================================================================================
+ROUND 49 — CONSOLIDATED VALIDATION: ONE RECORD CLASSIFIER (MALFORMED SUMMARIES FATAL); STRUCTURED VALUE-CARRYING MUTATION DECLARATIONS END-TO-END; ABSENT vs MALFORMED OPTIONAL DECLARATIONS
+================================================================================
+
+FROZEN CANDIDATE 42e46ba (R48) = FAIL on independent review (certification closure
+0/2). THREE required fixes, all reproduced against the real R48 gate module before
+fixing. The reviewer also required the validation architecture to be CONSOLIDATED
+rather than patched again; R49 does that. The two-review closure clock RESETS to zero
+on the R49 candidate. Reviewer, not approver. No merge, publication, or spending.
+
+ARCHITECTURE (the consolidation). Rules that had grown one patch per round now sit
+behind three single mechanisms, each used by every caller:
+  (A) tests/gate_check.py ``_classify_records`` — ONE line classifier for EVERY
+      completion-record kind (SUITE_DONE/ACCEPT_DONE sentinel AND the "N passed, M
+      failed, T total" summary): a line is a STRICT record, or — if it matches that
+      kind's "opener" patterns, i.e. it presents itself as that record — a MALFORMED
+      record, which is fatal; all other lines are ignored. R48-2 had built this for the
+      sentinel only.
+  (B) tests/gate_check.py ``ABSENT`` + ``_exit_decl`` / ``_container_decl`` — ONE
+      optional-declaration classifier. Every optional input (process exit code for
+      evaluate_log/require_marker, child-written declared exit code, and
+      valid_cli_scan's report_meta / provenance / cache_evidence / evidence_schema, plus
+      the required returned_findings container) is either ABSENT (not supplied — the
+      default sentinel) or SUPPLIED, and a supplied value — an explicit None included —
+      must be well-formed. No code path reads None as "absent" any more.
+  (C) tests/mutation_decl.py — ONE structured mutation-declaration module shared by
+      BOTH test layers (tests/run_tests.py and certification/ci/win_acceptance.py). It
+      replaces the two duplicated _diff_paths/_render/_single implementations.
+
+R49-1 — MALFORMED / CONTRADICTORY SUMMARY RECORDS BESIDE HONEST ONES WERE INVISIBLE.
+  BLOCKER: SUMMARY_RE is strict and end-anchored, but evaluate_log only iterated its
+    MATCHES — a line like "Blender 5.2.3 LTS | 953 passed, 1 failed, 954 total INVALID"
+    (or a truncated / indented / foreign-lead-in copy, or a forged acceptance summary
+    with a trailing clause) simply did not match, so it sat beside the honest summary
+    and sentinel unseen. The R48-2 malformed-record rule covered the sentinel only.
+  REPRO (real R48 gate, 42e46ba): honest suite log + each of the above -> ok=True;
+    honest acceptance log + "Windows functional acceptance: 117 passed, 1 failed, 118
+    total -- FORGED" -> ok=True; a duplicated summary line -> ok=True. BUG-REPRODUCED.
+  FIX: the summary goes through ``_classify_records`` with ``_SUMMARY_OPENERS``: a line
+    presents itself as a summary if it opens with either recognized lead-in (the
+    suite's "Blender <ver> ... |", acceptance's "Windows functional acceptance:") OR
+    carries the count shape "N passed, M failed, T total" anywhere (case-insensitive).
+    Any such line that is not a strict record is a malformed summary and rejects the
+    log (R49-1); the summary must also be UNIQUE. Blender's real banner ("Blender 5.2.3
+    LTS (hash ...)", no "|") and acceptance's header ("Windows functional acceptance —
+    Blender ...", no ":") are not openers, so honest logs still certify — verified on
+    the real suite and acceptance logs, locally and on all four CI versions.
+    HARDENING (found in builder self-review, same class): the classifier splits on
+    EVERY Python line boundary (``str.splitlines`` — \n, CRLF, lone \r, \v, \f,
+    \x1c-\x1e, \x85, \u2028, \u2029), not only \n. Under the R48 MULTILINE regexes a
+    record placed after a vertical tab or a Unicode line separator ("note\u2028SUITE_DONE
+    ... ok=no INVALID") was mid-line, so it was neither a record nor malformed — while
+    many viewers render it as its own line. REPRO: R48 gate -> ok=True; R49 -> rejected.
+    CRLF is one boundary, so Windows logs classify exactly as before.
+  REGRESSIONS (+10 in-suite): four malformed-summary variants beside an honest log
+    REJECTED; forged acceptance summary REJECTED; duplicate summary REJECTED; a
+    contradictory sentinel after \u2028 REJECTED; a contradictory summary after \v
+    REJECTED; honest log with real banner+header ACCEPTED; honest acceptance log
+    ACCEPTED.
+
+R49-2 — DECLARATIONS WERE RENDERED STRINGS AND NAMED PATHS ONLY, NEVER VALUES.
+  BLOCKER: R48-3 made the DIFF structured but kept the DECLARATION as dotted strings
+    compared after rendering (with a collision guard), and a declaration named only
+    PATHS. For a container ADDITION or REPLACEMENT the diff reports the container's own
+    path, so whatever the mutation put INSIDE it was compared against nothing: an
+    appended cache item {"object":..,"system":..,"bytes":null,"SMUGGLED":true} declared
+    as items[len]+items[1] passed single-cause, the smuggled field riding under the
+    declared path.
+  REPRO: the in-suite and installed checks below compute the changed-path set of that
+    tamper and show it EQUALS the declared path set (``paths_equal=True`` in the
+    acceptance log) — i.e. a paths-only check accepts it. BUG-REPRODUCED.
+  FIX (tests/mutation_decl.py, used by both layers): paths are STRUCTURED TUPLES built
+    only by constructors (P/K/I/LEN); a string, a bare int or a bool segment is REFUSED
+    (TypeError) — there is no string parser, so rendered text can never be compared. A
+    ``Mutation`` maps each structured path to an INDEPENDENTLY STATED post-mutation
+    value (GONE = removed). ``verify(before, after, decl)`` requires the type-sensitive
+    diff to be nonempty, to EQUAL the declared path set, AND the value at every declared
+    path to be TYPE-EXACTLY the declared value — so the full content of an added or
+    replaced container is compared. ``render`` is diagnostics-only. Every controlled
+    negative in both layers (77 in-suite sites, 44 installed sites) was migrated to
+    value-carrying declarations; the cache helpers became ``_cl/_clr/_cle`` (in-suite)
+    and ``_rcl/_ccl`` (installed) taking ``name=value`` leaves expanded against the
+    honest block (``md.expand``), so an items list declares its LEN and every
+    changed/added/removed element with its full content.
+  REGRESSIONS (+8 in-suite, +3 installed): smuggled field in an ADDED item FLAGGED (path
+    set matched, value did not) with its clean twin as positive control (both layers);
+    a container REPLACEMENT carrying an extra element FLAGGED; a scalar mutated to a
+    value other than declared FLAGGED; declared values are TYPE-exact (int 3 vs 3.0
+    FLAGGED); a string path-set declaration REFUSED (both layers); P() refuses an
+    ambiguous bare-int segment; both layers share one implementation. The R48-3
+    collision-guard tests became structural: declaring only the LEN change for the
+    reviewer's {"items":[1]} -> {"items":[1,2],"items[len]":99} example FLAGS the
+    literal "items[len]" key (both layers).
+
+R49-3 — AN EXPLICITLY SUPPLIED NULL DECLARATION WAS READ AS "ABSENT".
+  BLOCKER: valid_cli_report skipped the declared-exit-code check whenever
+    ``declared_code is None`` — so an explicit null declaration (and, in the installed
+    acceptance, any exit-code sidecar the parent failed to parse, which it converted to
+    None) bypassed the R21-1/R48-4 agreement check. The same None-means-absent
+    convention ran through evaluate_log/require_marker ``exit_code`` (with int()
+    coercion), and valid_cli_scan's optional evidence parameters.
+  REPRO (real R48 gate): valid_cli_report(0, report, declared_code=None) -> ok=True;
+    evaluate_log(honest, exit_code=None) -> ok=True; valid_cli_report("0", report)
+    (string real exit) -> ok=True. BUG-REPRODUCED.
+  FIX: the ``ABSENT`` sentinel is the only "not supplied" value. ``_exit_decl``
+    validates a supplied exit code (explicit None -> R49-3; non-int bool/float/string
+    -> R48-4) with no int() coercion anywhere; the real return code must be a real int.
+    ``_container_decl`` validates each supplied evidence container (null -> R49-3 with
+    the rule's own tag; wrong type -> rejected, never crashed on — a string provenance
+    used to raise AttributeError). win_acceptance passes ABSENT for an envelope field
+    the child did not write and the RAW value otherwise; its new ``_read_declared_code``
+    returns ABSENT for no sidecar, the int only for the exact canonical decimal the
+    honest child writes, and the RAW text for anything else (" 2", "+2", "02", "2.0",
+    "", unreadable) so the gate rejects it.
+  REGRESSIONS (+16 in-suite, +3 installed): null declared code REJECTED, omitted and
+    explicit-ABSENT ACCEPTED; numeric-string declared code and numeric-string real exit
+    REJECTED; evaluate_log exit_code=None and =False REJECTED, omitted ACCEPTED;
+    require_marker exit_code=None REJECTED; valid_cli_scan with explicit null
+    report_meta / provenance / cache_evidence / evidence_schema each REJECTED, all
+    omitted ACCEPTED; null required findings REJECTED; string provenance REJECTED (not
+    crashed). Installed: sidecar reader classification + every garbled form rejected;
+    null vs ABSENT declared code on the genuine report; explicit-null provenance
+    envelope rejected (controlled, single-cause).
+
+DISCRIMINATION: every R49-1/R49-3 probe (incl. the \u2028 sentinel) certifies on the R48 gate module (git show
+42e46ba:tests/gate_check.py) and is rejected by the R49 gate; the honest log and an
+omitted declaration certify on both. R49-2's discriminator is internal to the test:
+the changed-path set equals the declared path set (the R48 criterion) while
+``verify`` fails on the value.
+
+PRESERVED: every earlier safeguard and regression is kept (R17..R48); nothing was
+removed except the rendered-string comparison and its collision guard, which R49-2
+makes unnecessary (structured comparison cannot collapse). The two R48-3 collision-guard
+tests were converted into structural equivalents rather than dropped.
+
+COUNTS: gate_selfcheck 255 -> 289 (R49-1 +10, R49-2 +8, R49-3 +16); suite 1000 ->
+1034; win_acceptance 118 -> 124 (R49-2 +3, R49-3 +3).
+
+VERIFICATION (R49): local Blender 5.2.3 — headless suite 1034/0 (SUITE_DONE ok=yes),
+gate PASS; isolated BLENDER_USER_RESOURCES build+install+acceptance 124/124
+(ACCEPT_DONE ok=yes), gate PASS; real-batch proof marker gate PASS.
+Four-version Windows CI: run 47872982169, headSha 825d756 on the TEMPORARY branch r49-ci
+(code tree byte-identical to this candidate; that branch differs only by a push trigger
+scoped to itself and these doc lines, and is deleted after the run). All four jobs
+success; downloaded artifacts content-verified: 4x SUITE_DONE version=<4.2.9|4.5.9|
+5.0.1|5.2.3> passed=1034 failed=0 total=1034 expected=1034 consistent=yes ok=yes, 34/34
+R49 self-checks PASS per version, 0 FAIL/ERROR lines, 0 tracebacks; ACCEPT_DONE
+version=5.2.3 passed=124 failed=0 total=124 expected=124 ok=yes with all 6 R49 installed
+checks PASS (paths_equal=True flagged=True on the smuggled-item check); real-batch
+marker gate PASS; install FINISHED; every log re-gated locally (CRLF) = GATE PASS.
+Independent review of this candidate required. No merge, publication, or spending.
+
+
+================================================================================
 ROUND 48 — SUMMARY↔SENTINEL RECORD-TYPE; MALFORMED/CONTRADICTORY COMPLETION RECORDS; STRUCTURED TYPED PATH-TUPLE DIFF (+ADDED-ELEMENT); EXACT DECLARED EXIT CODE; CANDIDATE-SELF-DESCRIBING DOCS
 ================================================================================
 

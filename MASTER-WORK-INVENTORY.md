@@ -3,22 +3,27 @@
 > **DRAFT for independent review. Nothing here authorizes a merge, publication, or
 > spend.** Planning/reconciliation document, not a release.
 >
-> **Certification status (rev 7, 2026-12-07):** the R47 candidate `b3f2d54` was
-> FAILED by independent review (5 blockers). All five are fixed and verified in
-> round **R48** (new frozen candidate **the R48 tip of this branch** (exact SHA in the commit message and the review handoff)): each completion sentinel
-> requires its OWN summary record type (an acceptance-form summary can no longer
-> stand in for a SUITE_DONE run and bypass the version check); a line that opens with
-> the sentinel keyword but is not a complete record is a malformed/contradictory
-> completion record and is FATAL (not merely unmatched); `_diff_paths` uses STRUCTURED
-> TYPED PATH TUPLES so two structurally-distinct changes can never collapse onto one
-> path, and added/removed array elements are compared individually (not merely by
-> length); the child-written declared exit code must be an EXACT integer (no `int()`
-> coercion of `2.9`); and the frozen candidate commit is now SELF-DESCRIBING — code,
-> regressions, and this doc update land in ONE commit, so the reviewed SHA no longer
-> shows stale §2.3. Suite 1000/0 and acceptance 118/118 verified on all four Blender
-> versions in Windows CI (run `47859323179`, log-content checked). **The two-review
-> closure clock is RESET to 0 on the R48 candidate** — zero independent PASS so far;
+> **Certification status (rev 8, 2026-12-07):** the R48 candidate `42e46ba` was
+> FAILED by independent review (closure 0/2, three required fixes). All three are fixed
+> in round **R49**, and — as the review required — by CONSOLIDATING the validation
+> architecture instead of another isolated patch: ONE completion-record classifier for
+> every record kind (a contradictory or malformed SUMMARY beside an honest one is now
+> fatal, as R48-2 made it for the sentinel); ONE structured, VALUE-CARRYING mutation
+> declaration module shared by both test layers (`tests/mutation_decl.py`: paths built
+> only by constructors, string declarations refused, every declared path carries an
+> independently stated value so the full content of an added/replaced container is
+> compared; rendering is diagnostics-only); and ONE optional-declaration classifier
+> (`ABSENT` vs supplied — an explicitly supplied null exit code or evidence container
+> is malformed, never read as absent). The frozen candidate is the single R49 commit on
+> this branch (exact SHA in the review handoff); its code tree is byte-identical to the
+> tree four-version Windows CI ran. Suite 1034/0 and acceptance 124/124 locally and on
+> four-version Windows CI run `47872982169` (log-content verified; CERT-05). **The two-review closure clock is RESET to 0 on the R49 candidate** —
 > certification remains "hardened, not yet closed."
+>
+> *(rev 7, 2026-12-07: R47 candidate `b3f2d54` FAILED (5 blockers), fixed in R48
+> (`42e46ba`): summary↔sentinel record type, malformed sentinel records fatal,
+> structured typed path-tuple diff, exact declared exit code, self-describing
+> candidate commit.)*
 >
 > *(rev 6, 2026-12-06: R46 candidate `020793d` FAILED (6 blockers), fixed in R47
 > (`b3f2d54`): complete end-anchored sentinel, summary↔sentinel version agreement,
@@ -40,8 +45,9 @@
 > scene-bloat scope, scheduled every remaining P0–P2 task, and added per-workstream
 > progress roll-up and explicit acceptance milestones. **rev 4** (R45, `3c36a13`)
 > **rev 5** (2026-12-06, R46, `020793d`), **rev 6** (2026-12-06, R47, `b3f2d54`) and
-> **rev 7** (2026-12-07, R48) record the subsequent certification rounds; the bounded
-> threat model (§2.3) now carries R45/R46/R47/R48 regression tags.
+> **rev 7** (2026-12-07, R48) and **rev 8** (2026-12-07, R49) record the subsequent
+> certification rounds; the bounded threat model (§2.3) now carries R45..R49 regression
+> tags.
 > **Branch:** `failsafe-expanded-hardening` (UNMERGED).
 > **Purpose:** reconcile the ENTIRE Failsafe product against the owner's **expanded,
 > category-leading** directive — **this expanded scope is owner-directed and
@@ -65,7 +71,7 @@
 - **Effort** = rough **ideal engineering-days** (planning figure, not a quote); ranges
   show uncertainty.
 - **Completion %** is computed from the **weighted inventory (§8)**, NOT the test count,
-  and each workstream's % is rolled up from its own tasks (§8.1). The 954-test suite
+  and each workstream's % is rolled up from its own tasks (§8.1). The 1034-test suite
   proves the *implemented* core is sound; it says nothing about *unbuilt* scope.
 
 **Verification discipline (do not weaken):** competitor **prices** were confirmed on
@@ -109,12 +115,12 @@ and under-weighted the expanded scope; this revision corrects both — see §8.)
 
 | ID | Capability | Status | Prio | Deps | Acceptance criteria | Evidence | Effort |
 |---|---|---|---|---|---|---|---|
-| CERT-01 | Fail-closed gate verdict (never trusts exit code; rejects crashed/short/inconsistent runs) | DONE | P0 | — | Gate rejects every crafted bad log, 4 versions | `gate_check.py`, `gate_selfcheck_tests` n=209 | — |
-| CERT-02 | CLI-child certification (report + same-child invocation/findings/provenance/cache evidence) | DONE | P0 | CERT-01 | Honest scan certifies; every tamper rejected for its rule | `win_acceptance.py` 105/105 | — |
-| CERT-03 | Type/coercion, evidence-impersonation, cache-honesty, finding-schema, container-type, log-record (sentinel/summary/marker/version + record-type + malformed-record), duplicate-key, non-finite + overflow, structured path-diff closures (R39–R48) | DONE | P0 | CERT-02 | Each closed + discriminating regression on real Blender | `FLUID_GN_CACHE_NOTES.md` R39–R48 | — |
-| CERT-04 | Controlled negative-test methodology (NONEMPTY EXACT-path single-cause, INDEPENDENTLY declared; genuine exact-restoration reversion; STRUCTURED TYPED PATH-TUPLE diff with injective render + collision guard, added-element compared) across BOTH test layers | DONE | P0 | CERT-02 | win_acceptance 100% controlled; every in-suite certification tamper negative is `_ctl`/`_ctl_cache`; declared leaves stated independently of the override (R47-4); `_diff_paths` returns typed path tuples (no string collapse, added elements inspected — R48-3), type-aware on keys (R47-5); only genuine validator unit-tests + methodology self-tests remain `_rej` | R45–R48 notes; suite 1000/0 | — |
-| CERT-05 | Four-version Windows CI, log-content verified | DONE | P0 | CERT-01 | 4× SUITE_DONE ok=yes + ACCEPT_DONE verified in artifacts | CI run `47859323179` (R48; prior 47745220121 R47) | — |
-| CERT-06 | **Finite cert-hardening completion criterion** (§2.2) | OUTSTANDING | P0 | CERT-04 | Criterion written, agreed, met on a **frozen candidate** (R48 candidate; 0/2 PASS) | — | 0.5 |
+| CERT-01 | Fail-closed gate verdict (never trusts exit code; rejects crashed/short/inconsistent runs) | DONE | P0 | — | Gate rejects every crafted bad log, 4 versions | `gate_check.py`, `gate_selfcheck_tests` n=289 | — |
+| CERT-02 | CLI-child certification (report + same-child invocation/findings/provenance/cache evidence) | DONE | P0 | CERT-01 | Honest scan certifies; every tamper rejected for its rule | `win_acceptance.py` 124/124 | — |
+| CERT-03 | Type/coercion, evidence-impersonation, cache-honesty, finding-schema, container-type, log-record (sentinel/summary/marker/version + record-type + malformed sentinel AND summary records, one classifier), duplicate-key, non-finite + overflow, structured path-diff, absent-vs-malformed optional declarations (R39–R49) | DONE | P0 | CERT-02 | Each closed + discriminating regression on real Blender | `FLUID_GN_CACHE_NOTES.md` R39–R49 | — |
+| CERT-04 | Controlled negative-test methodology (NONEMPTY EXACT-path single-cause, INDEPENDENTLY declared; genuine exact-restoration reversion; STRUCTURED, VALUE-CARRYING declarations end-to-end from ONE shared module) across BOTH test layers | DONE | P0 | CERT-02 | win_acceptance 100% controlled; every in-suite certification tamper negative is `_ctl`/`_ctl_cache`; declared leaves stated independently of the override (R47-4); typed path tuples (R48-3), type-aware keys (R47-5); since R49-2 every declaration is a structured `Mutation` {path-tuple: independently stated value} from `tests/mutation_decl.py` (shared by both layers), string declarations refused, rendering diagnostics-only, and the value at every declared path — incl. the full content of an added/replaced container — is compared type-exactly; only genuine validator unit-tests + methodology self-tests remain `_rej` | R45–R49 notes; suite 1034/0 | — |
+| CERT-05 | Four-version Windows CI, log-content verified | DONE | P0 | CERT-01 | 4× SUITE_DONE ok=yes + ACCEPT_DONE verified in artifacts | CI run `47872982169` (R49; headSha `825d756` on temp branch `r49-ci`, code tree identical to the candidate; prior 47859323179 R48) | — |
+| CERT-06 | **Finite cert-hardening completion criterion** (§2.2) | OUTSTANDING | P0 | CERT-04 | Criterion written, agreed, met on a **frozen candidate** (R49 candidate; 0/2 PASS) | — | 0.5 |
 | CERT-07 | **Bounded** threat-model matrix: each enumerated false-verdict class → a controlled **INVALID**-mutation regression; out-of-scope classes stated | PARTIAL | P1 | CERT-03 | A bounded matrix (enumerated in-scope classes + explicit out-of-scope) proving no single-field **invalid** mutation of an honest report certifies | per-round notes (§2.3) | 1 |
 
 ### 2.2 Finite certification-hardening completion criterion (revised, rev 3)
@@ -154,7 +160,11 @@ the unfixed code and passes on the fixed code, on real Blender. This list is the
 **In scope (closed, with regressions):**
 1. Exit-code trust (a child/suite that exits 0 after a crash) — R17/R20/R21;
    **the child-written declared exit code must be an EXACT integer equal to the real
-   exit — no `int()` coercion of `2.9`/bool/numeric-string — R48-4.**
+   exit — no `int()` coercion of `2.9`/bool/numeric-string — R48-4.** **An optional
+   exit-code declaration is either ABSENT (omitted) or SUPPLIED; an explicitly supplied
+   null — or a garbled sidecar the parent used to turn into null — is MALFORMED and
+   rejected, never read as absent; the real return code is never `int()`-coerced
+   either — R49-3.**
 2. Completion-sentinel absence / inconsistency / self-reported not-ok — R17–R19;
    the sentinel is a COMPLETE end-anchored line, so trailing junk after `ok=yes`
    ("… ok=yes BUT INVALID") is rejected — R47-1; **a line that OPENS with the sentinel
@@ -167,6 +177,12 @@ the unfixed code and passes on the fixed code, on real Blender. This list is the
    the summary's Blender version must AGREE with the sentinel version — R47-2;
    **each sentinel requires its OWN summary record TYPE, so an acceptance-form summary
    cannot stand in for a SUITE_DONE run and thereby skip the version check — R48-1.**
+   **The summary goes through the SAME record classifier as the sentinel: a line that
+   presents itself as a summary (a recognized lead-in, or the count shape anywhere) but
+   is not a complete strict record is MALFORMED and fatal — a contradictory summary can
+   no longer sit unseen beside an honest one — and the summary must be UNIQUE; a "line"
+   is every Python line boundary (\v, \f, \u2028, lone \r …), so a record cannot hide
+   mid-line behind a separator a viewer renders as a line break — R49-1.**
 4. Completion-marker satisfied by a substring/negation — R45-2; **a marker line must be
    a COMPLETE record (exact marker, or marker + an explicitly-permitted suffix), so a
    contradictory suffix like "… is FALSE" is rejected — R46-1.**
@@ -180,6 +196,9 @@ the unfixed code and passes on the fixed code, on real Blender. This list is the
    bool/float/string impersonation) — R40/R41; the raw invocation container must be a
    JSON array, validated not coerced — R46-5. **The evidence ENVELOPE's own schema
    must be the integer 1 (a tampered/absent envelope schema is rejected) — R47-6.**
+   **Every optional evidence container (report_meta, provenance, cache evidence,
+   envelope schema) is ABSENT or SUPPLIED; a supplied null or wrong-typed container is
+   rejected as malformed (never crashed on, never read as absent) — R49-3.**
 9. Findings match (exact, type/null-preserving; schema/shape; container type) — R24–R26,
    R42-1, R43-1, R44-4.
 10. Evidence/meta id-key canonicality and exact registry key-set — R42-2, R43-2.
@@ -196,11 +215,24 @@ the unfixed code and passes on the fixed code, on real Blender. This list is the
     TYPE-AWARE on dict keys so an int/bool key swap is visible — R47-4, R47-5;
     **`_diff_paths` returns STRUCTURED TYPED PATH TUPLES (no two structurally-distinct
     changes collapse onto one path) and inspects ADDED/REMOVED array elements
-    individually, with an injective render + collision guard on the declared comparison
-    — R48-3.**
+    individually — R48-3.** **Declarations are STRUCTURED end-to-end and carry VALUES:
+    one shared module (`tests/mutation_decl.py`) for both layers; paths only from
+    constructors (strings and ambiguous bare-int segments refused); each declared path
+    carries an INDEPENDENTLY stated post-mutation value, compared type-exactly — so a
+    smuggled field inside an ADDED or REPLACED container is caught even when the changed
+    path set matches; rendering is diagnostics-only (the R48-3 collision guard is
+    superseded, not needed) — R49-2.**
 15. Reviewability of the frozen candidate itself: the candidate commit is
     SELF-DESCRIBING — code fixes, regressions, and the inventory/threat-model/notes
     update land in ONE commit, so the reviewed SHA never shows a stale §2.3 — R48-5.
+    Since R49 the feature branch gains exactly ONE candidate commit per round (CI runs
+    from a temporary branch whose code tree is byte-identical to the candidate; no
+    trigger/revert commits on the reviewed branch).
+16. Validation-architecture consolidation (R49): each rule family is enforced by ONE
+    mechanism every caller uses — one completion-record classifier, one optional-
+    declaration classifier, one structured mutation-declaration module — so a fix to a
+    family applies to every record kind / declaration / test layer at once, instead of
+    one patched instance at a time.
 
 **Out of scope (stated, not claimed closed):** a compromised build toolchain or
 tampered installed add-on bytes; a malicious Blender binary; collusion that rewrites
@@ -491,5 +523,5 @@ is scheduled below.
 
 *Companion sources: `strategy/FEATURE_MATRIX.md`, `COMPETITOR_CENSUS.md`,
 `COMPETITOR_GAP_LIST.md`, `GAMEPLAN.md`, `README.md`,
-`research/FLUID_GN_CACHE_NOTES.md` (R17–R44). No merge, publication, or spending is
+`research/FLUID_GN_CACHE_NOTES.md` (R17–R49). No merge, publication, or spending is
 authorized by this document.*

@@ -29,6 +29,8 @@ REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 if os.path.join(REPO, "tests") not in sys.path:
     sys.path.insert(0, os.path.join(REPO, "tests"))
 import gate_check
+import mutation_decl as md  # R49-2: shared structured declarations
+from mutation_decl import P, K, I, LEN, GONE, Mutation  # noqa: E402
 
 MOD = "bl_ext.user_default.failsafe"
 results = []  # (name, ok, detail)
@@ -154,7 +156,16 @@ results = []  # (name, ok, detail)
 # confinement] — no uncontrolled _tamper remains except the R39-2/R40-2 completeness
 # self-tests; and R44-2 adds the TYPE-SENSITIVE single-cause path-diff so a both-
 # mutated+both-reverted double-defect is FLAGGED. Those strengthen existing checks.)
-EXPECTED_ACCEPT_CHECKS = 118
+# (R45..R48 took the count 105 -> 118; see research/FLUID_GN_CACHE_NOTES.md.)
+# R49 adds SIX checks — (R49-2) an appended cache item carrying a smuggled field is
+# FLAGGED by the value-carrying declaration, its clean twin is the positive control,
+# and a string path-set declaration is REFUSED by the real helper; (R49-3) the
+# exit-code sidecar reader's absent/canonical/garbled classification + gate rejection,
+# null-vs-absent declared code on the genuine report, and an explicit-null provenance
+# envelope rejected as malformed -> 124. (R49-2 also MIGRATES every controlled negative
+# in this file to structured, value-carrying Mutation declarations from the shared
+# tests/mutation_decl.py; that strengthens existing checks, it does not add any.)
+EXPECTED_ACCEPT_CHECKS = 124
 
 # R22-1: the saved cloth fixture structurally guarantees these registered checks
 # EXECUTE (reach a non-N/A verdict), so a scan that ran fewer (e.g. engine.run_all
@@ -346,6 +357,25 @@ def main():
     # actually execute, capture its JSON report AND the child's real process
     # result, and require a complete, EXECUTED 27-check report via the shared
     # gate_check.valid_cli_report.
+    def _read_declared_code(cp):
+        """R49-3: read the child-written exit-code sidecar as an OPTIONAL declaration.
+        No file -> gate_check.ABSENT. A file -> SUPPLIED: an int ONLY when its content
+        is exactly the canonical decimal the honest child writes (``str(code)``, an
+        optional single trailing newline); any other content (" 2", "+2", "02", "2.0",
+        "", garbage, unreadable) is returned RAW so the gate rejects it as non-integer
+        instead of the parent silently converting it to "no declaration"."""
+        if not os.path.isfile(cp):
+            return gate_check.ABSENT
+        try:
+            with open(cp, encoding="utf-8") as _fh:
+                _dtxt = _fh.read()
+        except (OSError, UnicodeDecodeError) as _e:
+            return "<unreadable exit-code sidecar: %s>" % _e
+        _dcore = _dtxt[:-1] if _dtxt.endswith("\n") else _dtxt
+        if _dcore.isascii() and _dcore.isdigit() and _dcore == str(int(_dcore)):
+            return int(_dcore)
+        return _dtxt
+
     def cli_json_child(body_expr, open_blend=None):
         jp = os.path.join(d, "cli_report.json")
         cp = jp + ".code"
@@ -372,12 +402,15 @@ def main():
         if os.path.isfile(jp):
             with open(jp, encoding="utf-8") as fh:
                 raw = fh.read()
-        declared = None
-        if os.path.isfile(cp):
-            try:
-                declared = int(open(cp).read().strip())
-            except ValueError:
-                declared = None
+        # R49-3: distinguish an ABSENT declaration from a MALFORMED one. No sidecar ->
+        # ABSENT (nothing declared; the real returncode stays authoritative). A sidecar
+        # that exists is a SUPPLIED declaration: it is converted to an int ONLY when it
+        # is the exact canonical decimal the honest child writes (str(code), optional
+        # trailing newline); anything else (" 2", "+2", "02", "2.0", "", garbage,
+        # unreadable) is passed through RAW so the gate rejects it as non-integer.
+        # Earlier code turned a garbled sidecar into None, which the gate then read as
+        # "no declaration" and skipped the agreement check entirely.
+        declared = _read_declared_code(cp)
         # R24-1: the child's OWN execution evidence (ids it invoked + findings it
         # returned per check), recorded inside the SAME process that wrote the
         # report. None when the child did not write it.
@@ -527,18 +560,19 @@ def main():
         # gate could reject it) NOR wrapping with dict() (which would let a JSON ARRAY
         # OF [key,value] PAIRS impersonate the evidence map). The gate validates each
         # container type and the keys itself.
+        # R49-3: every envelope field is extracted with the gate's ABSENT sentinel as
+        # the default, so a field the child did NOT write reaches the gate as ABSENT
+        # while a field it wrote as null reaches it as an explicit (malformed) None —
+        # the gate's one optional-declaration classifier tells the two apart.
+        # R47-6: this includes the envelope's own schema.
         inv = inv if isinstance(inv, dict) else {}
-        ids = inv.get("invoked")
-        finds = inv.get("findings")
-        meta = inv.get("meta")
-        prov = inv.get("provenance")
-        cache = inv.get("cache")
-        # R47-6: the evidence ENVELOPE declares its own schema; extract it so the gate
-        # can require it to be the known version. Nothing previously read it, so
-        # tampering schema (to false, or deleting it) left the extracted evidence
-        # unchanged and still certified. Use a distinct sentinel for "absent" so a
-        # deleted schema is rejected as not-the-integer-1 rather than read as None==1.
-        schema = inv.get("schema", gate_check._UNSET)
+        _A = gate_check.ABSENT
+        ids = inv.get("invoked", _A)
+        finds = inv.get("findings", _A)
+        meta = inv.get("meta", _A)
+        prov = inv.get("provenance", _A)
+        cache = inv.get("cache", _A)
+        schema = inv.get("schema", _A)
         return ids, finds, meta, prov, cache, schema
 
     # Certify in FULL certification mode: invocation, exact findings, verdict
@@ -577,7 +611,9 @@ def main():
           "for the missing invocations (R24-1)",
           (not v_rd.ok) and any("never invoked" in r for r in v_rd.reasons),
           "invoked=%s -> %s"
-          % (sorted(set(_evidence(inv_rd)[0] or [])), "; ".join(v_rd.reasons)))
+          % (sorted(set(_evidence(inv_rd)[0]))
+             if isinstance(_evidence(inv_rd)[0], list) else _evidence(inv_rd)[0],
+             "; ".join(v_rd.reasons)))
 
     # R25-1 repro B: WARNING finding swapped to PASS (same count) -> rejected.
     rc_su, decl_su, raw_su, out_su, inv_su = cli_json_child(
@@ -693,79 +729,23 @@ def main():
         ok, detail = _tamper_outcome(post, label)
         check(label, ok, detail)
 
-    def _diff_paths(a, b, prefix=()):
-        """R44-2/R48-3: the set of structured, TYPED PATH TUPLES where ``a`` and ``b``
-        differ. Each path is a tuple of typed segments — ``("k", <type-name>, key)`` for
-        a dict key, ``("i", index)`` for a list element, ``("len",)`` for a list-length
-        change — so two STRUCTURALLY-DISTINCT differences can never collapse onto one
-        path. The earlier dotted/bracket STRING form DID collapse (a literal dict key
-        ``"items[len]"`` and a length change under a sibling ``"items"`` list rendered the
-        same string), letting two independent changes impersonate one declared change
-        (R48-3). TYPE-SENSITIVE: a scalar differs when its TYPE or value differs
-        (1 vs True vs 1.0 vs "1"); dict keys are tagged by ``(type, value)`` so an int id
-        key stays distinct from its bool/float twin (R47-5); and ADDED/REMOVED list
-        elements are inspected individually, not merely counted (R48-3) — an element
-        present on only one side is its own path."""
-        out = set()
-        if isinstance(a, dict) and isinstance(b, dict):
-            ka = {(type(k), k): k for k in a}
-            kb = {(type(k), k): k for k in b}
-            for tk in set(ka) | set(kb):
-                k = ka.get(tk, kb.get(tk))
-                p = prefix + (("k", type(k).__name__, k),)
-                if tk not in ka or tk not in kb:
-                    out.add(p)
-                else:
-                    out |= _diff_paths(a[ka[tk]], b[kb[tk]], p)
-        elif isinstance(a, list) and isinstance(b, list):
-            if len(a) != len(b):
-                out.add(prefix + (("len",),))
-            for i in range(max(len(a), len(b))):
-                p = prefix + (("i", i),)
-                if i >= len(a) or i >= len(b):
-                    out.add(p)                     # element present on ONE side only
-                else:
-                    out |= _diff_paths(a[i], b[i], p)
-        else:
-            if type(a) is not type(b) or a != b:
-                out.add(prefix)
-        return out
+    # R49-2: the structured mutation-declaration machinery is the SAME module the
+    # in-suite tests use (tests/mutation_decl.py) — one diff, one declaration form, one
+    # verify. Declarations are structured {path-tuple: independently-stated value}
+    # Mutations; string path sets are refused; rendering is diagnostics-only.
+    _diff_paths = md.diff_paths
 
-    def _render(path):
-        """Render a structured path tuple to the readable dotted/bracket form the
-        declared sets use ("report.checks[0].findings[0]", "inv.meta.1.display",
-        "inv.cache.items[len]")."""
-        s = ""
-        for seg in path:
-            if seg[0] == "k":
-                s = ("%s.%s" % (s, seg[2])) if s else str(seg[2])
-            elif seg[0] == "i":
-                s += "[%d]" % seg[1]
-            else:
-                s += "[len]"
-        return s
-
-    def _render_set(changed):
-        return {_render(t) for t in changed}
-
-    def _single(changed, declared):
-        """True iff the mutation touched EXACTLY the independently-declared leaves:
-        NONEMPTY, rendering to UNIQUE strings (no R48-3 collapse), and equal to the
-        declared set."""
-        rs = _render_set(changed)
-        return bool(changed) and len(rs) == len(changed) and rs == set(declared)
-
-    # R43-4 / R44-2: a CONTROLLED negative on the REAL honest baseline, with reversion
-    # AND single-cause-isolation baked into the shared helper. ``mutate``/``revert``
-    # edit st in place: st['report'] (the parsed honest report) and st['inv'] (the
-    # recorded evidence). The helper proves: (1) the baseline certifies; (2) the
-    # mutation touched ONLY the independently-declared path(s) ``allowed`` (a
-    # type-sensitive diff of the whole state before/after mutate ⊆ allowed — so
-    # mutating two fields, even both reverted, is FLAGGED: reversion alone is not
-    # single-cause, R44-2); (3) baseline+mutate is REJECTED citing the intended
-    # rule(s); (4) baseline+mutate+revert certifies AGAIN. Reuses the genuine honest
-    # child artifacts (raw_ok + inv_ok), which v_ok proved certify.
-    def _ctl_report_outcome(mutate, revert, allowed, *tags):
+    # R43-4 / R44-2 / R49-2: a CONTROLLED negative on the REAL honest baseline, with
+    # reversion AND single-cause-isolation baked into the shared helper. ``mutate``/
+    # ``revert`` edit st in place: st['report'] (the parsed honest report) and st['inv']
+    # (the recorded evidence). The helper proves: (1) the baseline certifies; (2) the
+    # mutation matches its STRUCTURED, VALUE-CARRYING declaration exactly (md.verify:
+    # nonempty diff == declared paths, and every declared value type-exactly present —
+    # so an added/replaced container's full content is compared); (3) baseline+mutate is
+    # REJECTED citing the intended rule(s); (4) baseline+mutate+revert certifies AGAIN
+    # and is restored EXACTLY. Reuses the genuine honest child artifacts (raw_ok +
+    # inv_ok), which v_ok proved certify.
+    def _ctl_core(mutate, revert, decl, *tags):
         def _mk():
             return {"report": json.loads(raw_ok),
                     "inv": json.loads(json.dumps(inv_ok))}
@@ -777,133 +757,82 @@ def main():
         _before = json.loads(json.dumps(st))
         base_ok = _run(st).ok
         mutate(st)
-        changed = _diff_paths(_before, st)
-        # R46-6: the mutation must touch EXACTLY the independently declared leaf
-        # path(s) — NONEMPTY and EQUAL to ``allowed`` (not a mere subset, which an
-        # empty no-op mutation satisfied vacuously). R48-3: structured-tuple diff
-        # rendered to the declared strings, with a collision guard.
-        single_cause = _single(changed, allowed)
+        single_cause, diag = md.verify(_before, st, decl)
         vm = _run(st)
         rejected = (not vm.ok) and all(any(t in r for r in vm.reasons) for t in tags)
-        # R46-4: revert the ACTUAL rejected state (not a fresh re-mutation, which a
-        # stateful mutation could reproduce differently) and require it to re-certify
-        # AND be restored EXACTLY to the pre-mutation baseline.
+        # R46-4: revert the ACTUAL rejected state and require it to re-certify AND be
+        # restored EXACTLY to the pre-mutation baseline.
         revert(st)
         after = _run(st)
         restored = (_diff_paths(_before, st) == set())
         reverts = after.ok and restored
         ok = bool(base_ok and single_cause and rejected and reverts)
-        detail = ("base=%s single_cause=%s(%s) rejected=%s reverts=%s restored=%s -> %s"
-                  % (base_ok, single_cause, sorted(_render_set(changed)), rejected,
-                     reverts, restored, "; ".join(vm.reasons)[:90]))
+        return ok, vm, diag, (base_ok, single_cause, rejected, reverts, restored)
+
+    def _ctl_report_outcome(mutate, revert, decl, *tags):
+        ok, vm, diag, (base_ok, single_cause, rejected, reverts, restored) = \
+            _ctl_core(mutate, revert, decl, *tags)
+        detail = ("base=%s single_cause=%s(changed=%s undeclared=%s unchanged=%s "
+                  "badval=%s) rejected=%s reverts=%s restored=%s -> %s"
+                  % (base_ok, single_cause, diag["changed"][:6], diag["undeclared"][:4],
+                     diag["declared_unchanged"][:4], diag["value_mismatch"][:2],
+                     rejected, reverts, restored, "; ".join(vm.reasons)[:90]))
         return ok, detail
 
-    def _ctl_report(label, mutate, revert, allowed, *tags):
-        ok, detail = _ctl_report_outcome(mutate, revert, allowed, *tags)
+    def _ctl_report(label, mutate, revert, decl, *tags):
+        ok, detail = _ctl_report_outcome(mutate, revert, decl, *tags)
         check(label, ok, detail)
 
-    # R44-2 / R45-4: a CONTROLLED negative by SINGLE-CAUSE PATH-DIFF with a GENUINE
-    # reversion. mutate_state edits a copy of the honest baseline (st['report'] +
-    # st['inv']); revert_state is an INDEPENDENT inverse that undoes exactly the
-    # intended change. The helper proves ALL of:
-    #   (1) the honest baseline certifies;
-    #   (2) the type-sensitive diff of every touched path is NON-EMPTY and a subset
-    #       of the EXACT leaf paths ``declared`` — declared are precise leaf/key
-    #       paths, NOT subtree prefixes. R45-4: a broad prefix (e.g. the whole cache
-    #       block) used to admit two independent defects under one subtree; exact
-    #       leaves force every changed field to be named, so a smuggled extra defect
-    #       makes a path OUTSIDE ``declared`` and FLAGS the test;
-    #   (3) baseline+mutate is REJECTED citing the intended rule(s);
-    #   (4) baseline+mutate+``revert_state`` CERTIFIES again — R45-4: a real
-    #       reversion of the specific mutation, not merely "the untouched baseline
-    #       certifies." Because the inverse is written to undo ONLY the intended
-    #       change, a smuggled independent defect it does not touch survives and
-    #       leaves the copy rejected (reverts=False), so it cannot ride along.
-    def _ctl_diff_outcome(mutate_state, revert_state, declared, *tags):
-        def _mk():
-            return {"report": json.loads(raw_ok),
-                    "inv": json.loads(json.dumps(inv_ok))}
+    # R44-2 / R45-4 / R49-2: the same controlled core, returning the verdict and the
+    # (rendered, diagnostic-only) changed paths for callers that build their own detail.
+    def _ctl_diff_outcome(mutate_state, revert_state, decl, *tags):
+        ok, v, diag, _ = _ctl_core(mutate_state, revert_state, decl, *tags)
+        return ok, v, diag["changed"]
 
-        def _run(st):
-            return _certify(rc_ok, decl_ok, json.dumps(st["report"]), out_ok,
-                            st["inv"], required_ids=CLOTH_REQUIRED_IDS)
-        st = _mk()
-        _before = json.loads(json.dumps(st))
-        base_ok = _run(st).ok
-        mutate_state(st)
-        changed = _diff_paths(_before, st)
-        # R46-6: NONEMPTY and EXACTLY the declared leaf paths (not a subset).
-        # R48-3: structured-tuple diff rendered to the declared strings + collision guard.
-        single = _single(changed, declared)
-        v = _run(st)
-        rejected = (not v.ok) and all(any(t in r for r in v.reasons) for t in tags)
-        # R46-4: revert the ACTUAL mutated state and require EXACT restoration (a
-        # smuggled second defect the inverse does not undo leaves a residual diff and
-        # fails here), not a fresh mutate+revert on an untouched copy.
-        revert_state(st)
-        after = _run(st)
-        reverts = after.ok and (_diff_paths(_before, st) == set())
-        ok = bool(base_ok and single and rejected and reverts)
-        return ok, v, sorted(_render_set(changed))
-
-    def _report_cache_or_find_tamper(label, mutate, revert, declared, *tags):
+    def _report_cache_or_find_tamper(label, mutate, revert, decl, *tags):
         """Controlled report-dict tamper (R42-1/R43-1/R44-3): ``mutate``/``revert``
-        edit the report in place; single-cause is the EXACT leaf set ``declared``
-        and the result must be REJECTED citing the intended rule(s), with the
-        reversion re-certifying (R45-4)."""
+        edit the report in place; ``decl`` is the structured declaration (paths are
+        rooted at ``P("report", ...)``)."""
         ok, v, changed = _ctl_diff_outcome(
             lambda st: mutate(st["report"]),
-            lambda st: revert(st["report"]), declared, *tags)
+            lambda st: revert(st["report"]), decl, *tags)
         check(label, ok, "changed=%s honest=%s -> %s"
-              % (changed, v_ok.ok, "; ".join(v.reasons)[:130]))
+              % (changed[:8], v_ok.ok, "; ".join(v.reasons)[:130]))
 
     _H = json.loads(raw_ok)   # pristine honest report, for reversion to honest values
     _HC = _H.get("cache_disk_usage") or {}
+    _HIC = json.loads(json.dumps((inv_ok or {}).get("cache") or {}))
 
-    def _rcl(*names):
-        """R47-4: expand cache leaf NAMES to report-side declared paths. An INDEPENDENT
-        statement of intent, NOT derived from the override block. R48-3: the honest block
-        carries ONE item, so an items change is a length change AND element 0 (an element
-        removed/added is now its own path, not merely a count)."""
-        out = set()
-        for n in names:
-            if n == "items":
-                out.add("report.cache_disk_usage.items[len]")
-                out.add("report.cache_disk_usage.items[0]")
-            else:
-                out.add("report.cache_disk_usage.%s" % n)
-        return out
+    def _cside(base, honest, leaves):
+        m = Mutation()
+        for name, val in leaves.items():
+            m = m | md.expand(base + P(name), honest.get(name, GONE), val)
+        return m
 
-    def _ccl(*names):
-        """R47-4: expand cache leaf NAMES to the MIRRORED report+evidence declared
-        paths, for a contra tamper that changes both sides identically. R48-3: an items
-        change registers as the length change AND element 0 (honest block has one item)."""
-        out = set()
-        for n in names:
-            if n == "items":
-                out.add("report.cache_disk_usage.items[len]")
-                out.add("report.cache_disk_usage.items[0]")
-                out.add("inv.cache.items[len]")
-                out.add("inv.cache.items[0]")
-            else:
-                out.add("report.cache_disk_usage.%s" % n)
-                out.add("inv.cache.%s" % n)
-        return out
+    def _rcl(**leaves):
+        """R47-4 / R49-2: report-side cache declaration with INDEPENDENTLY STATED leaf
+        VALUES (``name=value``; GONE removes). Each leaf expands, against the honest
+        block, to one structured path per structural difference — an items list declares
+        its LEN and every changed/added/removed element with its full content."""
+        return _cside(P("report", "cache_disk_usage"), _HC, leaves)
 
-    def _report_cache_block_tamper(label, overrides, declared, *tags):
-        """R46-6/R47-4: a report-ONLY cache tamper. Merge ``overrides`` onto the honest
-        block (minimal, so only the named leaf(s) change), and require the change to be
-        EXACTLY ``declared`` — an INDEPENDENT statement of the intended leaf paths (use
-        ``_rcl``), NOT derived from ``overrides``. Deriving declared from the overrides
-        meant a smuggled SECOND defect leaf automatically joined the declaration and
-        rode through; an independent declaration makes that extra leaf exceed it and
-        FLAGS the test (R47-4). Evidence left honest, so the R36-1 anchor fires too."""
+    def _ccl(**leaves):
+        """R47-4 / R49-2: MIRRORED report + evidence cache declaration (same leaf
+        values on both sides, each expanded against that side's honest block)."""
+        return (_cside(P("report", "cache_disk_usage"), _HC, leaves)
+                | _cside(P("inv", "cache"), _HIC, leaves))
+
+    def _report_cache_block_tamper(label, overrides, decl, *tags):
+        """R46-6/R47-4/R49-2: a report-ONLY cache tamper. Merge ``overrides`` onto the
+        honest block and require the change to match ``decl`` — an INDEPENDENT,
+        value-carrying structured declaration (use ``_rcl``), NOT derived from
+        ``overrides``. Evidence left honest, so the R36-1 anchor fires too."""
         merged = {**_HC, **overrides}
         _report_cache_or_find_tamper(
             label,
             lambda _d: _d.__setitem__("cache_disk_usage", json.loads(json.dumps(merged))),
             lambda _d: _d.__setitem__("cache_disk_usage", json.loads(json.dumps(_HC))),
-            declared, *tags)
+            decl, *tags)
     # index of the first non-PASS check (for status/display tampers) and its path.
     _np_i = next((i for i, c in enumerate(_H["checks"])
                   if c.get("status") in ("UNKNOWN", "WARNING", "FAIL")), 0)
@@ -965,14 +894,14 @@ def main():
         "(R26-1, controlled)",
         lambda st: st["report"].__setitem__("overall", "PASS"),
         lambda st: st["report"].__setitem__("overall", _H["overall"]),
-        {"report.overall"}, "R26-1")
+        Mutation({P("report", "overall"): "PASS"}), "R26-1")
     _ctl_report(
         "CLI child whose report flips a check status to PASS is REJECTED "
         "(R26-1, controlled)",
         lambda st: st["report"]["checks"][_np_i].__setitem__("status", "PASS"),
         lambda st: st["report"]["checks"][_np_i].__setitem__(
             "status", _H["checks"][_np_i]["status"]),
-        {"report.checks[%d].status" % _np_i}, "R26-1")
+        Mutation({P("report", "checks", I(_np_i), "status"): "PASS"}), "R26-1")
     _ctl_report(
         "CLI child whose report fakes the summary distribution is REJECTED "
         "(R26-1, controlled)",
@@ -983,7 +912,9 @@ def main():
         lambda st: (st["report"]["summary"].__setitem__("PASS", _H["summary"]["PASS"]),
                     st["report"]["summary"].__setitem__("WARNING",
                                                         _H["summary"]["WARNING"])),
-        {"report.summary.PASS", "report.summary.WARNING"}, "R26-1")
+        Mutation({P("report", "summary", "PASS"):
+                  _H["summary"]["PASS"] + _H["summary"]["WARNING"],
+                  P("report", "summary", "WARNING"): 0}), "R26-1")
 
     # R27-1 (controlled): a non-PASS check's CUSTOMER-FACING display is rewritten to a
     # reassuring message; the gate rejects the mismatch with the registry.
@@ -994,7 +925,8 @@ def main():
             "display", "Everything verified -- ready to render."),
         lambda st: st["report"]["checks"][_np_i].__setitem__(
             "display", _H["checks"][_np_i]["display"]),
-        {"report.checks[%d].display" % _np_i}, "R27-1")
+        Mutation({P("report", "checks", I(_np_i), "display"):
+                  "Everything verified -- ready to render."}), "R27-1")
 
     # R28-1 (controlled): drop the child's canonical metadata from the evidence —
     # require_meta must fail CLOSED. The whole recorded meta map is cleared (one
@@ -1005,27 +937,28 @@ def main():
         lambda st: st["inv"].__setitem__("meta", {}),
         lambda st: st["inv"].__setitem__("meta",
                                          json.loads(json.dumps(inv_ok))["meta"]),
-        {"inv.meta.%s" % k for k in (inv_ok or {}).get("meta", {})}, "R28-1")
+        Mutation({P("inv", "meta", k): GONE for k in (inv_ok or {}).get("meta", {})}),
+        "R28-1")
     # R28-1 (controlled): the report omits a per-check metadata field (name) on one check.
     _ctl_report(
         "CLI child whose report omits a per-check metadata field is REJECTED "
         "(R28-1, controlled)",
         lambda st: st["report"]["checks"][0].pop("name", None),
         lambda st: st["report"]["checks"][0].__setitem__("name", _H["checks"][0]["name"]),
-        {"report.checks[0].name"}, "R28-1")
+        Mutation({P("report", "checks", I(0), "name"): GONE}), "R28-1")
     # R28-2 repros (controlled): the report claims a different Blender version / file.
     _ctl_report(
         "CLI child whose report claims a different Blender version is REJECTED "
         "(R28-2, controlled)",
         lambda st: st["report"].__setitem__("blender", "9.9.9"),
         lambda st: st["report"].__setitem__("blender", _H["blender"]),
-        {"report.blender"}, "R28-2")
+        Mutation({P("report", "blender"): "9.9.9"}), "R28-2")
     _ctl_report(
         "CLI child whose report claims a different .blend file is REJECTED "
         "(R28-2, controlled)",
         lambda st: st["report"].__setitem__("file", "/evil/other.blend"),
         lambda st: st["report"].__setitem__("file", _H["file"]),
-        {"report.file"}, "R28-2")
+        Mutation({P("report", "file"): "/evil/other.blend"}), "R28-2")
 
     # R29-1 repro: the child really opens a DIFFERENT file that shares the
     # fixture's basename. Provenance stays truthful (it records the decoy it
@@ -1052,7 +985,7 @@ def main():
         lambda st: st["inv"].__setitem__("provenance", {}),
         lambda st: st["inv"].__setitem__("provenance",
                                          json.loads(json.dumps(_hon_prov))),
-        {"inv.provenance.%s" % k for k in _hon_prov}, "R29-1")
+        Mutation({P("inv", "provenance", k): GONE for k in _hon_prov}), "R29-1")
     check("CLI child that omits its provenance is REJECTED, not skipped "
           "(R29-1, controlled)", _pc_ok,
           "changed=%s -> %s" % (_pc_ch, "; ".join(r for r in _pc_v.reasons
@@ -1087,15 +1020,15 @@ def main():
     _report_cache_block_tamper(
         "CLI child whose report marks the enumeration unverified (enumerated:false) is "
         "REJECTED (R29-2)",
-        {"enumerated": False}, _rcl("enumerated"), "R29-2")
+        {"enumerated": False}, _rcl(enumerated=False), "R29-2")
     _report_cache_block_tamper(
         "CLI child whose report presents total_bytes:0 for an unmeasured cache is "
         "REJECTED (R30-1 false zero)",
-        {"total_bytes": 0}, _rcl("total_bytes"), "R30-1")
+        {"total_bytes": 0}, _rcl(total_bytes=0), "R30-1")
     _report_cache_block_tamper(
         "CLI child whose report declares a fabricated non-zero total over an unmeasured "
         "cache is REJECTED (R30-1)",
-        {"total_bytes": 4096}, _rcl("total_bytes"), "R30-1")
+        {"total_bytes": 4096}, _rcl(total_bytes=4096), "R30-1")
 
     # R30-1 positive: a report that HONESTLY reports an unmeasured cache as unknown
     # (total_bytes:null, measured:false) is ACCEPTED — the honest unknown is not a
@@ -1159,11 +1092,11 @@ def main():
     _report_cache_block_tamper(
         "CLI child claiming measured:true over a null-byte cache item is REJECTED "
         "(R31-2 contradiction)",
-        {"measured": True}, _rcl("measured"), "R31-2")
+        {"measured": True}, _rcl(measured=True), "R31-2")
     _report_cache_block_tamper(
         "CLI child whose unmeasured count disagrees with its null-byte items is "
         "REJECTED (R31-2)",
-        {"unmeasured": 0}, _rcl("unmeasured"), "R31-2")
+        {"unmeasured": 0}, _rcl(unmeasured=0), "R31-2")
 
     # R31-2 positive: an HONEST partial-unknown cache — one stage/frame measured,
     # another genuinely unmeasured, a null total, a labelled known subtotal, and
@@ -1361,13 +1294,13 @@ def main():
         "(R40-1, controlled)",
         lambda st: st["report"].__setitem__("schema", True),
         lambda st: st["report"].__setitem__("schema", _H["schema"]),
-        {"report.schema"}, "R40-1")
+        Mutation({P("report", "schema"): True}), "R40-1")
     _ctl_report(
         "CLI child whose report gives a check id=true (impersonating id 1) is "
         "REJECTED (R40-1, controlled)",
         lambda st: st["report"]["checks"][0].__setitem__("id", True),
         lambda st: st["report"]["checks"][0].__setitem__("id", _H["checks"][0]["id"]),
-        {"report.checks[0].id"}, "R40-1")
+        Mutation({P("report", "checks", I(0), "id"): True}), "R40-1")
     _sm_fnz = next((k for k in _H["summary"] if _H["summary"][k]), "NOT APPLICABLE")
     _ctl_report(
         "CLI child whose report gives a float summary count is REJECTED "
@@ -1375,14 +1308,15 @@ def main():
         lambda st: st["report"]["summary"].__setitem__(
             _sm_fnz, float(st["report"]["summary"][_sm_fnz])),
         lambda st: st["report"]["summary"].__setitem__(_sm_fnz, _H["summary"][_sm_fnz]),
-        {"report.summary.%s" % _sm_fnz}, "R40-1")
+        Mutation({P("report", "summary", _sm_fnz): float(_H["summary"][_sm_fnz])}),
+        "R40-1")
     _sm_zero = next((k for k in _H["summary"] if _H["summary"][k] == 0), "FAIL")
     _ctl_report(
         "CLI child whose report drops a zero-valued summary bucket is REJECTED "
         "(R40-1, controlled)",
         lambda st: st["report"]["summary"].pop(_sm_zero, None),
         lambda st: st["report"]["summary"].__setitem__(_sm_zero, _H["summary"][_sm_zero]),
-        {"report.summary.%s" % _sm_zero}, "R40-1")
+        Mutation({P("report", "summary", _sm_zero): GONE}), "R40-1")
 
     # R41-1 on the REAL INSTALLED build: a check IDENTIFIER in the child's INVOCATION
     # evidence must be a REAL int, never a bool/float. ``True == 1`` and
@@ -1404,7 +1338,7 @@ def main():
             st["inv"]["invoked"][_i1] = repl           # id 1 -> impersonating value
         def _rev(st):
             st["inv"]["invoked"][_i1] = 1
-        ok, v, changed = _ctl_diff_outcome(_mut, _rev, {"inv.invoked[%d]" % _i1},
+        ok, v, changed = _ctl_diff_outcome(_mut, _rev, Mutation({P("inv", "invoked", I(_i1)): repl}),
                                            "R41-1", "never invoked")
         check(label, ok, "changed=%s honest=%s -> %s"
               % (changed, v_ok.ok, "; ".join(r for r in v.reasons
@@ -1445,7 +1379,8 @@ def main():
         "REJECTED for R25-1 (exact, type/null-preserving findings match) (R42-1)"
         % _nf_field,
         _swap_null_cell, _unswap_null_cell,
-        {"report.checks[%d].findings[%d].%s" % (_nf_ci, _nf_fi, _nf_field)}, "R25-1")
+        Mutation({P("report", "checks", I(_nf_ci), "findings", I(_nf_fi), _nf_field): ""}),
+        "R25-1")
 
     # R42-2 on the REAL INSTALLED build: a findings-evidence id key must be CANONICAL.
     # Aliasing the recorded key "1" to "01" / " 1 " (both int('..')==1) is REJECTED
@@ -1458,7 +1393,9 @@ def main():
             f = st["inv"]["findings"]
             f["1"] = f.pop(newkey)
         ok, v, changed = _ctl_diff_outcome(
-            _mut, _rev, {"inv.findings.1", "inv.findings.%s" % newkey}, "R42-2")
+            _mut, _rev,
+            Mutation({P("inv", "findings", "1"): GONE,
+                      P("inv", "findings", newkey): inv_ok["findings"]["1"]}), "R42-2")
         check(label, ok, "changed=%s honest=%s -> %s"
               % (changed, v_ok.ok,
                  "; ".join(r for r in v.reasons if "R42-2" in r)[:130]))
@@ -1505,11 +1442,11 @@ def main():
     _cache_contra_tamper(
         "CLI child whose cache claims measured=False with empty items + unmeasured=0 "
         "(nothing unmeasured, anchor MATCHES) is REJECTED for R42-3",
-        {"unmeasured": 0, "items": []}, _ccl("unmeasured", "items"), "R42-3")
+        {"unmeasured": 0, "items": []}, _ccl(unmeasured=0, items=[]), "R42-3")
     _cache_contra_tamper(
         "CLI child whose cache claims a successful enumeration carrying an error field "
         "(anchor MATCHES) is REJECTED for R42-3",
-        {"error": "boom"}, _ccl("error"), "R42-3")
+        {"error": "boom"}, _ccl(error="boom"), "R42-3")
 
     # ===================== R43 on the REAL INSTALLED build =====================
     # R43-1: the report's finding SHAPE/TYPES are validated independently of the
@@ -1524,7 +1461,8 @@ def main():
         "CLI child whose report drops a finding's 'hint' key is REJECTED for R43-1 "
         "(finding-shape gate, independent of evidence)",
         _drop_a_hint, _restore_a_hint,
-        {"report.checks[%d].findings[%d].hint" % (_ff_ci, _ff_fi)}, "R43-1")
+        Mutation({P("report", "checks", I(_ff_ci), "findings", I(_ff_fi), "hint"): GONE}),
+        "R43-1")
 
     _hon_find = json.loads(json.dumps(
         _H["checks"][_ff_ci]["findings"][_ff_fi]))
@@ -1537,7 +1475,10 @@ def main():
     _report_cache_or_find_tamper(
         "CLI child whose report replaces a finding dict with a raw array is REJECTED "
         "for R43-1", _raw_array_finding, _unraw_finding,
-        {"report.checks[%d].findings[%d]" % (_ff_ci, _ff_fi)}, "R43-1")
+        # R49-2: the replacement VALUE is stated independently from the pristine finding
+        Mutation({P("report", "checks", I(_ff_ci), "findings", I(_ff_fi)):
+                  [_hon_find.get("status"), _hon_find.get("object"),
+                   _hon_find.get("message"), _hon_find.get("hint")]}), "R43-1")
 
     # R43-2: an EXTRA findings-evidence key "28" (outside the 1..27 registry) is
     # REJECTED, not ignored by the expected-id loop. Honest baseline certifies.
@@ -1549,7 +1490,11 @@ def main():
         def _rev(st):
             st["inv"][which].pop("28", None)
         ok, v, changed = _ctl_diff_outcome(
-            _mut, _rev, {"inv.%s.28" % which}, "R43-2")
+            _mut, _rev,
+            Mutation({P("inv", which, "28"): ([["WARNING", None, "ghost", None]]
+                                              if which == "findings"
+                                              else {"display": "g", "name": "g",
+                                                    "group": "g"})}), "R43-2")
         check(label, ok, "changed=%s honest=%s -> %s"
               % (changed, v_ok.ok,
                  "; ".join(r for r in v.reasons if "R43-2" in r)[:130]))
@@ -1566,7 +1511,7 @@ def main():
         _cache_contra_tamper(
             "CLI child whose cache reports a successful enumeration with a FALSY "
             "error=%r key (anchor MATCHES) is REJECTED for R43-3" % (_ferr,),
-            {"error": _ferr}, _ccl("error"), "R43-3")
+            {"error": _ferr}, _ccl(error=_ferr), "R43-3")
 
     # R43-4: reproduce the schema=true PLUS blender="9.9.9" double-defect THROUGH the
     # REAL shared controlled helper. A clean single mutation (blender only) is a VALID
@@ -1577,7 +1522,7 @@ def main():
     _clean_ok, _clean_det = _ctl_report_outcome(
         lambda st: st["report"].__setitem__("blender", "9.9.9"),
         lambda st: st["report"].__setitem__("blender", _H["blender"]),
-        {"report.blender"}, "R28-2")
+        Mutation({P("report", "blender"): "9.9.9"}), "R28-2")
     # R44-2: the double-defect with BOTH fields reverted — reversion RESTORES
     # certification, so a reversion-only helper would accept it; the single-cause
     # path-diff ({report.schema, report.blender} ⊄ {report.blender}) FLAGS it.
@@ -1586,7 +1531,7 @@ def main():
                     st["report"].__setitem__("schema", True)),
         lambda st: (st["report"].__setitem__("blender", _H["blender"]),
                     st["report"].__setitem__("schema", _H["schema"])),
-        {"report.blender"}, "R28-2")
+        Mutation({P("report", "blender"): "9.9.9"}), "R28-2")
     check("R43-4/R44-2: the REAL controlled helper ACCEPTS a clean single-mutation "
           "(R28-2) but FLAGS a schema+blender double-defect even with BOTH reverted "
           "(single-cause path-diff, not reversion alone)",
@@ -1603,7 +1548,7 @@ def main():
     _d45a_ok, _, _ = _ctl_diff_outcome(
         lambda st: st["report"].__setitem__("schema", True),
         lambda st: st["report"].__setitem__("schema", _H["schema"]),
-        {"report.schema"}, "R40-1")
+        Mutation({P("report", "schema"): True}), "R40-1")
     check("R45-4: _ctl_diff_outcome ACCEPTS a genuine single-leaf mutation with a "
           "matching inverse", _d45a_ok is True, "accepted=%s" % _d45a_ok)
     #  (b) a TWO-leaf mutation DECLARING only one path is FLAGGED (changed ⊄ declared),
@@ -1613,7 +1558,7 @@ def main():
                     st["report"].__setitem__("blender", "9.9.9")),
         lambda st: (st["report"].__setitem__("schema", _H["schema"]),
                     st["report"].__setitem__("blender", _H["blender"])),
-        {"report.schema"}, "R40-1")      # declares ONE path; mutation touched TWO
+        Mutation({P("report", "schema"): True}), "R40-1")  # declares ONE path; mutation touched TWO
     check("R45-4: _ctl_diff_outcome FLAGS a two-leaf mutation that declares only one "
           "path (exact leaf paths, no subtree prefix)", _d45b_ok is False,
           "flagged=%s" % (not _d45b_ok))
@@ -1623,7 +1568,7 @@ def main():
         lambda st: (st["report"].__setitem__("schema", True),
                     st["report"].__setitem__("blender", "9.9.9")),
         lambda st: st["report"].__setitem__("schema", _H["schema"]),  # blender NOT reverted
-        {"report.schema", "report.blender"}, "R40-1")
+        Mutation({P("report", "schema"): True, P("report", "blender"): "9.9.9"}), "R40-1")
     check("R45-4: _ctl_diff_outcome FLAGS a mutation whose inverse leaves a second "
           "defect (genuine reversion, not the untouched baseline)", _d45c_ok is False,
           "flagged=%s" % (not _d45c_ok))
@@ -1637,14 +1582,14 @@ def main():
         lambda st: st["report"].__setitem__("schema", True),
         lambda st: (st["report"].__setitem__("schema", _H["schema"]),
                     st["report"].__setitem__("_residual", "x")),  # re-certifies, not restored
-        {"report.schema"}, "R40-1")
+        Mutation({P("report", "schema"): True}), "R40-1")
     check("R46-4: _ctl_report_outcome FLAGS a reversion that re-certifies but leaves a "
           "residual change (EXACT restoration of the actual mutated state required)",
           _r46rev_ok is False, "flagged=%s" % (not _r46rev_ok))
     #  R46-6: a no-op mutation (declares a path but changes nothing) is FLAGGED — the
     #  declared spec must be NONEMPTY.
     _r46noop_ok, _ = _ctl_report_outcome(lambda st: None, lambda st: None,
-                                         {"report.schema"}, "R40-1")
+                                         Mutation({P("report", "schema"): 2}), "R40-1")
     check("R46-6: _ctl_report_outcome FLAGS a no-op mutation (nonempty declared spec "
           "required)", _r46noop_ok is False, "flagged=%s" % (not _r46noop_ok))
     #  R46-6: an OVER-declared mutation (changes one leaf, declares two) is FLAGGED —
@@ -1652,7 +1597,8 @@ def main():
     _r46over_ok, _ = _ctl_report_outcome(
         lambda st: st["report"].__setitem__("schema", True),
         lambda st: st["report"].__setitem__("schema", _H["schema"]),
-        {"report.schema", "report.blender"}, "R40-1")   # over-declared
+        Mutation({P("report", "schema"): True,
+                  P("report", "blender"): "9.9.9"}), "R40-1")   # over-declared
     check("R46-6: _ctl_report_outcome FLAGS a mutation that does not EXACTLY match the "
           "declared leaves (over-declared, not a subset)", _r46over_ok is False,
           "flagged=%s" % (not _r46over_ok))
@@ -1662,7 +1608,7 @@ def main():
         lambda st: st["inv"].__setitem__("invoked", {"1": 1}),
         lambda st: st["inv"].__setitem__("invoked",
                                          json.loads(json.dumps(inv_ok["invoked"]))),
-        {"inv.invoked"}, "R46-5")
+        Mutation({P("inv", "invoked"): {"1": 1}}), "R46-5")
     check("R46-5: a sidecar whose invoked container is a non-list (object) is REJECTED "
           "for R46-5 (raw container validated, not coerced)", _r46inv_ok,
           "changed=%s -> %s" % (_r46inv_ch, "; ".join(r for r in _r46inv_v.reasons
@@ -1679,7 +1625,7 @@ def main():
             json.loads(json.dumps({**_HC, "total_bytes": 0, "measured": True}))),
         lambda st: st["report"].__setitem__(
             "cache_disk_usage", json.loads(json.dumps(_HC))),
-        {"report.cache_disk_usage.total_bytes"},  # declares ONE leaf; override touched TWO
+        _rcl(total_bytes=0),  # declares ONE leaf; override touched TWO
         "R30-1")
     check("R47-4: a cache tamper smuggling a second defect beyond the independent "
           "declaration is FLAGGED (actual diff exceeds declared)",
@@ -1689,33 +1635,33 @@ def main():
     _r47sch_ok, _r47sch_v, _r47sch_ch = _ctl_diff_outcome(
         lambda st: st["inv"].__setitem__("schema", False),
         lambda st: st["inv"].__setitem__("schema", 1),
-        {"inv.schema"}, "R47-6")
+        Mutation({P("inv", "schema"): False}), "R47-6")
     check("R47-6: an evidence-envelope schema tampered to false is REJECTED for R47-6 "
           "(the envelope is validated, not ignored)", _r47sch_ok,
           "changed=%s -> %s" % (_r47sch_ch, "; ".join(r for r in _r47sch_v.reasons
                                                        if "R47-6" in r)[:110]))
 
-    # R48 self-tests on the REAL build.
+    # R48 self-tests on the REAL build (now via the shared mutation_decl module).
     #  R48-3: _diff_paths uses structured TYPED PATH TUPLES, so two structurally-distinct
-    #  changes no longer collapse onto one dotted string, and an added/removed array
-    #  element is its OWN path (not merely a length change); _single's collision guard
-    #  flags any rendering collapse.
+    #  changes never collapse, and an added/removed array element is its OWN path (not
+    #  merely a length change). They may RENDER alike — irrelevant since R49-2, because
+    #  nothing compares rendered text any more.
     _r48ex = _diff_paths({"items": [1]}, {"items": [1, 2], "items[len]": 99})
-    _r48lp = (("k", "str", "items"), ("len",))       # list-length change under "items"
-    _r48kp = (("k", "str", "items[len]"),)           # literal sibling key "items[len]"
+    _r48lp = P("items", LEN)           # list-length change under "items"
+    _r48kp = P("items[len]")           # literal sibling key "items[len]"
     check("R48-3: a list-length change and a literal 'items[len]' key are DISTINCT "
           "structured paths (the old string form collapsed them)",
-          _r48lp in _r48ex and _r48kp in _r48ex
-          and len(_render_set(_r48ex)) < len(_r48ex),  # render-collide -> guard catches it
-          "distinct structured paths that render-collide: %s" % sorted(_render_set(_r48ex)))
-    _r48cp = {(("k", "str", "items"), ("len",)), (("k", "str", "items[len]"),)}
-    check("R48-3: _single's collision guard FLAGS two distinct paths rendering to one "
-          "string", _single(_r48cp, {"items[len]"}) is False, "flagged")
-    _r48ae = _render_set(_diff_paths({"x": [{"a": 1}]},
-                                     {"x": [{"a": 1}, {"a": 9, "S": True}]}))
+          _r48lp in _r48ex and _r48kp in _r48ex and _r48lp != _r48kp,
+          "paths=%s" % sorted(md.render(t) for t in _r48ex))
+    _r48c_ok, _r48c_diag = md.verify({"items": [1]}, {"items": [1, 2], "items[len]": 99},
+                                     Mutation({P("items", LEN): 2, P("items", I(1)): 2}))
+    check("R48-3/R49-2: declaring only the length change FLAGS the smuggled literal "
+          "'items[len]' key (structured comparison, no render collapse)",
+          _r48c_ok is False, "undeclared=%s" % _r48c_diag["undeclared"])
+    _r48ae = _diff_paths({"x": [{"a": 1}]}, {"x": [{"a": 1}, {"a": 9, "S": True}]})
     check("R48-3: an appended array element is inspected (its index is a path), not "
-          "merely a length change", "x[len]" in _r48ae and "x[1]" in _r48ae,
-          "paths=%s" % sorted(_r48ae))
+          "merely a length change", P("x", LEN) in _r48ae and P("x", I(1)) in _r48ae,
+          "paths=%s" % sorted(md.render(t) for t in _r48ae))
     #  R48-3 in the REAL controlled helper: a cache tamper that removes the honest item
     #  (items 1 -> 0) while DECLARING only the length path (omitting the removed element
     #  index) is FLAGGED — element granularity is enforced, not merely length.
@@ -1729,12 +1675,109 @@ def main():
         lambda st: (st["report"].__setitem__("cache_disk_usage",
                                              json.loads(json.dumps(_hon_cu))),
                     st["inv"].__setitem__("cache", json.loads(json.dumps(_hon_ic)))),
-        {"report.cache_disk_usage.unmeasured", "report.cache_disk_usage.items[len]",
-         "inv.cache.unmeasured", "inv.cache.items[len]"},   # OMITS the removed items[0]
+        Mutation({P("report", "cache_disk_usage", "unmeasured"): 0,
+                  P("report", "cache_disk_usage", "items", LEN): 0,
+                  P("inv", "cache", "unmeasured"): 0,
+                  P("inv", "cache", "items", LEN): 0}),   # OMITS the removed items[0]
         "R42-3")
     check("R48-3: the REAL controlled helper FLAGS an items removal that declares only "
           "[len] (the removed element index is its own path)", _r48el_ok is False,
           "flagged=%s" % (not _r48el_ok))
+
+    # R49 self-tests on the REAL build.
+    #  R49-2: structured, VALUE-carrying declarations. A report-only cache tamper that
+    #  APPENDS an item carrying a smuggled extra field, declared as the clean item, has a
+    #  changed-path set EQUAL to the declared one (a paths-only check passed it) — the
+    #  declared VALUE comparison now FLAGS it. The same append without the smuggled field
+    #  matches its declaration and is rejected for R36-1 (positive control).
+    _r49_items = list(_HC.get("items") or [])
+    _r49_clean = {"object": "GhostCache", "system": "Cloth", "bytes": None}
+    _r49_dirty = dict(_r49_clean, SMUGGLED=True)
+    _r49_decl = _rcl(items=_r49_items + [_r49_clean])
+
+    def _r49_append(item):
+        return lambda st: st["report"]["cache_disk_usage"].__setitem__(
+            "items", json.loads(json.dumps(_r49_items + [item])))
+    _r49_rev = (lambda st: st["report"]["cache_disk_usage"].__setitem__(
+        "items", json.loads(json.dumps(_r49_items))))
+    _r49_paths_equal = (_diff_paths(
+        {"report": {"cache_disk_usage": json.loads(json.dumps(_HC))}},
+        {"report": {"cache_disk_usage": dict(json.loads(json.dumps(_HC)),
+                                             items=_r49_items + [_r49_dirty])}})
+        == _r49_decl.paths())
+    _r49d_ok, _r49d_v, _r49d_ch = _ctl_diff_outcome(_r49_append(_r49_dirty), _r49_rev,
+                                                    _r49_decl, "R36-1")
+    check("R49-2: an APPENDED cache item carrying a smuggled field is FLAGGED (changed "
+          "paths equal the declared paths; the declared VALUE does not match)",
+          _r49_paths_equal and _r49d_ok is False,
+          "paths_equal=%s flagged=%s changed=%s" % (_r49_paths_equal, not _r49d_ok,
+                                                     _r49d_ch[:4]))
+    _r49c_ok, _r49c_v, _r49c_ch = _ctl_diff_outcome(_r49_append(_r49_clean), _r49_rev,
+                                                    _r49_decl, "R36-1")
+    check("R49-2: the same append WITHOUT the smuggled field matches its declaration and "
+          "is REJECTED for R36-1 (positive control)", _r49c_ok,
+          "changed=%s -> %s" % (_r49c_ch[:4], "; ".join(
+              r for r in _r49c_v.reasons if "R36-1" in r)[:100]))
+    _r49_refused = False
+    try:
+        _ctl_diff_outcome(lambda st: st["report"].__setitem__("overall", "PASS"),
+                          lambda st: st["report"].__setitem__("overall", _H["overall"]),
+                          {"report.overall"}, "R26-1")
+    except TypeError:
+        _r49_refused = True
+    check("R49-2: a STRING path-set declaration is REFUSED by the real helper "
+          "(rendering is diagnostics-only)", _r49_refused, "refused=%s" % _r49_refused)
+
+    def _rej_ok(v, tag):
+        return (not v.ok) and any(tag in r for r in v.reasons)
+
+    #  R49-3: absent vs malformed exit-code declarations, on THIS build's genuine report.
+    #  The sidecar reader returns ABSENT for no file, the int for the canonical form,
+    #  and the RAW text for anything else; the gate rejects a raw/garbled or explicitly
+    #  null declaration and accepts an absent one.
+    _r49dir = tempfile.mkdtemp(prefix="acc_r49_code_")
+    _r49cp = os.path.join(_r49dir, "x.code")
+    _r49_absent = _read_declared_code(_r49cp)
+    _r49_forms = {}
+    for _txt in (str(rc_ok), str(rc_ok) + "\n", " %d" % rc_ok, "+%d" % rc_ok,
+                 "0%d" % rc_ok, "%d.0" % rc_ok, ""):
+        with open(_r49cp, "w", encoding="utf-8") as _fh:
+            _fh.write(_txt)
+        _r49_forms[_txt] = _read_declared_code(_r49cp)
+    _r49_canon_ok = (_r49_forms[str(rc_ok)] == rc_ok
+                     and _r49_forms[str(rc_ok) + "\n"] == rc_ok
+                     and type(_r49_forms[str(rc_ok)]) is int)
+    _r49_garbled = [t for t in (" %d" % rc_ok, "+%d" % rc_ok, "0%d" % rc_ok,
+                                "%d.0" % rc_ok, "")
+                    if not _rej_ok(gate_check.valid_cli_report(
+                        rc_ok, raw_ok, child_stderr=out_ok, allowed_codes=(0, 1, 2),
+                        declared_code=_r49_forms[t]), "R48-4")]
+    check("R49-3: the exit-code sidecar reader returns ABSENT for no file, the int for "
+          "the canonical form, and every garbled form is REJECTED by the gate (never "
+          "silently treated as absent)",
+          _r49_absent is gate_check.ABSENT and _r49_canon_ok and not _r49_garbled,
+          "absent=%s canon=%s garbled_not_rejected=%r"
+          % (_r49_absent is gate_check.ABSENT, _r49_canon_ok, _r49_garbled))
+    _r49_null = gate_check.valid_cli_report(rc_ok, raw_ok, child_stderr=out_ok,
+                                            allowed_codes=(0, 1, 2), declared_code=None)
+    _r49_abs = gate_check.valid_cli_report(rc_ok, raw_ok, child_stderr=out_ok,
+                                           allowed_codes=(0, 1, 2),
+                                           declared_code=gate_check.ABSENT)
+    check("R49-3: on the genuine report, an explicitly NULL declared exit code is "
+          "REJECTED while an ABSENT one is accepted",
+          _rej_ok(_r49_null, "R49-3") and _r49_abs.ok,
+          "null=%s absent=%s" % ("; ".join(_r49_null.reasons)[:90], _r49_abs.ok))
+    #  R49-3 end-to-end through _certify: an evidence envelope that writes provenance as
+    #  an explicit null is malformed (not absent) — controlled, single-cause.
+    _r49pv_ok, _r49pv_v, _r49pv_ch = _ctl_diff_outcome(
+        lambda st: st["inv"].__setitem__("provenance", None),
+        lambda st: st["inv"].__setitem__("provenance",
+                                         json.loads(json.dumps(inv_ok["provenance"]))),
+        Mutation({P("inv", "provenance"): None}), "R49-3")
+    check("R49-3: an evidence envelope whose provenance is an explicit null is REJECTED "
+          "as malformed (R49-3), not read as absent", _r49pv_ok,
+          "changed=%s -> %s" % (_r49pv_ch, "; ".join(
+              r for r in _r49pv_v.reasons if "R49-3" in r)[:110]))
 
     # ===================== R44 on the REAL INSTALLED build =====================
     # R44-3: a TOP-LEVEL 'error' key (even null) on an otherwise honest report is
@@ -1743,7 +1786,7 @@ def main():
         "CLI child whose report carries a top-level error=null key is REJECTED for "
         "R44-3 (key presence, not truthiness)",
         lambda _d: _d.__setitem__("error", None),
-        lambda _d: _d.pop("error", None), {"report.error"}, "R44-3")
+        lambda _d: _d.pop("error", None), Mutation({P("report", "error"): None}), "R44-3")
     # R44-4: the findings/meta evidence must be a JSON OBJECT. A LIST (of pairs)
     # cannot impersonate the map (no dict() coercion). Controlled (single-cause).
     _hon_fe = json.loads(json.dumps(inv_ok.get("findings")))
@@ -1752,7 +1795,7 @@ def main():
         lambda st: st["inv"].__setitem__(
             "findings", [[k, v] for k, v in st["inv"]["findings"].items()]),
         lambda st: st["inv"].__setitem__("findings", json.loads(json.dumps(_hon_fe))),
-        {"inv.findings"}, "R44-4")
+        Mutation({P("inv", "findings"): [[k, v] for k, v in _hon_fe.items()]}), "R44-4")
     check("CLI child whose findings-evidence is a LIST (of pairs) is REJECTED for "
           "R44-4 (container type validated, not coerced)", _r44f_ok,
           "changed=%s -> %s" % (_r44f_ch, "; ".join(r for r in _r44f_v.reasons
@@ -1761,7 +1804,7 @@ def main():
         lambda st: st["inv"].__setitem__(
             "meta", [[k, v] for k, v in st["inv"]["meta"].items()]),
         lambda st: st["inv"].__setitem__("meta", json.loads(json.dumps(_hon_me))),
-        {"inv.meta"}, "R44-4")
+        Mutation({P("inv", "meta"): [[k, v] for k, v in _hon_me.items()]}), "R44-4")
     check("CLI child whose meta-evidence is a LIST (of pairs) is REJECTED for R44-4",
           _r44mt_ok, "changed=%s -> %s"
           % (_r44mt_ch, "; ".join(r for r in _r44mt_v.reasons if "R44-4" in r)[:110]))
@@ -1778,7 +1821,8 @@ def main():
         st["inv"]["meta"]["1"]["display"] = _hon_meta1_disp
     _r44n_ok, _r44n_v, _r44n_ch = _ctl_diff_outcome(
         _r44_numeric_meta, _r44_numeric_meta_rev,
-        {"report.checks[0].display", "inv.meta.1.display"}, "R44-5")
+        Mutation({P("report", "checks", I(0), "display"): 123,
+                  P("inv", "meta", "1", "display"): 123}), "R44-5")
     check("CLI child with a NUMERIC display matching in report+meta is REJECTED for "
           "R44-5 (strings required independently)", _r44n_ok,
           "changed=%s -> %s" % (_r44n_ch, "; ".join(r for r in _r44n_v.reasons
@@ -2023,7 +2067,7 @@ def main():
     _report_cache_block_tamper(
         "A certified cache_disk_usage with items but a null (non-integer) unmeasured "
         "count is REJECTED (R32-2, controlled)",
-        {"unmeasured": None}, _rcl("unmeasured"), "R32-2")
+        {"unmeasured": None}, _rcl(unmeasured=None), "R32-2")
 
     # Real child-failure repro (R20-1): a child that exits 0 but produces NO
     # report (the crash-exit-0 class) must be REJECTED by the very same gate.

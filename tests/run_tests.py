@@ -4889,70 +4889,14 @@ def gate_selfcheck_tests():
         reasons = getattr(v, "reasons", [])
         return (not v.ok) and all(any(s in r for r in reasons) for s in subs)
 
-    def _diff_paths(a, b, prefix=()):
-        """R44-2/R48-3: the set of structured, TYPED PATH TUPLES where ``a`` and ``b``
-        differ. Each path is a tuple of typed segments — ``("k", <type-name>, key)`` for
-        a dict key, ``("i", index)`` for a list element, ``("len",)`` for a list-length
-        change — so two STRUCTURALLY-DISTINCT differences can never collapse onto one
-        path. The earlier dotted/bracket STRING form DID collapse: a literal dict key
-        ``"items[len]"`` and a length change under a sibling ``"items"`` list both
-        rendered ``"...items[len]"``, so two independent changes impersonated ONE declared
-        change (R48-3). TYPE-SENSITIVE at every level — a scalar differs when its TYPE or
-        value differs (1 vs True vs 1.0 vs "1"); dict keys are tagged by ``(type, value)``
-        so an int id key stays distinct from its bool/float twin (R47-5); and ADDED/REMOVED
-        list elements are inspected INDIVIDUALLY, not merely counted (R48-3) — an element
-        present on only one side is its own path, so a smuggled appended element cannot
-        hide behind a bare length change. Used to prove a controlled mutation touched ONLY
-        its independently-declared path(s); reversion alone cannot prove single-cause."""
-        out = set()
-        if isinstance(a, dict) and isinstance(b, dict):
-            ka = {(type(k), k): k for k in a}
-            kb = {(type(k), k): k for k in b}
-            for tk in set(ka) | set(kb):
-                k = ka.get(tk, kb.get(tk))
-                p = prefix + (("k", type(k).__name__, k),)
-                if tk not in ka or tk not in kb:
-                    out.add(p)
-                else:
-                    out |= _diff_paths(a[ka[tk]], b[kb[tk]], p)
-        elif isinstance(a, list) and isinstance(b, list):
-            if len(a) != len(b):
-                out.add(prefix + (("len",),))
-            for i in range(max(len(a), len(b))):
-                p = prefix + (("i", i),)
-                if i >= len(a) or i >= len(b):
-                    out.add(p)                     # element present on ONE side only
-                else:
-                    out |= _diff_paths(a[i], b[i], p)
-        else:
-            if type(a) is not type(b) or a != b:
-                out.add(prefix)
-        return out
-
-    def _render(path):
-        """Render a structured path tuple to the readable dotted/bracket form the
-        declared sets use ("report.checks[0].findings[0]", "ev.1[0][2]",
-        "cache.items[len]"). A ``("k", type, key)`` segment prints the key (int 1 -> "1",
-        bool True -> "True", str "01" -> "01"); indices print "[i]"; a length change
-        prints "[len]"."""
-        s = ""
-        for seg in path:
-            if seg[0] == "k":
-                s = ("%s.%s" % (s, seg[2])) if s else str(seg[2])
-            elif seg[0] == "i":
-                s += "[%d]" % seg[1]
-            else:
-                s += "[len]"
-        return s
-
-    def _single(changed, declared):
-        """True iff the mutation touched EXACTLY the independently-declared leaves:
-        NONEMPTY, EQUAL to ``declared`` after rendering, AND the structured paths render
-        to UNIQUE strings. A rendering collision (two distinct structured paths -> the
-        same dotted string) means the declared form is ambiguous for this diff — exactly
-        the collapse R48-3 closed — so the test is NOT accepted as single-cause."""
-        rs = {_render(t) for t in changed}
-        return bool(changed) and len(rs) == len(changed) and rs == set(declared)
+    # R49-2: the structured mutation-declaration machinery lives in ONE shared module
+    # (tests/mutation_decl.py) used by BOTH test layers. Declarations are structured
+    # {path-tuple: independently-stated value} Mutations; string path sets are refused
+    # and rendering is used only for diagnostics.
+    import mutation_decl as md
+    from mutation_decl import P, K, I, LEN, GONE, Mutation
+    _diff_paths = md.diff_paths
+    _render = md.render
 
     full27 = list(range(1, 28))
 
@@ -5011,7 +4955,9 @@ def gate_selfcheck_tests():
         # default the anchor is fed the report's own cache_disk_usage (the existing
         # cache tests exercise internal consistency, not the anchor). The R36-1 tests
         # pass a DIFFERENT evidence (or None) to exercise the anchor itself.
-        cev = (rep.get("cache_disk_usage") if cache_evidence is _CEV_UNSET
+        # R49-3: a report WITHOUT a cache block supplies NO cache evidence (ABSENT) —
+        # never an explicit null, which the gate now rejects as a malformed declaration.
+        cev = (rep.get("cache_disk_usage", gc.ABSENT) if cache_evidence is _CEV_UNSET
                else cache_evidence)
         return gc.valid_cli_scan(2, _json.dumps(rep), full27, ev, full27,
                                  allowed_codes=(0, 1, 2), report_meta=meta,
@@ -5029,22 +4975,20 @@ def gate_selfcheck_tests():
 
     _prov = {"blender": EXP_BL, "file": good_file}
 
-    def _ctl(mutate, revert, allowed, *subs):
-        """R43-4 / R44-2: a CONTROLLED negative test with reversion AND
+    def _ctl(mutate, revert, decl, *subs):
+        """R43-4 / R44-2 / R49-2: a CONTROLLED negative test with reversion AND
         single-cause-isolation baked in. Build the honest, fully-certifying baseline
         (report + evidence + meta + honest cache, full certification mode) and prove:
-        (1) the BASELINE certifies; (2) the mutation touched ONLY the independently
-        DECLARED path(s) ``allowed`` — a TYPE-SENSITIVE deep diff of the whole state
-        before/after mutate must be a subset of ``allowed`` (so mutating two fields,
-        even if both are later reverted, is FLAGGED: reversion alone does not prove
-        single-cause, R44-2); (3) baseline+mutate is REJECTED citing the intended
-        rule(s) ``subs``; (4) baseline+mutate+revert CERTIFIES again. ``allowed`` is a
-        set of dotted paths like {'report.schema'} / {'report.checks[0].id'} /
-        {'ev.1'} / {'cache.measured'} / {'prov.file'} / {'expected_file'}.
-        mutate/revert edit st in place: st carries 'report', 'ev', 'meta', 'cache',
-        'prov' (the child provenance) and 'expected_file' (R45-5: provenance and
-        file-identity are now part of the controlled state, so R29-1/R30-2 identity
-        negatives are controlled too, not uncontrolled _rej)."""
+        (1) the BASELINE certifies; (2) the mutation matches its STRUCTURED declaration
+        ``decl`` exactly — ``md.verify``: the type-sensitive diff is nonempty, EQUALS the
+        declared structured path set, and the value at every declared path is
+        type-exactly the INDEPENDENTLY-stated declared value (so the full content of an
+        added/replaced container is compared, R49-2); (3) baseline+mutate is REJECTED
+        citing the intended rule(s) ``subs``; (4) baseline+mutate+revert CERTIFIES again
+        and is restored EXACTLY. ``decl`` is a ``Mutation`` (paths built with
+        P/K/I/LEN, e.g. ``Mutation({P("report", "checks", I(0), "status"): "PASS"})``);
+        a string path set raises. mutate/revert edit st in place: st carries 'report',
+        'ev', 'meta', 'cache', 'prov', 'expected_file', 'invoked', 'rc', 'ev_schema'."""
         def _state():
             r, e, m = _rep_full({1, 7, 8})
             r["blender"], r["file"] = EXP_BL, good_file
@@ -5069,63 +5013,53 @@ def gate_selfcheck_tests():
         _before = _copy.deepcopy(st)
         base_ok = _scan(st).ok
         mutate(st)
-        changed = _diff_paths(_before, st)
-        # R46-6: the mutation must touch EXACTLY the independently declared leaf
-        # path(s) — NONEMPTY and EQUAL to ``allowed``, not merely a subset (a no-op
-        # empty mutation satisfied ``changed <= allowed`` vacuously). R48-3: the
-        # comparison is over structured path tuples rendered to the declared strings,
-        # with a collision guard, so two distinct changes can no longer share one path.
-        single_cause = _single(changed, allowed)
+        # R49-2: structured, value-carrying single-cause verification (no rendering).
+        single_cause, _diag = md.verify(_before, st, decl)
         rejected = _rej(_scan(st), *subs)
         # R46-4: revert the ACTUAL mutated state (not a fresh re-mutation) and require
-        # it to both re-certify AND be restored EXACTLY to the pre-mutation baseline
-        # (a stateful mutation that did not fully reverse is caught by the diff).
+        # it to both re-certify AND be restored EXACTLY to the pre-mutation baseline.
         revert(st)
         reverts = _scan(st).ok and _diff_paths(_before, st) == set()
         return bool(base_ok and single_cause and rejected and reverts)
 
-    def _cl(*names):
-        """R47-4: expand cache leaf NAMES to the mirrored report+evidence declared
-        PATHS. Lets a caller state its INTENDED cache leaves INDEPENDENTLY of the override
-        block, so a smuggled extra defect — an override leaf not named here — makes the
-        actual diff exceed the declaration and is FLAGGED (exact-path equality in _ctl).
-        R48-3: honest _CACHE_OK items is [], so an items override ADDS element 0, which is
-        now its OWN path (an added element, not merely a length change) in addition to the
-        length change — a caller adding MORE than one item unions the extra ``_citem(...)``
-        indices."""
-        out = set()
-        for n in names:
-            if n == "items":
-                for base in ("report.cache_disk_usage.items", "cache.items"):
-                    out.add(base + "[len]")
-                    out.add(base + "[0]")
-            else:
-                out.add("report.cache_disk_usage.%s" % n)
-                out.add("cache.%s" % n)
-        return out
+    _CACHE_RP = P("report", "cache_disk_usage")
+    _CACHE_EP = P("cache")
 
-    def _citem(*idxs):
-        """R48-3: mirrored report+cache declared paths for ADDED items beyond element 0
-        (``_cl`` already covers the length change and element 0). A caller whose items
-        override adds N elements unions ``_citem(1, ..., N-1)``."""
-        out = set()
-        for i in idxs:
-            out.add("report.cache_disk_usage.items[%d]" % i)
-            out.add("cache.items[%d]" % i)
-        return out
+    def _cside(base, leaves):
+        """R49-2: declare cache LEAVES at structured ``base`` with INDEPENDENTLY STATED
+        post-mutation values: ``name=value`` (``GONE`` to remove a key). Each leaf is
+        expanded against the honest _CACHE_OK value into one structured path per
+        structural difference (an items list declares its LEN and every changed/added
+        element with its FULL content), so a smuggled extra leaf, a different value, or
+        extra content inside an added item makes ``md.verify`` fail."""
+        m = Mutation()
+        for name, val in leaves.items():
+            m = m | md.expand(base + P(name), _CACHE_OK.get(name, GONE), val)
+        return m
 
-    def _ctl_cache(block, declared, *subs, evidence=_CEV_UNSET):
-        """R45-5/R47-4: a CONTROLLED cache-honesty negative. MERGE the caller's
+    def _cl(**leaves):
+        """Mirrored report + evidence cache declaration (the common case)."""
+        return _cside(_CACHE_RP, leaves) | _cside(_CACHE_EP, leaves)
+
+    def _clr(**leaves):
+        """Report-side-only cache declaration (anchor-mismatch cases)."""
+        return _cside(_CACHE_RP, leaves)
+
+    def _cle(**leaves):
+        """Evidence-side-only cache declaration (anchor-mismatch cases)."""
+        return _cside(_CACHE_EP, leaves)
+
+    def _ctl_cache(block, decl, *subs, evidence=_CEV_UNSET):
+        """R45-5/R47-4/R49-2: a CONTROLLED cache-honesty negative. MERGE the caller's
         override ``block`` onto the honest _CACHE_OK baseline for the report (and for
         the evidence, unless a distinct ``evidence`` is given for the R36-1 anchor /
         fail-closed cases), require rejection citing ``subs``, and revert to _CACHE_OK.
 
-        ``declared`` is the INDEPENDENTLY-stated set of changed leaf PATHS (use ``_cl``
-        for the mirrored common case, or an explicit path set for an anchor-mismatch
-        case). It is NOT derived from ``block``: _ctl requires the actual type-sensitive
-        diff to equal ``declared`` EXACTLY, so an override carrying a SECOND defect leaf
-        that the caller did not declare is flagged — exact-path equality against an
-        override-derived declaration could never catch such a smuggled defect (R47-4)."""
+        ``decl`` is the INDEPENDENTLY-stated structured Mutation (``_cl``/``_clr``/
+        ``_cle`` with explicit leaf values, or an explicit ``Mutation``). It is NOT
+        derived from ``block``: the actual diff must equal its paths AND every declared
+        value must match exactly, so a smuggled extra leaf or a divergent value — even
+        inside an added item — is flagged (R47-4, R49-2)."""
         rep_block = {**_CACHE_OK, **block}
         if evidence is _CEV_UNSET:
             ev_block = rep_block
@@ -5135,13 +5069,14 @@ def gate_selfcheck_tests():
             ev_block = evidence
 
         def _mut(st):
-            st["report"]["cache_disk_usage"] = dict(rep_block)
-            st["cache"] = (dict(ev_block) if isinstance(ev_block, dict) else ev_block)
+            st["report"]["cache_disk_usage"] = _copy.deepcopy(rep_block)
+            st["cache"] = (_copy.deepcopy(ev_block) if isinstance(ev_block, dict)
+                           else ev_block)
 
         def _rev(st):
             st["report"]["cache_disk_usage"] = dict(_CACHE_OK)
             st["cache"] = dict(_CACHE_OK)
-        return _ctl(_mut, _rev, declared, *subs)
+        return _ctl(_mut, _rev, decl, *subs)
 
     good = (
         "  PASS  unit: x  -> ok\n"
@@ -5601,11 +5536,11 @@ def gate_selfcheck_tests():
     res.append(("gate_check R24-1: a child that failed to invoke id 13 is REJECTED for the missing invocation",
                 _ctl(lambda st: st["invoked"].__setitem__(_i13, 1),  # 13 -> dup 1
                      lambda st: st["invoked"].__setitem__(_i13, 13),
-                     {"invoked[%d]" % _i13}, "never invoked"), "rejected", "rejected"))
+                     Mutation({P("invoked", I(_i13)): 1}), "never invoked"), "rejected", "rejected"))
     res.append(("gate_check R25-1: incomplete per-id findings evidence (id 13 dropped) is REJECTED for R25-1",
                 _ctl(lambda st: st["ev"].pop(13, None),
                      lambda st: st["ev"].__setitem__(13, []),
-                     {"ev.13"}, "R25-1"), "rejected", "rejected"))
+                     Mutation({P("ev", K(13)): GONE}), "R25-1"), "rejected", "rejected"))
     # Status substitution: the report hides id 1's WARNING finding (status NA, no
     # finding) while the child recorded a real WARNING there.
     res.append(("gate_check R25-1: a swapped finding (child WARNING, report none) is REJECTED for R25-1",
@@ -5615,19 +5550,21 @@ def gate_selfcheck_tests():
                                  st["report"]["checks"][0].__setitem__(
                                      "findings", [{"status": "WARNING", "object": None,
                                                    "message": "x", "hint": None}])),
-                     {"report.checks[0].status", "report.checks[0].findings[len]",
-                      "report.checks[0].findings[0]"},   # R48-3: the removed finding is its own path
+                     Mutation({P("report", "checks", I(0), "status"): "NOT APPLICABLE",
+                               P("report", "checks", I(0), "findings", LEN): 0,
+                               # R48-3/R49-2: the removed finding is its own path (GONE)
+                               P("report", "checks", I(0), "findings", I(0)): GONE}),
                      "R25-1"), "rejected", "rejected"))
     # A genuine status difference with the SAME count: child recorded FAIL for id 1,
     # report shows WARNING.
     res.append(("gate_check R25-1: same-count different-status finding is REJECTED for R25-1",
                 _ctl(lambda st: st["ev"].__setitem__(1, [["FAIL", None, "x", None]]),
                      lambda st: st["ev"].__setitem__(1, [["WARNING", None, "x", None]]),
-                     {"ev.1[0][0]"}, "R25-1"), "rejected", "rejected"))
+                     Mutation({P("ev", K(1), I(0), I(0)): "FAIL"}), "R25-1"), "rejected", "rejected"))
     res.append(("gate_check R24-1: complete matching evidence but a bad exit is REJECTED for the exit code",
                 _ctl(lambda st: st.__setitem__("rc", 5),
                      lambda st: st.__setitem__("rc", 2),
-                     {"rc"}, "not an accepted clean verdict"), "rejected", "rejected"))
+                     Mutation({P("rc"): 5}), "not an accepted clean verdict"), "rejected", "rejected"))
 
     # ---- R26-1: the report's own VERDICTS must agree with its findings --------
     # Even with findings intact and complete evidence, the report's per-check
@@ -5645,18 +5582,19 @@ def gate_selfcheck_tests():
     res.append(("gate_check R26-1: a false overall=PASS (real WARNING) is REJECTED for R26-1",
                 _ctl(lambda st: st["report"].__setitem__("overall", "PASS"),
                      lambda st: st["report"].__setitem__("overall", "WARNING"),
-                     {"report.overall"}, "R26-1"), "rejected", "rejected"))
+                     Mutation({P("report", "overall"): "PASS"}), "R26-1"), "rejected", "rejected"))
     res.append(("gate_check R26-1: a per-check status lie (finding WARNING, status PASS) is REJECTED for R26-1",
                 _ctl(lambda st: st["report"]["checks"][0].__setitem__("status", "PASS"),
                      lambda st: st["report"]["checks"][0].__setitem__("status", "WARNING"),
-                     {"report.checks[0].status"}, "R26-1"), "rejected", "rejected"))
+                     Mutation({P("report", "checks", I(0), "status"): "PASS"}), "R26-1"), "rejected", "rejected"))
     # honest baseline: ids {1,7,8} WARNING -> summary PASS=0, WARNING=3.
     res.append(("gate_check R26-1: a faked summary distribution is REJECTED for R26-1",
                 _ctl(lambda st: (st["report"]["summary"].__setitem__("PASS", 3),
                                  st["report"]["summary"].__setitem__("WARNING", 0)),
                      lambda st: (st["report"]["summary"].__setitem__("PASS", 0),
                                  st["report"]["summary"].__setitem__("WARNING", 3)),
-                     {"report.summary.PASS", "report.summary.WARNING"}, "R26-1"),
+                     Mutation({P("report", "summary", "PASS"): 3,
+                               P("report", "summary", "WARNING"): 0}), "R26-1"),
                 "rejected", "rejected"))
 
     # ---- R27-1: customer-facing display + report metadata must match registry --
@@ -5678,23 +5616,24 @@ def gate_selfcheck_tests():
                 _ctl(lambda st: st["report"]["checks"][0].__setitem__(
                          "display", "Everything verified -- ready to render."),
                      lambda st: st["report"]["checks"][0].__setitem__("display", _HD0),
-                     {"report.checks[0].display"}, "R27-1"), "rejected", "rejected"))
+                     Mutation({P("report", "checks", I(0), "display"):
+                               "Everything verified -- ready to render."}), "R27-1"), "rejected", "rejected"))
     res.append(("gate_check R27-1: a relabelled check name is REJECTED for R27-1",
                 _ctl(lambda st: st["report"]["checks"][0].__setitem__("name", "evil relabel"),
                      lambda st: st["report"]["checks"][0].__setitem__("name", "name1"),
-                     {"report.checks[0].name"}, "R27-1"), "rejected", "rejected"))
+                     Mutation({P("report", "checks", I(0), "name"): "evil relabel"}), "R27-1"), "rejected", "rejected"))
     res.append(("gate_check R27-1: a duplicate/!=registry check id is REJECTED for R27-1",
                 _ctl(lambda st: st["report"]["checks"][1].__setitem__("id", 1),
                      lambda st: st["report"]["checks"][1].__setitem__("id", 2),
-                     {"report.checks[1].id"}, "R27-1"), "rejected", "rejected"))
+                     Mutation({P("report", "checks", I(1), "id"): 1}), "R27-1"), "rejected", "rejected"))
     res.append(("gate_check R27-1: an unexpected schema is REJECTED for R27-1",
                 _ctl(lambda st: st["report"].__setitem__("schema", 2),
                      lambda st: st["report"].__setitem__("schema", 1),
-                     {"report.schema"}, "R27-1"), "rejected", "rejected"))
+                     Mutation({P("report", "schema"): 2}), "R27-1"), "rejected", "rejected"))
     res.append(("gate_check R27-1: an unexpected summary bucket is REJECTED (not the exact five)",
                 _ctl(lambda st: st["report"]["summary"].__setitem__("SNEAKY", 0),
                      lambda st: st["report"]["summary"].pop("SNEAKY", None),
-                     {"report.summary.SNEAKY"}, "EXACTLY the five"),
+                     Mutation({P("report", "summary", "SNEAKY"): 0}), "EXACTLY the five"),
                 "rejected", "rejected"))
 
     # ---- R28-1/R28-2 + R29-1/R29-2: metadata fail-closed, provenance identity,
@@ -5713,25 +5652,25 @@ def gate_selfcheck_tests():
     res.append(("gate_check R28-1: require_meta with empty metadata is REJECTED (fail-closed) for R28-1",
                 _ctl(lambda st: st.__setitem__("meta", {}),
                      lambda st: st.__setitem__("meta", _rep_full({1, 7, 8})[2]),
-                     {"meta.%d" % i for i in range(1, 28)}, "R28-1"),
+                     Mutation({P("meta", K(i)): GONE for i in range(1, 28)}), "R28-1"),
                 "rejected", "rejected"))
     res.append(("gate_check R28-1: a report omitting a per-check metadata field is REJECTED for R28-1",
                 _ctl(lambda st: st["report"]["checks"][0].pop("name", None),
                      lambda st: st["report"]["checks"][0].__setitem__("name", "name1"),
-                     {"report.checks[0].name"}, "R28-1"), "rejected", "rejected"))
+                     Mutation({P("report", "checks", I(0), "name"): GONE}), "R28-1"), "rejected", "rejected"))
     res.append(("gate_check R28-2: a report claiming a different Blender version is REJECTED (controlled)",
                 _ctl(lambda st: st["report"].__setitem__("blender", "9.9.9"),
                      lambda st: st["report"].__setitem__("blender", EXP_BL),
-                     {"report.blender"}, "R28-2"), "rejected", "rejected"))
+                     Mutation({P("report", "blender"): "9.9.9"}), "R28-2"), "rejected", "rejected"))
     res.append(("gate_check R28-2: a report claiming a different .blend file is REJECTED (controlled)",
                 _ctl(lambda st: st["report"].__setitem__("file", "/evil/other.blend"),
                      lambda st: st["report"].__setitem__("file", good_file),
-                     {"report.file"}, "R28-2"), "rejected", "rejected"))
+                     Mutation({P("report", "file"): "/evil/other.blend"}), "R28-2"), "rejected", "rejected"))
     # R45-5: an inconsistent cache total is now a CONTROLLED cache negative.
     res.append(("gate_check R28-2: an inconsistent cache_disk_usage total is REJECTED for R28-2",
                 _ctl_cache({"total_bytes": 999,
                             "items": [{"object": "a", "bytes": 1}]},
-                           _cl("total_bytes", "items"), "R28-2"),
+                           _cl(total_bytes=999, items=[{"object": "a", "bytes": 1}]), "R28-2"),
                 "rejected", "rejected"))
 
     # R29-1: the child really scanned a DIFFERENT file that shares the fixture's
@@ -5745,18 +5684,19 @@ def gate_selfcheck_tests():
                                  st["prov"].__setitem__("file", evil_file)),
                      lambda st: (st["report"].__setitem__("file", good_file),
                                  st["prov"].__setitem__("file", good_file)),
-                     {"report.file", "prov.file"}, "R29-1"), "rejected", "rejected"))
+                     Mutation({P("report", "file"): evil_file, P("prov", "file"): evil_file}),
+                     "R29-1"), "rejected", "rejected"))
     # R29-1: absent / incomplete provenance fails CLOSED under require_provenance
     # (CONTROLLED: the honest baseline carries provenance; removing it is rejected).
     res.append(("gate_check R29-1: absent provenance is REJECTED (fail-closed) for R29-1",
                 _ctl(lambda st: st.__setitem__("prov", None),
                      lambda st: st.__setitem__("prov", {"blender": EXP_BL,
                                                         "file": good_file}),
-                     {"prov"}, "R29-1"), "rejected", "rejected"))
+                     Mutation({P("prov"): None}), "R29-1"), "rejected", "rejected"))
     res.append(("gate_check R29-1: incomplete provenance (no file) is REJECTED for R29-1",
                 _ctl(lambda st: st["prov"].pop("file", None),
                      lambda st: st["prov"].__setitem__("file", good_file),
-                     {"prov.file"}, "R29-1"), "rejected", "rejected"))
+                     Mutation({P("prov", "file"): GONE}), "R29-1"), "rejected", "rejected"))
 
     # R29-2: a verified cache figure is required; a could-not-enumerate (or the
     # legacy false-zero shape) can never certify as a clean zero.
@@ -5771,11 +5711,11 @@ def gate_selfcheck_tests():
     # rule, and reverting to _CACHE_OK re-certifies.
     res.append(("gate_check R29-2: a could-not-enumerate cache (enumerated:false) is REJECTED for R29-2",
                 _ctl_cache({"enumerated": False, "total_bytes": None, "items": []},
-                           _cl("enumerated", "total_bytes"), "R29-2"),
+                           _cl(enumerated=False, total_bytes=None), "R29-2"),
                 "rejected", "rejected"))
     res.append(("gate_check R29-2: a failed enumeration dressed as a zero (enumerated:false, total:0) is REJECTED for R29-2",
                 _ctl_cache({"enumerated": False, "total_bytes": 0},
-                           _cl("enumerated"), "R29-2"),
+                           _cl(enumerated=False), "R29-2"),
                 "rejected", "rejected"))
 
     # ---- R30-1: a SUCCESSFUL enumeration whose per-cache SIZE could not be
@@ -5789,7 +5729,9 @@ def gate_selfcheck_tests():
                             "unmeasured": 1,
                             "items": [{"object": "a", "system": "Cloth",
                                        "bytes": None}]},
-                           _cl("measured", "unmeasured", "items"), "R30-1"),
+                           _cl(measured=False, unmeasured=1,
+                               items=[{"object": "a", "system": "Cloth", "bytes": None}]),
+                           "R30-1"),
                 "rejected", "rejected"))
     # The HONEST unknown (null total, measured:false) is ACCEPTED — a truthfully
     # labelled "size unknown" is not a false zero, and the correctness scan does not
@@ -5809,7 +5751,7 @@ def gate_selfcheck_tests():
                 _ctl_cache({"enumerated": True, "measured": True,
                             "total_bytes": None, "known_subtotal_bytes": 0,
                             "unmeasured": 0, "items": []},
-                           _cl("total_bytes"), "R30-1"),
+                           _cl(total_bytes=None), "R30-1"),
                 "rejected", "rejected"))
     # A non-null total_bytes declared over an admitted unmeasured cache — a
     # confident number laid over an unknown — is REJECTED.
@@ -5819,7 +5761,9 @@ def gate_selfcheck_tests():
                             "unmeasured": 1,
                             "items": [{"object": "a", "system": "Cloth",
                                        "bytes": None}]},
-                           _cl("total_bytes", "unmeasured", "items"), "R30-1"),
+                           _cl(total_bytes=4096, unmeasured=1,
+                               items=[{"object": "a", "system": "Cloth", "bytes": None}]),
+                           "R30-1"),
                 "rejected", "rejected"))
     # An honest FULLY-measured cache (measured:true, total == known subtotal == sum
     # of item bytes) is ACCEPTED — the two-axis schema does not reject a real figure.
@@ -5841,7 +5785,9 @@ def gate_selfcheck_tests():
                             "unmeasured": 0,
                             "items": [{"object": "a", "system": "Cloth",
                                        "bytes": 4096}]},
-                           _cl("total_bytes", "known_subtotal_bytes", "items"), "R30-1"),
+                           _cl(total_bytes=4096, known_subtotal_bytes=999,
+                               items=[{"object": "a", "system": "Cloth", "bytes": 4096}]),
+                           "R30-1"),
                 "rejected", "rejected"))
 
     # ---- R30-2: _same_file must not treat two identical NONEXISTENT paths as the
@@ -5866,7 +5812,8 @@ def gate_selfcheck_tests():
                      lambda st: (st["report"].__setitem__("file", good_file),
                                  st["prov"].__setitem__("file", good_file),
                                  st.__setitem__("expected_file", good_file)),
-                     {"report.file", "prov.file", "expected_file"}, "R29-1"),
+                     Mutation({P("report", "file"): _missing, P("prov", "file"): _missing,
+                               P("expected_file"): _missing}), "R29-1"),
                 "rejected", "rejected"))
 
     # ---- R31-2: the measured/unmeasured SUMMARY fields must AGREE with the
@@ -5882,7 +5829,9 @@ def gate_selfcheck_tests():
                             "unmeasured": 0,
                             "items": [{"object": "a", "system": "Cloth",
                                        "bytes": None}]},
-                           _cl("total_bytes", "items"), "R31-2"),
+                           _cl(total_bytes=None,
+                               items=[{"object": "a", "system": "Cloth", "bytes": None}]),
+                           "R31-2"),
                 "rejected", "rejected"))
     # (b) unmeasured count disagrees with the number of null-byte items -> REJECTED.
     res.append(("gate_check R31-2: an unmeasured count disagreeing with null items is REJECTED for R31-2",
@@ -5893,8 +5842,10 @@ def gate_selfcheck_tests():
                                        "bytes": 100},
                                       {"object": "b", "system": "Cloth",
                                        "bytes": None}]},
-                           _cl("measured", "total_bytes", "known_subtotal_bytes",
-                               "unmeasured", "items") | _citem(1),  # 2 items added
+                           _cl(measured=False, total_bytes=None, known_subtotal_bytes=100,
+                               unmeasured=2,
+                               items=[{"object": "a", "system": "Cloth", "bytes": 100},
+                                      {"object": "b", "system": "Cloth", "bytes": None}]),
                            "R31-2"),
                 "rejected", "rejected"))
     # (c) measured:false asserted while EVERY item is measured -> REJECTED.
@@ -5904,8 +5855,9 @@ def gate_selfcheck_tests():
                             "unmeasured": 0,
                             "items": [{"object": "a", "system": "Cloth",
                                        "bytes": 100}]},
-                           _cl("measured", "total_bytes", "known_subtotal_bytes",
-                               "items"), "R31-2"),
+                           _cl(measured=False, total_bytes=None, known_subtotal_bytes=100,
+                               items=[{"object": "a", "system": "Cloth", "bytes": 100}]),
+                           "R31-2"),
                 "rejected", "rejected"))
     # (d) POSITIVE: an honest PARTIAL-unknown cache — one measured, one genuinely
     # unmeasured, a null total, a labelled known subtotal, and fields that match
@@ -6221,7 +6173,9 @@ def gate_selfcheck_tests():
                             "unmeasured": None,   # dropped — rejected in cert mode
                             "items": [{"object": "a", "system": "Cloth",
                                        "bytes": None}]},
-                           _cl("measured", "total_bytes", "unmeasured", "items"), "R32-2"),
+                           _cl(measured=False, total_bytes=None, unmeasured=None,
+                               items=[{"object": "a", "system": "Cloth", "bytes": None}]),
+                           "R32-2"),
                 "rejected", "rejected"))
     # POSITIVE: the SAME report with an explicit integer unmeasured that matches the
     # one null item is ACCEPTED — the rule targets the missing/garbled summary only.
@@ -6249,8 +6203,9 @@ def gate_selfcheck_tests():
     # anchor mismatch (CONTROLLED: only the evidence differs from the matched baseline).
     res.append(("gate_check R36-1: a report whose cache_disk_usage disagrees with the recorded inventory is REJECTED for R36-1",
                 _ctl_cache(dict(_CACHE_OK),
-                           {"cache.measured", "cache.total_bytes", "cache.unmeasured",
-                            "cache.items[len]", "cache.items[0]"},  # only the evidence diverges (R48-3: +item 0)
+                           # only the evidence diverges, to the independently stated real inventory
+                           _cle(measured=False, total_bytes=None, unmeasured=1,
+                                items=[{"object": "Plane", "system": "Cloth", "bytes": None}]),
                            "R36-1", evidence=dict(_CACHE_REAL)),
                 "rejected", "rejected"))
     # (positive) report matches its recorded evidence -> ACCEPTED (anchor doesn't
@@ -6265,12 +6220,9 @@ def gate_selfcheck_tests():
     # (fail-closed) no recorded cache evidence at all -> REJECTED in cert mode.
     res.append(("gate_check R36-1: a certified report with NO recorded cache evidence is REJECTED (fail-closed) for R36-1",
                 _ctl_cache(dict(_CACHE_REAL),
-                           {"report.cache_disk_usage.measured",
-                            "report.cache_disk_usage.total_bytes",
-                            "report.cache_disk_usage.unmeasured",
-                            "report.cache_disk_usage.items[len]",
-                            "report.cache_disk_usage.items[0]",  # R48-3: +item 0
-                            "cache"},
+                           _clr(measured=False, total_bytes=None, unmeasured=1,
+                                items=[{"object": "Plane", "system": "Cloth", "bytes": None}])
+                           | Mutation({P("cache"): None}),
                            "R36-1", evidence=None),
                 "rejected", "rejected"))
     # (legitimate zero preserved) a genuinely cache-free scene — report empty AND
@@ -6298,8 +6250,11 @@ def gate_selfcheck_tests():
                 _ctl_cache({"enumerated": True, "measured": False,
                             "total_bytes": None, "known_subtotal_bytes": 0,
                             "unmeasured": 1, "items": _real_items + [None]},
-                           _cl("measured", "total_bytes", "unmeasured", "items")
-                           | {"report.cache_disk_usage.items[1]"},  # R48-3: report has 2 items, evidence 1
+                           _clr(measured=False, total_bytes=None, unmeasured=1,
+                                items=[{"object": "Plane", "system": "Cloth", "bytes": None},
+                                       None])
+                           | _cle(measured=False, total_bytes=None, unmeasured=1,
+                                  items=[{"object": "Plane", "system": "Cloth", "bytes": None}]),
                            "R37-1", evidence=dict(_CACHE_REAL)),
                 "rejected", "rejected"))
     # (b) report appends a STRING item, evidence clean -> REJECTED.
@@ -6308,8 +6263,11 @@ def gate_selfcheck_tests():
                             "total_bytes": None, "known_subtotal_bytes": 0,
                             "unmeasured": 1,
                             "items": _real_items + ["sneaky-extra-cache"]},
-                           _cl("measured", "total_bytes", "unmeasured", "items")
-                           | {"report.cache_disk_usage.items[1]"},  # R48-3: report has 2 items, evidence 1
+                           _clr(measured=False, total_bytes=None, unmeasured=1,
+                                items=[{"object": "Plane", "system": "Cloth", "bytes": None},
+                                       "sneaky-extra-cache"])
+                           | _cle(measured=False, total_bytes=None, unmeasured=1,
+                                  items=[{"object": "Plane", "system": "Cloth", "bytes": None}]),
                            "R37-1", evidence=dict(_CACHE_REAL)),
                 "rejected", "rejected"))
     # (c) INDEPENDENCE: even when the recorded evidence carries the SAME non-dict item
@@ -6319,15 +6277,17 @@ def gate_selfcheck_tests():
                         "items": _real_items + [None]}
     res.append(("gate_check R37-1: a non-dict item is REJECTED even when evidence carries the same one (independent of the anchor) for R37-1",
                 _ctl_cache(dict(_malformed_block),
-                           _cl("measured", "total_bytes", "unmeasured", "items")
-                           | _citem(1),  # R48-3: malformed block has 2 items, mirrored on both sides
+                           _cl(measured=False, total_bytes=None, unmeasured=1,
+                               items=[{"object": "Plane", "system": "Cloth", "bytes": None},
+                                      None]),
                            "R37-1"), "rejected", "rejected"))
     # (d) a dict item MISSING its bytes field -> REJECTED (report == evidence).
     res.append(("gate_check R37-1: a cache item missing its bytes field is REJECTED for R37-1",
                 _ctl_cache({"enumerated": True, "measured": False, "total_bytes": None,
                             "known_subtotal_bytes": 0, "unmeasured": 1,
                             "items": [{"object": "Plane", "system": "Cloth"}]},
-                           _cl("measured", "total_bytes", "unmeasured", "items"),
+                           _cl(measured=False, total_bytes=None, unmeasured=1,
+                               items=[{"object": "Plane", "system": "Cloth"}]),
                            "R37-1"), "rejected", "rejected"))
     # (e) a dict item whose bytes is a STRING ('0') -> REJECTED (report == evidence);
     # int('0') would not crash the sum, so the type gate is what catches it.
@@ -6336,7 +6296,8 @@ def gate_selfcheck_tests():
                             "known_subtotal_bytes": 0, "unmeasured": 0,
                             "items": [{"object": "Plane", "system": "Cloth",
                                        "bytes": "0"}]},
-                           _cl("items"), "R37-1"),
+                           _cl(items=[{"object": "Plane", "system": "Cloth", "bytes": "0"}]),
+                           "R37-1"),
                 "rejected", "rejected"))
     # (f) a dict item whose object is a non-string (123) -> REJECTED (report == evidence).
     res.append(("gate_check R37-1: a cache item whose object is not a string is REJECTED for R37-1",
@@ -6344,7 +6305,8 @@ def gate_selfcheck_tests():
                             "known_subtotal_bytes": 0, "unmeasured": 1,
                             "items": [{"object": 123, "system": "Cloth",
                                        "bytes": None}]},
-                           _cl("measured", "total_bytes", "unmeasured", "items"),
+                           _cl(measured=False, total_bytes=None, unmeasured=1,
+                               items=[{"object": 123, "system": "Cloth", "bytes": None}]),
                            "R37-1"),
                 "rejected", "rejected"))
     # (g) POSITIVE: well-formed items, including a legitimate NULL byte size, with
@@ -6565,38 +6527,38 @@ def gate_selfcheck_tests():
         res.append(("gate_check R40-1: schema=%s is REJECTED (controlled, single-cause+revert) " % _sd,
                     _ctl(lambda st, _v=_sv: st["report"].__setitem__("schema", _v),
                          lambda st: st["report"].__setitem__("schema", 1),
-                         {"report.schema"}, "R40-1"),
+                         Mutation({P("report", "schema"): _sv}), "R40-1"),
                     "rejected", "rejected"))
     for _iv, _idd in ((True, "true (impersonating id 1)"), ("1", "the string '1'"),
                       (1.0, "the float 1.0")):
         res.append(("gate_check R40-1: a check id=%s is REJECTED (controlled, single-cause+revert)" % _idd,
                     _ctl(lambda st, _v=_iv: st["report"]["checks"][0].__setitem__("id", _v),
                          lambda st: st["report"]["checks"][0].__setitem__("id", 1),
-                         {"report.checks[0].id"}, "R40-1"),
+                         Mutation({P("report", "checks", I(0), "id"): _iv}), "R40-1"),
                     "rejected", "rejected"))
     res.append(("gate_check R40-1: a dropped zero-valued summary bucket is REJECTED (controlled, single-cause+revert)",
                 _ctl(lambda st: st["report"]["summary"].pop("FAIL", None),
                      lambda st: st["report"]["summary"].__setitem__("FAIL", 0),
-                     {"report.summary.FAIL"}, "R40-1"),
+                     Mutation({P("report", "summary", "FAIL"): GONE}), "R40-1"),
                 "rejected", "rejected"))
     res.append(("gate_check R40-1: a float WARNING count is REJECTED (controlled, single-cause+revert)",
                 _ctl(lambda st: st["report"]["summary"].__setitem__(
                         "WARNING", float(st["report"]["summary"]["WARNING"])),
                      lambda st: st["report"]["summary"].__setitem__(
                         "WARNING", int(st["report"]["summary"]["WARNING"])),
-                     {"report.summary.WARNING"}, "R40-1"),
+                     Mutation({P("report", "summary", "WARNING"): 3.0}), "R40-1"),
                 "rejected", "rejected"))
     res.append(("gate_check R40-1: a numeric-string WARNING count is REJECTED (controlled, single-cause+revert)",
                 _ctl(lambda st: st["report"]["summary"].__setitem__(
                         "WARNING", str(st["report"]["summary"]["WARNING"])),
                      lambda st: st["report"]["summary"].__setitem__(
                         "WARNING", int(st["report"]["summary"]["WARNING"])),
-                     {"report.summary.WARNING"}, "R40-1"),
+                     Mutation({P("report", "summary", "WARNING"): "3"}), "R40-1"),
                 "rejected", "rejected"))
     res.append(("gate_check R40-1: a bool FAIL count is REJECTED (controlled, single-cause+revert)",
                 _ctl(lambda st: st["report"]["summary"].__setitem__("FAIL", False),
                      lambda st: st["report"]["summary"].__setitem__("FAIL", 0),
-                     {"report.summary.FAIL"}, "R40-1"),
+                     Mutation({P("report", "summary", "FAIL"): False}), "R40-1"),
                 "rejected", "rejected"))
     # HONEST POSITIVE: schema=1, integer ids, exactly five integer buckets -> ACCEPTED
     # (the strict type gate never rejects an honest report).
@@ -6634,7 +6596,7 @@ def gate_selfcheck_tests():
     res.append(("gate_check R41-1: valid_cli_scan rejects a bool invoked id end-to-end (R41-1)",
                 _ctl(lambda st: st["invoked"].__setitem__(0, True),
                      lambda st: st["invoked"].__setitem__(0, 1),
-                     {"invoked[0]"}, "R41-1"), "rejected", "rejected"))
+                     Mutation({P("invoked", I(0)): True}), "R41-1"), "rejected", "rejected"))
     # Defensive: a BOOL key in the returned-findings evidence (int(True) == 1) is
     # rejected by the R42-2 canonical id-key gate, never silently coerced to id 1.
     # R47-5: now CONTROLLED again. The mutation (dict key 1 -> True) was previously a
@@ -6645,7 +6607,8 @@ def gate_selfcheck_tests():
     res.append(("gate_check R41-1/R42-2: a boolean findings-evidence key is REJECTED, not coerced to id 1",
                 _ctl(lambda st: st["ev"].__setitem__(True, st["ev"].pop(1)),
                      lambda st: st["ev"].__setitem__(1, st["ev"].pop(True)),
-                     {"ev.1", "ev.True"}, "R42-2"), "rejected", "rejected"))
+                     Mutation({P("ev", K(1)): GONE,
+                               P("ev", K(True)): [["WARNING", None, "x", None]]}), "R42-2"), "rejected", "rejected"))
 
     # ======================== R42 regressions ============================
     # R42-1: findings comparison is EXACT (type/null-preserving). The earlier
@@ -6683,7 +6646,8 @@ def gate_selfcheck_tests():
     res.append(("gate_check R42-1: a report swapping a finding's null object for \"\" is REJECTED (null != \"\")",
                 _ctl(lambda st: st["report"]["checks"][0]["findings"][0].__setitem__("object", ""),
                      lambda st: st["report"]["checks"][0]["findings"][0].__setitem__("object", None),
-                     {"report.checks[0].findings[0].object"}, "R25-1"),
+                     Mutation({P("report", "checks", I(0), "findings", I(0), "object"): ""}),
+                     "R25-1"),
                 "rejected", "rejected"))
     # report message "5" where evidence recorded int 5: str flattening must not match.
     res.append(("gate_check R42-1: a report sending \"5\" where evidence recorded int 5 is REJECTED (no str() flatten)",
@@ -6691,7 +6655,8 @@ def gate_selfcheck_tests():
                                  st["ev"].__setitem__(1, [["WARNING", None, 5, None]])),
                      lambda st: (st["report"]["checks"][0]["findings"][0].__setitem__("message", "x"),
                                  st["ev"].__setitem__(1, [["WARNING", None, "x", None]])),
-                     {"report.checks[0].findings[0].message", "ev.1[0][2]"}, "R25-1"),
+                     Mutation({P("report", "checks", I(0), "findings", I(0), "message"): "5",
+                               P("ev", K(1), I(0), I(2)): 5}), "R25-1"),
                 "rejected", "rejected"))
     # a null findings ARRAY in the report (vs a real recorded finding) is REJECTED,
     # not defaulted to [] and matched against empty.
@@ -6700,7 +6665,7 @@ def gate_selfcheck_tests():
                      lambda st: st["report"]["checks"][0].__setitem__(
                          "findings", [{"status": "WARNING", "object": None,
                                        "message": "x", "hint": None}]),
-                     {"report.checks[0].findings"}, "R25-1"), "rejected", "rejected"))
+                     Mutation({P("report", "checks", I(0), "findings"): None}), "R25-1"), "rejected", "rejected"))
 
     # R42-2: evidence id keys must be CANONICAL. "01"/" 1 "/"+1" aliasing id 1, a
     # float/bool key, two keys colliding on one id, all REJECTED; canonical ACCEPTED.
@@ -6716,16 +6681,20 @@ def gate_selfcheck_tests():
         res.append(("gate_check R42-2: a findings key %r (aliasing id 1) is REJECTED" % _alias,
                     _ctl(lambda st, a=_alias: st["ev"].__setitem__(a, st["ev"].pop(1)),
                          lambda st, a=_alias: st["ev"].__setitem__(1, st["ev"].pop(a)),
-                         {"ev.1", "ev.%s" % _alias}, "R42-2"), "rejected", "rejected"))
+                         Mutation({P("ev", K(1)): GONE,
+                                   P("ev", K(_alias)): [["WARNING", None, "x", None]]}),
+                         "R42-2"), "rejected", "rejected"))
     res.append(("gate_check R42-2: two findings keys colliding on id 1 (\"1\" and \"01\") is REJECTED",
                 _ctl(lambda st: st["ev"].__setitem__("01", st["ev"][1]),  # 1 AND 01
                      lambda st: st["ev"].pop("01", None),
-                     {"ev.01"}, "R42-2"), "rejected", "rejected"))
+                     Mutation({P("ev", K("01")): [["WARNING", None, "x", None]]}), "R42-2"), "rejected", "rejected"))
     # meta key aliasing (requires require_meta): "01" meta key rejected.
     res.append(("gate_check R42-2: a report_meta key \"01\" (aliasing id 1) is REJECTED",
                 _ctl(lambda st: st["meta"].__setitem__("01", st["meta"].pop(1)),
                      lambda st: st["meta"].__setitem__(1, st["meta"].pop("01")),
-                     {"meta.1", "meta.01"}, "R42-2"), "rejected", "rejected"))
+                     Mutation({P("meta", K(1)): GONE,
+                               P("meta", K("01")): {"display": "Warn#1", "name": "name1",
+                                                    "group": "grp1"}}), "R42-2"), "rejected", "rejected"))
 
     # R42-3: a cache block that claims measured=False while NOTHING is unmeasured
     # (empty items, unmeasured 0) is a contradiction; so is enumerated=True carrying
@@ -6734,12 +6703,12 @@ def gate_selfcheck_tests():
                 _ctl_cache({"enumerated": True, "measured": False, "unmeasured": 0,
                             "items": [], "known_subtotal_bytes": 0,
                             "total_bytes": None},
-                           _cl("measured", "total_bytes"), "R42-3"),
+                           _cl(measured=False, total_bytes=None), "R42-3"),
                 "rejected", "rejected"))
     res.append(("gate_check R42-3: enumerated=True carrying an error field is REJECTED",
                 _ctl_cache({"enumerated": True, "measured": True, "unmeasured": 0,
                             "items": [], "known_subtotal_bytes": 0, "total_bytes": 0,
-                            "error": "boom"}, _cl("error"), "R42-3"),
+                            "error": "boom"}, _cl(error="boom"), "R42-3"),
                 "rejected", "rejected"))
     # POSITIVE: an honest fully-measured cache-free scene (measured=True) still ACCEPTED.
     _r3c, _e3c, _m3c = _rep_full({1, 7, 8})
@@ -6820,10 +6789,9 @@ def gate_selfcheck_tests():
             ({"status": "warn", "object": None, "message": "x", "hint": None}, "an unknown status"),
             ({"status": "WARNING", "object": 5, "message": "x", "hint": None}, "a non-string object"),
             ({"status": "WARNING", "object": None, "message": 5, "hint": None}, "a non-string message")):
-        _decl = {_render(t) for t in _diff_paths(
-            _HF, _bad_f,
-            (("k", "str", "report"), ("k", "str", "checks"), ("i", 0),
-             ("k", "str", "findings"), ("i", 0)))}   # R48-3: render tuple diff to strings
+        # R49-2: the declaration states that finding 0 becomes EXACTLY the table's bad
+        # finding (structured paths + the bad finding's own values, no rendering).
+        _decl = md.expand(P("report", "checks", I(0), "findings", I(0)), _HF, _bad_f)
         res.append(("gate_check R43-1: a finding with %s is REJECTED (shape gate, independent of evidence)" % _why,
                     _ctl(lambda st, bf=_bad_f: st["report"]["checks"][0]["findings"].__setitem__(0, _copy.deepcopy(bf)),
                          lambda st: st["report"]["checks"][0]["findings"].__setitem__(0, dict(_HF)),
@@ -6832,7 +6800,8 @@ def gate_selfcheck_tests():
     res.append(("gate_check R43-1: a non-list findings field is REJECTED (shape gate)",
                 _ctl(lambda st: st["report"]["checks"][0].__setitem__("findings", {"status": "WARNING"}),
                      lambda st: st["report"]["checks"][0].__setitem__("findings", [dict(_HF)]),
-                     {"report.checks[0].findings"}, "R43-1"), "rejected", "rejected"))
+                     Mutation({P("report", "checks", I(0), "findings"): {"status": "WARNING"}}),
+                     "R43-1"), "rejected", "rejected"))
 
     # R43-2: the evidence/meta key set must be EXACTLY the registry — an EXTRA
     # canonical key ("28") is REJECTED, not ignored by the expected-id loop.
@@ -6840,12 +6809,13 @@ def gate_selfcheck_tests():
     res.append(("gate_check R43-2: an EXTRA findings-evidence key \"28\" (outside the registry) is REJECTED",
                 _ctl(lambda st: st["ev"].__setitem__("28", [["WARNING", None, "ghost", None]]),
                      lambda st: st["ev"].pop("28", None),
-                     {"ev.28"}, "R43-2"), "rejected", "rejected"))
+                     Mutation({P("ev", K("28")): [["WARNING", None, "ghost", None]]}), "R43-2"), "rejected", "rejected"))
     res.append(("gate_check R43-2: an EXTRA report_meta key \"28\" is REJECTED (exact registry key set)",
                 _ctl(lambda st: st["meta"].__setitem__("28", {"display": "ghost",
                                                              "name": "ghost", "group": "g"}),
                      lambda st: st["meta"].pop("28", None),
-                     {"meta.28"}, "R43-2"), "rejected", "rejected"))
+                     Mutation({P("meta", K("28")): {"display": "ghost", "name": "ghost",
+                                                     "group": "g"}}), "R43-2"), "rejected", "rejected"))
 
     # R43-3: a successful enumeration carrying an 'error' KEY — whatever its value,
     # including FALSY (null/false/0/""/[]) — is REJECTED; the production success
@@ -6854,7 +6824,7 @@ def gate_selfcheck_tests():
         _eblk = dict(_CACHE_OK)
         _eblk["error"] = _ev_err
         res.append(("gate_check R43-3: a successful enumeration with a FALSY error=%r key is REJECTED" % (_ev_err,),
-                    _ctl_cache(dict(_eblk), _cl("error"), "R43-3"),
+                    _ctl_cache(dict(_eblk), _cl(error=_ev_err), "R43-3"),
                     "rejected", "rejected"))
 
     # ======================== R44 regressions ============================
@@ -6878,11 +6848,16 @@ def gate_selfcheck_tests():
     res.append(("gate_check R44-4: returned_findings given as a LIST (of pairs) is REJECTED (not coerced to a map)",
                 _ctl(lambda st: st.__setitem__("ev", [[k, v] for k, v in st["ev"].items()]),
                      lambda st: st.__setitem__("ev", dict(_rep_full({1, 7, 8})[1])),
-                     {"ev"}, "R44-4"), "rejected", "rejected"))
+                     Mutation({P("ev"): [[i, ([["WARNING", None, "x", None]]
+                                              if i in (1, 7, 8) else [])]
+                                         for i in range(1, 28)]}), "R44-4"), "rejected", "rejected"))
     res.append(("gate_check R44-4: report_meta given as a LIST (of pairs) is REJECTED",
                 _ctl(lambda st: st.__setitem__("meta", [[k, v] for k, v in st["meta"].items()]),
                      lambda st: st.__setitem__("meta", dict(_rep_full({1, 7, 8})[2])),
-                     {"meta"}, "R44-4"), "rejected", "rejected"))
+                     Mutation({P("meta"): [[i, {"display": ("Warn#%d" if i in (1, 7, 8)
+                                                            else "NA#%d") % i,
+                                                "name": "name%d" % i, "group": "grp%d" % i}]
+                                           for i in range(1, 28)]}), "R44-4"), "rejected", "rejected"))
 
     # R44-5: display/name/group are TEXT. A NUMERIC value matching in BOTH the report
     # and the recorded meta is REJECTED (strings required independently).
@@ -6895,7 +6870,8 @@ def gate_selfcheck_tests():
                                             st["meta"][1].__setitem__(f, 123)),
                          lambda st, f=_mf: (st["report"]["checks"][0].__setitem__(f, _HM1[f]),
                                             st["meta"][1].__setitem__(f, _HM1[f])),
-                         {"report.checks[0].%s" % _mf, "meta.1.%s" % _mf}, "R44-5"),
+                         Mutation({P("report", "checks", I(0), _mf): 123,
+                                   P("meta", K(1), _mf): 123}), "R44-5"),
                     "rejected", "rejected"))
 
     # R43-4: the CONTROLLED helper _ctl catches a smuggled SIMULTANEOUS defect THROUGH
@@ -6905,12 +6881,12 @@ def gate_selfcheck_tests():
     _ctl_clean = _ctl(
         lambda st: st["report"].__setitem__("blender", "9.9.9"),
         lambda st: st["report"].__setitem__("blender", EXP_BL),
-        {"report.blender"}, "R28-2")
+        Mutation({P("report", "blender"): "9.9.9"}), "R28-2")
     _ctl_dirty_partialrevert = _ctl(
         lambda st: (st["report"].__setitem__("blender", "9.9.9"),
                     st["report"].__setitem__("schema", True)),
         lambda st: st["report"].__setitem__("blender", EXP_BL),
-        {"report.blender"}, "R28-2")
+        Mutation({P("report", "blender"): "9.9.9"}), "R28-2")
     res.append(("gate_check R43-4: _ctl ACCEPTS a clean single-mutation (R28-2) but REJECTS a schema+blender double-defect (partial revert) through the REAL shared helper",
                 (_ctl_clean is True) and (_ctl_dirty_partialrevert is False),
                 "clean-pass/dirty-flagged", "clean-pass/dirty-flagged"))
@@ -6926,11 +6902,11 @@ def gate_selfcheck_tests():
                     st["report"].__setitem__("schema", True)),
         lambda st: (st["report"].__setitem__("blender", EXP_BL),
                     st["report"].__setitem__("schema", 1)),   # BOTH reverted
-        {"report.blender"}, "R28-2")
+        Mutation({P("report", "blender"): "9.9.9"}), "R28-2")
     _r44_single = _ctl(
         lambda st: st["report"].__setitem__("schema", True),
         lambda st: st["report"].__setitem__("schema", 1),
-        {"report.schema"}, "R40-1")
+        Mutation({P("report", "schema"): True}), "R40-1")
     res.append(("gate_check R44-2: _ctl FLAGS a both-mutated+both-reverted double-defect (reversion restores, but the path-diff shows two paths) while ACCEPTING the genuine single mutation",
                 (_r44_full_revert is False) and (_r44_single is True),
                 "double-flagged/single-accepted", "double-flagged/single-accepted"))
@@ -6938,7 +6914,7 @@ def gate_selfcheck_tests():
     res.append(("gate_check R44-2: the single-cause diff is TYPE-sensitive (schema int 1 -> bool True is one path, accepted)",
                 _ctl(lambda st: st["report"].__setitem__("schema", True),
                      lambda st: st["report"].__setitem__("schema", 1),
-                     {"report.schema"}, "R40-1") is True,
+                     Mutation({P("report", "schema"): True}), "R40-1") is True,
                 "accepted", "accepted"))
 
     # ======================== R45 regressions ============================
@@ -7014,7 +6990,7 @@ def gate_selfcheck_tests():
                     st["report"]["checks"][0].__setitem__("status", "PASS")),
         lambda st: (st["report"].__setitem__("schema", 1),
                     st["report"]["checks"][0].__setitem__("status", "WARNING")),
-        {"report.schema"},  # declares ONE path; the mutation touched TWO
+        Mutation({P("report", "schema"): True}),  # declares ONE path; the mutation touched TWO
         "R40-1")
     res.append(("gate_check R45-4: _ctl FLAGS a two-leaf mutation that declares only one path (exact single-cause, not subtree)",
                 _r45_underdeclared is False,
@@ -7080,7 +7056,8 @@ def gate_selfcheck_tests():
         lambda st: (st["report"].__setitem__("schema", True),
                     st["report"]["checks"][0].__setitem__("status", "PASS")),
         lambda st: st["report"].__setitem__("schema", 1),   # checks[0].status NOT reverted
-        {"report.schema", "report.checks[0].status"}, "R40-1")
+        Mutation({P("report", "schema"): True,
+                  P("report", "checks", I(0), "status"): "PASS"}), "R40-1")
     res.append(("gate_check R46-4: _ctl FLAGS a mutation whose revert does not EXACTLY restore the baseline",
                 _r46_partial is False, "flagged", "flagged"))
 
@@ -7099,10 +7076,11 @@ def gate_selfcheck_tests():
     # cache override that merges back to the honest baseline (no change) is FLAGGED by
     # _ctl_cache — an empty "tamper" can never vacuously pass.
     res.append(("gate_check R46-6: _ctl FLAGS a no-op mutation that declares a path but changes nothing",
-                _ctl(lambda st: None, lambda st: None, {"report.schema"}, "R40-1") is False,
+                _ctl(lambda st: None, lambda st: None,
+                     Mutation({P("report", "schema"): 2}), "R40-1") is False,
                 "flagged", "flagged"))
     res.append(("gate_check R46-6: _ctl_cache FLAGS a cache override that merges back to the honest baseline (no change)",
-                _ctl_cache({"total_bytes": 0}, _cl("total_bytes"), "R29-2") is False,
+                _ctl_cache({"total_bytes": 0}, _cl(total_bytes=0), "R29-2") is False,
                 "flagged", "flagged"))
 
     # ======================== R47 regressions ============================
@@ -7152,23 +7130,23 @@ def gate_selfcheck_tests():
     # (error) is FLAGGED, because the actual diff exceeds the independent declaration
     # — exact-path equality against an override-derived declaration could not.
     res.append(("gate_check R47-4: _ctl_cache FLAGS a smuggled second defect not in the independent declaration",
-                _ctl_cache({"error": "boom", "total_bytes": -1}, _cl("error"),
+                _ctl_cache({"error": "boom", "total_bytes": -1}, _cl(error="boom"),
                            "R42-3") is False, "flagged", "flagged"))
     # R47-5: _diff_paths is TYPE-SENSITIVE on dict keys — an int key and its bool twin
     # are distinct, so a key-type swap is a visible change (not collapsed by Python).
     res.append(("gate_check R47-5: _diff_paths distinguishes an int dict key from its bool twin",
-                {_render(t) for t in _diff_paths({1: "x"}, {True: "x"})} == {"1", "True"},
+                _diff_paths({1: "x"}, {True: "x"}) == {P(K(1)), P(K(True))},
                 "distinguished", "distinguished"))
     # R47-6: the evidence ENVELOPE schema must be the integer 1. Tampering it (to
     # false, or deleting it to null) is REJECTED — controlled, single-cause.
     res.append(("gate_check R47-6: an evidence-envelope schema tampered to false is REJECTED for R47-6",
                 _ctl(lambda st: st.__setitem__("ev_schema", False),
                      lambda st: st.__setitem__("ev_schema", 1),
-                     {"ev_schema"}, "R47-6"), "rejected", "rejected"))
+                     Mutation({P("ev_schema"): False}), "R47-6"), "rejected", "rejected"))
     res.append(("gate_check R47-6: an evidence-envelope schema deleted (null) is REJECTED for R47-6",
                 _ctl(lambda st: st.__setitem__("ev_schema", None),
                      lambda st: st.__setitem__("ev_schema", 1),
-                     {"ev_schema"}, "R47-6"), "rejected", "rejected"))
+                     Mutation({P("ev_schema"): None}), "R47-6"), "rejected", "rejected"))
 
     # ======================== R48 regressions ============================
     # R48-1: the summary RECORD TYPE must match the sentinel kind. An acceptance-form
@@ -7220,33 +7198,31 @@ def gate_selfcheck_tests():
                                 + _R48_HONEST, exit_code=0, min_total=700,
                                 expected_version="5.2.3").ok is True,
                 "accepted", "accepted"))
-    # R48-3: _diff_paths uses structured TYPED PATH TUPLES, so two structurally-distinct
-    # changes no longer collapse onto one dotted string. The reviewer's exact example — a
-    # list-length change under key "items" PLUS a literal sibling key "items[len]" — now
-    # yields TWO distinct paths; _single's collision guard flags any rendering collapse.
+    # R48-3 (now via the shared mutation_decl module): _diff_paths uses structured TYPED
+    # PATH TUPLES, so two structurally-distinct changes never collapse. The reviewer's
+    # example — a list-length change under key "items" PLUS a literal sibling key
+    # "items[len]" — yields TWO distinct structured paths. (They RENDER alike, which no
+    # longer matters: since R49-2 nothing compares rendered text.)
     _r48a = _diff_paths({"items": [1]}, {"items": [1, 2], "items[len]": 99})
-    _len_path = (("k", "str", "items"), ("len",))      # the list-length change under "items"
-    _key_path = (("k", "str", "items[len]"),)          # the literal sibling key "items[len]"
+    _len_path = P("items", LEN)          # the list-length change under "items"
+    _key_path = P("items[len]")          # the literal sibling key "items[len]"
     res.append(("gate_check R48-3: a list-length change and a literal 'items[len]' key are DISTINCT structured paths (the old string form collapsed them)",
                 _len_path in _r48a and _key_path in _r48a and _len_path != _key_path
-                and len({_render(t) for t in _r48a}) < len(_r48a),  # they render-collide -> caught by the guard
-                "distinct+collision-detected", "distinct+collision-detected"
-                if (_len_path in _r48a and _key_path in _r48a) else "collapsed"))
-    # R48-3: a smuggled APPENDED array element is its own path, not hidden behind [len].
+                and _render(_len_path) == _render(_key_path),  # render alike; compared structurally
+                "distinct", "distinct" if (_len_path in _r48a and _key_path in _r48a)
+                else "collapsed"))
+    # R48-3: a smuggled APPENDED array element is its own path, not hidden behind LEN.
     _r48b = _diff_paths({"x": [{"a": 1}]},
                         {"x": [{"a": 1}, {"a": 9, "SMUGGLED": True}]})
-    _r48b_r = {_render(t) for t in _r48b}
     res.append(("gate_check R48-3: an appended array element is inspected (its index is a path), not merely length",
-                "x[len]" in _r48b_r and "x[1]" in _r48b_r,
-                "element visible", "element visible" if "x[1]" in _r48b_r else "hidden"))
-    # R48-3: _single FLAGS a declared set that cannot distinguish a collapsed diff — a
-    # two-change diff rendering to one declared string is NOT single-cause. (Synthesised
-    # directly: two distinct structured paths that render identically.)
-    _p1 = (("k", "str", "items"), ("len",))
-    _p2 = (("k", "str", "items[len]"),)
-    res.append(("gate_check R48-3: _single's collision guard FLAGS two distinct paths that render to one string",
-                _single({_p1, _p2}, {"items[len]"}) is False,
-                "flagged", "flagged"))
+                P("x", LEN) in _r48b and P("x", I(1)) in _r48b,
+                "element visible", "element visible" if P("x", I(1)) in _r48b else "hidden"))
+    # R48-3 -> R49-2: the collapsed pair can no longer impersonate ONE declared change:
+    # declaring only the length change leaves the literal key undeclared -> NOT single-cause.
+    _c48a, _ = md.verify({"items": [1]}, {"items": [1, 2], "items[len]": 99},
+                         Mutation({P("items", LEN): 2, P("items", I(1)): 2}))
+    res.append(("gate_check R48-3/R49-2: a declaration naming only the length change FLAGS the smuggled literal 'items[len]' key",
+                _c48a is False, "flagged", "flagged" if _c48a is False else "accepted"))
     # R48-4: the child-written declared exit code must be an EXACT integer equal to the
     # real process exit — a float 2.9 (which int()-coerces to 2) or a bool is rejected;
     # an exact int that agrees is accepted.
@@ -7263,6 +7239,188 @@ def gate_selfcheck_tests():
                 gc.valid_cli_report(2, _r48rep, allowed_codes=(0, 1, 2),
                                     declared_code=2).ok is True,
                 "accepted", "accepted"))
+
+    # ======================== R49 regressions ============================
+    # R49-1: the SUMMARY goes through the same record classifier as the sentinel. A
+    # line that presents itself as a summary (a recognized lead-in, or the count shape
+    # anywhere) but is not a complete, strict summary record is MALFORMED and fatal —
+    # even beside an honest summary + sentinel, which used to certify.
+    _R49_H = ("Blender 5.2.3 LTS  |  954 passed, 0 failed, 954 total\n"
+              "SUITE_DONE version=5.2.3 passed=954 failed=0 total=954 "
+              "expected=954 consistent=yes ok=yes\n")
+    for _extra, _why in (
+            ("Blender 5.2.3 LTS  |  953 passed, 1 failed, 954 total INVALID\n",
+             "a contradictory suite summary with trailing junk"),
+            ("Blender 5.2.3 LTS  |  953 passed, 1 failed\n",
+             "a truncated suite summary"),
+            ("NOTE: 953 passed, 1 failed, 954 total\n",
+             "a summary-shaped count line with a foreign lead-in"),
+            ("  Blender 5.2.3 LTS  |  953 passed, 1 failed, 954 total\n",
+             "an indented contradictory summary")):
+        res.append(("gate_check R49-1: honest log + %s is REJECTED (malformed summary record)" % _why,
+                    _rej(gc.evaluate_log(_R49_H + _extra, exit_code=0, min_total=700,
+                                         expected_version="5.2.3"), "R49-1"),
+                    "rejected", "rejected"))
+    _R49_A = ("Windows functional acceptance: 118 passed, 0 failed, 118 total\n"
+              "ACCEPT_DONE version=5.2.3 passed=118 failed=0 total=118 "
+              "expected=118 consistent=yes ok=yes\n")
+    res.append(("gate_check R49-1: honest acceptance log + a forged acceptance summary with a trailing clause is REJECTED",
+                _rej(gc.evaluate_log(_R49_A + "Windows functional acceptance: 117 passed, "
+                                     "1 failed, 118 total -- FORGED\n", exit_code=0,
+                                     min_total=25, sentinel_keyword="ACCEPT_DONE",
+                                     expected_version="5.2.3"), "R49-1"),
+                "rejected", "rejected"))
+    res.append(("gate_check R49-1: a DUPLICATED summary record is REJECTED (the summary must be unique)",
+                _rej(gc.evaluate_log(_R49_H.splitlines(True)[0] + _R49_H, exit_code=0,
+                                     min_total=700, expected_version="5.2.3"),
+                     "multiple summary records"), "rejected", "rejected"))
+    # Independence: Blender's real startup banner and acceptance's real header line are
+    # NOT summary openers, so an honest log carrying them still certifies.
+    res.append(("gate_check R49-1: an honest log with the real Blender banner + acceptance header is still ACCEPTED",
+                gc.evaluate_log("Blender 5.2.3 LTS (hash 1a2b3c built 2026-10-22 01:02:03)\n"
+                                "Windows functional acceptance \u2014 Blender 5.2.3 LTS\n"
+                                + _R49_H, exit_code=0, min_total=700,
+                                expected_version="5.2.3").ok is True,
+                "accepted", "accepted"))
+    # A record hidden after a Unicode line separator / vertical tab (rendered as its own
+    # line by many viewers) is classified as a line-start record, not ignored mid-line.
+    res.append(("gate_check R49-1: a contradictory SUITE_DONE after a \\u2028 line separator is REJECTED (every line boundary counts)",
+                _rej(gc.evaluate_log(_R49_H + "note SUITE_DONE version=5.2.3 passed=953 "
+                                     "failed=1 total=954 expected=954 consistent=no ok=no "
+                                     "INVALID\n", exit_code=0, min_total=700,
+                                     expected_version="5.2.3"), "R48-2"),
+                "rejected", "rejected"))
+    res.append(("gate_check R49-1: a contradictory summary after a vertical tab is REJECTED",
+                _rej(gc.evaluate_log(_R49_H + "note\x0bBlender 5.2.3 LTS  |  953 passed, "
+                                     "1 failed, 954 total\n", exit_code=0, min_total=700,
+                                     expected_version="5.2.3"), "R49-1"),
+                "rejected", "rejected"))
+    res.append(("gate_check R49-1: the honest acceptance log alone is still ACCEPTED",
+                gc.evaluate_log(_R49_A, exit_code=0, min_total=25,
+                                sentinel_keyword="ACCEPT_DONE",
+                                expected_version="5.2.3").ok is True,
+                "accepted", "accepted"))
+
+    # R49-2: structured, VALUE-CARRYING declarations end-to-end. A container ADDITION
+    # whose content carries a smuggled extra field passes a paths-only check (the
+    # changed path set equals the declared one) but FAILS the value check.
+    _r49_blk = {"enumerated": True, "measured": False, "total_bytes": 0,
+                "known_subtotal_bytes": 0, "unmeasured": 1,
+                "items": [{"object": "a", "system": "Cloth", "bytes": None,
+                           "SMUGGLED": True}]}
+    _r49_decl = _cl(measured=False, unmeasured=1,
+                    items=[{"object": "a", "system": "Cloth", "bytes": None}])
+    _r49_paths_match = (_diff_paths({"report": {"cache_disk_usage": dict(_CACHE_OK)},
+                                     "cache": dict(_CACHE_OK)},
+                                    {"report": {"cache_disk_usage": dict(_r49_blk)},
+                                     "cache": dict(_r49_blk)}) == _r49_decl.paths())
+    res.append(("gate_check R49-2: an ADDED cache item carrying a smuggled field is FLAGGED (path set matches; declared VALUE does not)",
+                _r49_paths_match and _ctl_cache(dict(_r49_blk), _r49_decl, "R30-1") is False,
+                "flagged", "flagged"))
+    res.append(("gate_check R49-2: the same tamper WITHOUT the smuggled field matches its declaration (positive control)",
+                _ctl_cache({"enumerated": True, "measured": False, "total_bytes": 0,
+                            "known_subtotal_bytes": 0, "unmeasured": 1,
+                            "items": [{"object": "a", "system": "Cloth", "bytes": None}]},
+                           _r49_decl, "R30-1") is True,
+                "accepted", "accepted"))
+    # A container REPLACEMENT (dict evidence -> list of pairs) that smuggles an extra
+    # pair beyond the independently-declared replacement value is FLAGGED.
+    res.append(("gate_check R49-2: a container REPLACEMENT carrying an extra smuggled element is FLAGGED",
+                _ctl(lambda st: st.__setitem__("ev", [[k, v] for k, v in st["ev"].items()]
+                                               + [[28, []]]),
+                     lambda st: st.__setitem__("ev", dict(_rep_full({1, 7, 8})[1])),
+                     Mutation({P("ev"): [[i, ([["WARNING", None, "x", None]]
+                                              if i in (1, 7, 8) else [])]
+                                         for i in range(1, 28)]}), "R44-4") is False,
+                "flagged", "flagged"))
+    # A scalar mutation whose value differs from the declared value is FLAGGED.
+    res.append(("gate_check R49-2: a mutation to a value OTHER than the declared one is FLAGGED (overall PASS vs declared FAIL)",
+                _ctl(lambda st: st["report"].__setitem__("overall", "PASS"),
+                     lambda st: st["report"].__setitem__("overall", "WARNING"),
+                     Mutation({P("report", "overall"): "FAIL"}), "R26-1") is False,
+                "flagged", "flagged"))
+    # Type-exact values: declaring int 3 for a float 3.0 mutation is FLAGGED.
+    res.append(("gate_check R49-2: declared values are TYPE-exact (declared int 3, actual float 3.0) -> FLAGGED",
+                _ctl(lambda st: st["report"]["summary"].__setitem__("WARNING", 3.0),
+                     lambda st: st["report"]["summary"].__setitem__("WARNING", 3),
+                     Mutation({P("report", "summary", "WARNING"): 3}), "R40-1") is False,
+                "flagged", "flagged"))
+    # String declarations are REFUSED outright (rendering is diagnostics-only), and an
+    # ambiguous bare-int path segment is refused by the constructor.
+    try:
+        _ctl(lambda st: st["report"].__setitem__("overall", "PASS"),
+             lambda st: st["report"].__setitem__("overall", "WARNING"),
+             {"report.overall"}, "R26-1")
+        _r49_str = "accepted"
+    except TypeError:
+        _r49_str = "refused"
+    res.append(("gate_check R49-2: a STRING path-set declaration is REFUSED (TypeError), never rendered-compared",
+                _r49_str == "refused", "refused", _r49_str))
+    try:
+        P("ev", 1)
+        _r49_seg = "accepted"
+    except TypeError:
+        _r49_seg = "refused"
+    res.append(("gate_check R49-2: P() refuses an ambiguous bare-int segment (index vs typed key)",
+                _r49_seg == "refused", "refused", _r49_seg))
+    res.append(("gate_check R49-2: both test layers share ONE diff/declaration implementation",
+                _diff_paths is md.diff_paths and not hasattr(md, "_single"),
+                "shared", "shared"))
+
+    # R49-3: absent vs malformed optional declarations. OMITTING an optional
+    # declaration is absent; SUPPLYING null is malformed and rejected — never read as
+    # absent (an explicit declared_code=None used to skip the agreement check).
+    res.append(("gate_check R49-3: an explicitly supplied null declared exit code is REJECTED",
+                _rej(gc.valid_cli_report(2, _r48rep, allowed_codes=(0, 1, 2),
+                                         declared_code=None), "R49-3"),
+                "rejected", "rejected"))
+    res.append(("gate_check R49-3: an OMITTED declared exit code is absent and ACCEPTED",
+                gc.valid_cli_report(2, _r48rep, allowed_codes=(0, 1, 2)).ok is True,
+                "accepted", "accepted"))
+    res.append(("gate_check R49-3: explicit ABSENT for the declared exit code is ACCEPTED (same as omitting it)",
+                gc.valid_cli_report(2, _r48rep, allowed_codes=(0, 1, 2),
+                                    declared_code=gc.ABSENT).ok is True,
+                "accepted", "accepted"))
+    res.append(("gate_check R49-3: a numeric-STRING declared exit code '2' is REJECTED (no coercion)",
+                _rej(gc.valid_cli_report(2, _r48rep, allowed_codes=(0, 1, 2),
+                                         declared_code="2"), "R48-4"),
+                "rejected", "rejected"))
+    res.append(("gate_check R49-3: a numeric-STRING real return code '2' is REJECTED (no int() coercion)",
+                _rej(gc.valid_cli_report("2", _r48rep, allowed_codes=(0, 1, 2)),
+                     "not an accepted clean verdict"), "rejected", "rejected"))
+    res.append(("gate_check R49-3: evaluate_log with an explicitly null exit code is REJECTED",
+                _rej(gc.evaluate_log(_R49_H, exit_code=None, min_total=700,
+                                     expected_version="5.2.3"), "R49-3"),
+                "rejected", "rejected"))
+    res.append(("gate_check R49-3: evaluate_log with the exit code OMITTED is ACCEPTED (absent)",
+                gc.evaluate_log(_R49_H, min_total=700,
+                                expected_version="5.2.3").ok is True,
+                "accepted", "accepted"))
+    res.append(("gate_check R49-3: evaluate_log with a bool exit code False is REJECTED (not an int)",
+                _rej(gc.evaluate_log(_R49_H, exit_code=False, min_total=700,
+                                     expected_version="5.2.3"), "R48-4"),
+                "rejected", "rejected"))
+    res.append(("gate_check R49-3: require_marker with an explicitly null exit code is REJECTED",
+                _rej(gc.require_marker("%s\n" % _R46_MARK, _R46_MARK, exit_code=None),
+                     "R49-3"), "rejected", "rejected"))
+    _r49r, _r49e, _r49m = _rep_full({1, 7, 8})
+    for _kw in ("report_meta", "provenance", "cache_evidence", "evidence_schema"):
+        res.append(("gate_check R49-3: valid_cli_scan with an explicitly null %s is REJECTED (malformed, not absent)" % _kw,
+                    _rej(gc.valid_cli_scan(2, _json.dumps(_r49r), full27, _r49e, full27,
+                                           allowed_codes=(0, 1, 2), **{_kw: None}),
+                         "R49-3"), "rejected", "rejected"))
+    res.append(("gate_check R49-3: valid_cli_scan with those optional declarations OMITTED is ACCEPTED (absent)",
+                gc.valid_cli_scan(2, _json.dumps(_r49r), full27, _r49e, full27,
+                                  allowed_codes=(0, 1, 2)).ok is True,
+                "accepted", "accepted"))
+    res.append(("gate_check R49-3: valid_cli_scan with null REQUIRED findings evidence is REJECTED",
+                _rej(gc.valid_cli_scan(2, _json.dumps(_r49r), full27, None, full27,
+                                       allowed_codes=(0, 1, 2)), "R49-3"),
+                "rejected", "rejected"))
+    res.append(("gate_check R49-3: valid_cli_scan with a non-object provenance (string) is REJECTED, not crashed on",
+                _rej(gc.valid_cli_scan(2, _json.dumps(_r49r), full27, _r49e, full27,
+                                       allowed_codes=(0, 1, 2), provenance="5.2.3"),
+                     "R29-1"), "rejected", "rejected"))
     return res
 
 
@@ -7303,9 +7461,9 @@ EXPECTED_GROUP_COUNTS = {
     "hash_edge2_tests": 30,
     "hash_fluid_tests": 93,
     "hash_gn_tests": 75,
-    "gate_selfcheck_tests": 255,
+    "gate_selfcheck_tests": 289,
     "couldnt_verify_tests": 7,
-}  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 1000
+}  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 1034
 
 
 def main():

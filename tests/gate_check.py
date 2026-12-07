@@ -186,6 +186,140 @@ CHECK_INTERNAL_ERROR = "This check could not run (internal error)"
 # Distinguishes "caller passed declared_code=None" from "caller passed nothing".
 _UNSET = object()
 
+# ===========================================================================
+# R49: CONSOLIDATED VALIDATION LAYER
+#
+# Two families of rules had grown one patch at a time across R17..R48. R49 puts
+# each family behind ONE mechanism that every caller goes through:
+#
+#  (A) OPTIONAL DECLARATIONS (R49-3). Every optional input the gate accepts — a
+#      process exit code handed to evaluate_log/require_marker, the child-written
+#      declared exit code, and the optional evidence containers of valid_cli_scan
+#      (report_meta, provenance, cache_evidence, evidence_schema) — is in exactly
+#      one of two states:
+#        * ABSENT: the caller did not supply it (the default ``ABSENT`` sentinel).
+#          An absent optional declaration is skipped (or, in certification mode,
+#          fails closed as missing where the rule requires it).
+#        * SUPPLIED: ANY value the caller passed — INCLUDING an explicit ``None``.
+#          A supplied declaration must be well-formed; ``None``/null is malformed,
+#          never silently read as "absent". Before R49, ``declared_code=None`` (and
+#          a garbled exit-code sidecar the parent turned into None) skipped the
+#          exit-code agreement check entirely.
+#
+#  (B) LOG RECORDS (R49-1). Every completion record kind — the SUITE_DONE /
+#      ACCEPT_DONE sentinel AND the "N passed, M failed, T total" summary — is
+#      classified line by line through ``_classify_records``: a line is a STRICT
+#      record, or (if it merely LOOKS like that record — an "opener" pattern) a
+#      MALFORMED record, which is fatal; anything else is ignored. R48-2 applied
+#      this to the sentinel only, so a contradictory summary line ("... 953 passed,
+#      1 failed, 954 total INVALID") beside an honest one stayed invisible.
+# ===========================================================================
+
+ABSENT = _UNSET   # public name for "this optional declaration was not supplied"
+
+
+def _is_int(x):
+    """A REAL int — never a bool (bool subclasses int), float, string or None."""
+    return isinstance(x, int) and not isinstance(x, bool)
+
+
+def _exit_decl(name, value, reasons, nonzero_fatal=False):
+    """R49-3: validate one OPTIONAL exit-code declaration in place.
+
+    Returns ``ABSENT`` if the caller supplied nothing, the int if it is a well-formed
+    exit code, or ``None`` if it was supplied but MALFORMED (a reason is appended).
+    An explicit ``None`` is malformed (R49-3), as is any non-int — a bool, a float
+    such as 2.9, or a numeric string (R48-4: never coerced with ``int()``). With
+    ``nonzero_fatal`` a well-formed but nonzero code is also a reason (the log
+    gates' "process exit code != 0")."""
+    if value is _UNSET:
+        return _UNSET
+    if value is None:
+        reasons.append("%s was explicitly supplied as null; an optional declaration "
+                       "is either OMITTED (absent) or a real int — a supplied null is "
+                       "malformed, never read as absent (R49-3)" % name)
+        return None
+    if not _is_int(value):
+        reasons.append("%s %r is not an integer; it must be a real int, never a value "
+                       "that merely coerces to one (bool/float/string) (R48-4/R49-3)"
+                       % (name, value))
+        return None
+    if nonzero_fatal and value != 0:
+        reasons.append("process exit code %s != 0" % value)
+    return value
+
+
+def _container_decl(name, value, kind, reasons, tag):
+    """R49-3: validate one OPTIONAL evidence-container declaration.
+
+    Returns ``(state, value)`` where state is "absent" (not supplied), "ok" (a value
+    of the required container ``kind``), or "malformed" (supplied but null or of the
+    wrong type — a reason citing ``tag`` is appended, and value is returned as None).
+    Callers then apply their own absent-vs-required policy."""
+    if value is _UNSET:
+        return "absent", None
+    if value is None:
+        reasons.append("%s was explicitly supplied as null; a supplied evidence "
+                       "declaration must be a JSON %s, and a null is malformed — it "
+                       "is never treated as merely absent (R49-3/%s)"
+                       % (name, kind.__name__ if kind is not dict else "object", tag))
+        return "malformed", None
+    if not isinstance(value, kind):
+        reasons.append("%s is not a JSON %s (got %s); a list or other container "
+                       "cannot impersonate it (%s)"
+                       % (name, "object" if kind is dict else kind.__name__,
+                          type(value).__name__, tag))
+        return "malformed", None
+    return "ok", value
+
+
+def _classify_records(text, strict_re, openers):
+    """R49-1: the ONE classifier for every completion-record kind.
+
+    Splits ``text`` into lines and returns ``(matches, malformed)``: ``matches`` are
+    the regex matches of lines that are COMPLETE, well-formed records under
+    ``strict_re`` (matched against the single line); ``malformed`` are the lines
+    that are NOT strict records yet match any ``openers`` pattern — they present
+    themselves as that record kind, so a malformed or contradictory one is fatal
+    rather than invisible. Every other line is ignored.
+
+    A "line" is delimited by EVERY Python line boundary (``str.splitlines``: \\n,
+    \\r\\n, a lone \\r, \\v, \\f, \\x1c-\\x1e, \\x85, \\u2028, \\u2029), not just \\n — a
+    record placed after a vertical tab or a Unicode line separator, which many viewers
+    render as a line of its own, is classified as a line-start record rather than
+    hidden mid-line. (CRLF is one boundary, so Windows logs classify as before.)"""
+    matches, malformed = [], []
+    for line in text.splitlines():
+        m = strict_re.match(line)
+        if m is not None:
+            matches.append(m)
+        elif any(o.search(line) for o in openers):
+            malformed.append(line.rstrip("\r"))
+    return matches, malformed
+
+
+def _sentinel_openers(keyword):
+    # R48-2: a line that OPENS with the sentinel keyword as its own token presents
+    # itself as a completion record. ("INVALID_SUITE_DONE ..." does not: the
+    # "INVALID_" prefix precedes the keyword, so it is ignored per R46-2.)
+    return (re.compile(r"^[ \t]*" + re.escape(keyword) + r"(?![\w])"),)
+
+
+# R49-1: a line presents itself as a SUMMARY record if it opens with either
+# recognized summary lead-in (the suite's "Blender <ver> ... |" or acceptance's
+# "Windows functional acceptance:"), OR carries the "N passed, M failed, T total"
+# count shape anywhere (case-insensitive). Any such line that is not a STRICT
+# summary record is malformed and fatal — a contradictory summary can no longer
+# sit beside an honest one unseen. (Blender's own startup banner "Blender 5.2.3
+# LTS (hash ...)" has no "|" and no count shape, so it is not a summary opener;
+# acceptance's header "Windows functional acceptance — Blender ..." has no ":".)
+_SUMMARY_OPENERS = (
+    re.compile(r"^[ \t]*Blender[ \t]+\S+[^\n|]*\|"),
+    re.compile(r"^[ \t]*Windows functional acceptance[ \t]*:"),
+    re.compile(r"\d+[ \t]*passed[ \t]*,[ \t]*\d+[ \t]*failed[ \t]*,[ \t]*\d+[ \t]*total",
+               re.IGNORECASE),
+)
+
 
 def _nonneg_int(x):
     """True iff ``x`` is a REAL non-negative integer — not a bool, a float, a
@@ -276,13 +410,17 @@ class Verdict:
         self.info = info
 
 
-def evaluate_log(text, exit_code=None, min_total=1, expected_version=None,
+def evaluate_log(text, exit_code=_UNSET, min_total=1, expected_version=None,
                  sentinel_keyword="SUITE_DONE", require_expected=True):
     """Return a Verdict for one completion log. ``ok`` is True only if the run is
     a genuine, complete, all-passing run that declared and met a fixed test
-    inventory."""
+    inventory. ``exit_code`` is an OPTIONAL declaration (R49-3): omit it when the
+    process exit is unknown; a supplied value must be a real int (an explicit
+    None is malformed, not absent)."""
     reasons = []
     info = {}
+    # R49-3: classify the optional exit-code declaration ONCE, up front.
+    _exit_decl("process exit code", exit_code, reasons, nonzero_fatal=True)
 
     for sig in CRASH_SIGNATURES:
         if sig in text:
@@ -293,23 +431,13 @@ def evaluate_log(text, exit_code=None, min_total=1, expected_version=None,
             reasons.append("measurement-mode marker present (%s): not a "
                            "certifiable run" % mk)
 
-    strict = _sentinel_re(sentinel_keyword)
-    matches = list(strict.finditer(text))
-    # R48-2: a line that BEGINS with the sentinel keyword but is NOT a complete,
-    # well-formed record is a malformed/contradictory completion record and is fatal.
-    # The R47-1 end-anchor made the strict regex REJECT a tampered record ("...ok=yes
-    # BUT INVALID", or a second "passed=987 failed=1 ... ok=no INVALID" line) — but
-    # ``finditer`` simply did not MATCH such a line, so appending one next to a genuine
-    # record left the honest sentinel matching and the contradictory record invisible.
-    # Scan every line that opens with the keyword as its own token; any such line that
-    # is not one of the strict matches is a malformed record and rejects the log. (A
-    # line like "INVALID_SUITE_DONE ..." does NOT open with the keyword token — the
-    # "INVALID_" prefix precedes it — so it is correctly ignored, per R46-2.)
-    cand = re.compile(r"^[ \t]*" + re.escape(sentinel_keyword) + r"(?![\w]).*$",
-                      re.MULTILINE)
-    match_starts = {mm.start() for mm in matches}
-    malformed = [cm.group(0).rstrip("\r") for cm in cand.finditer(text)
-                 if cm.start() not in match_starts]
+    # R48-2 / R49-1: the sentinel goes through the shared record classifier. A line
+    # that OPENS with the sentinel keyword but is NOT a complete, well-formed record
+    # is a malformed/contradictory completion record and is fatal — the R47-1
+    # end-anchor alone merely stopped such a line from MATCHING, so a contradictory
+    # record beside a genuine one used to be invisible.
+    matches, malformed = _classify_records(text, _sentinel_re(sentinel_keyword),
+                                           _sentinel_openers(sentinel_keyword))
     if malformed:
         reasons.append("malformed or contradictory %s completion record(s): a line "
                        "opens with the sentinel keyword but is not a complete, "
@@ -318,8 +446,6 @@ def evaluate_log(text, exit_code=None, min_total=1, expected_version=None,
     if not matches:
         reasons.append("no %s completion sentinel (suite did not finish or ran "
                        "in a non-certifiable mode)" % sentinel_keyword)
-        if exit_code is not None and int(exit_code) != 0:
-            reasons.append("process exit code %s != 0" % exit_code)
         return Verdict(False, reasons, info)
     if len(matches) > 1:
         reasons.append("multiple %s sentinels (%d)"
@@ -374,7 +500,22 @@ def evaluate_log(text, exit_code=None, min_total=1, expected_version=None,
     # "953 passed, 1 failed" while a forged sentinel claimed "passed=954 failed=0"
     # certified. Every summary line is now cross-checked; any disagreement or any
     # recorded failure in the summary is fatal.
-    summary_matches = list(SUMMARY_RE.finditer(text))
+    # R49-1: the summary goes through the SAME record classifier as the sentinel. A
+    # line that presents itself as a summary (a recognized lead-in, or the count
+    # shape anywhere) but is not a complete strict summary record is malformed and
+    # FATAL — a contradictory "Blender 5.2.3 LTS | 953 passed, 1 failed, 954 total
+    # INVALID" beside the honest summary no longer rides invisibly. The summary must
+    # also be UNIQUE, exactly like the sentinel.
+    summary_matches, summary_bad = _classify_records(text, SUMMARY_RE,
+                                                     _SUMMARY_OPENERS)
+    if summary_bad:
+        reasons.append("malformed or contradictory summary record(s): a line presents "
+                       "itself as an 'N passed, M failed, T total' summary but is not "
+                       "a complete, well-formed summary record — %r (R49-1)"
+                       % (summary_bad[:4],))
+    if len(summary_matches) > 1:
+        reasons.append("multiple summary records (%d); the summary must be unique "
+                       "(R49-1)" % len(summary_matches))
     # R48-1: the summary record TYPE must match the sentinel kind. An acceptance-form
     # summary ("Windows functional acceptance: ...") standing in for a SUITE_DONE run
     # (or vice versa) used to pass the counts cross-check and, because the acceptance
@@ -413,13 +554,10 @@ def evaluate_log(text, exit_code=None, min_total=1, expected_version=None,
                 reasons.append(
                     "summary Blender version %r disagrees with the %s sentinel "
                     "version %r (R47-2)" % (s_ver, sentinel_keyword, version))
-    if exit_code is not None and int(exit_code) != 0:
-        reasons.append("process exit code %s != 0" % exit_code)
-
     return Verdict(len(reasons) == 0, reasons, info)
 
 
-def require_marker(text, marker, forbidden=(), exit_code=None, allowed_suffixes=()):
+def require_marker(text, marker, forbidden=(), exit_code=_UNSET, allowed_suffixes=()):
     """R18-3: fail-closed verdict for a certification step that prints an exact
     end-of-run success marker instead of a sentinel (e.g. the Windows REAL batch
     proof). ``ok`` is True only if the required marker is present AND no crash
@@ -439,6 +577,8 @@ def require_marker(text, marker, forbidden=(), exit_code=None, allowed_suffixes=
     allowed suffix, so the line does not match and the marker is treated as absent."""
     reasons = []
     info = {"marker": marker}
+    # R49-3: the exit code is an OPTIONAL declaration (absent vs supplied-must-be-int).
+    _exit_decl("process exit code", exit_code, reasons, nonzero_fatal=True)
     for sig in CRASH_SIGNATURES:
         if sig in text:
             reasons.append("crash signature present: %r" % sig)
@@ -453,8 +593,6 @@ def require_marker(text, marker, forbidden=(), exit_code=None, allowed_suffixes=
         reasons.append("required completion marker absent as a COMPLETE line "
                        "(exact marker, optionally one permitted suffix %r): %r"
                        % (tuple(allowed_suffixes), marker))
-    if exit_code is not None and int(exit_code) != 0:
-        reasons.append("process exit code %s != 0" % exit_code)
     return Verdict(len(reasons) == 0, reasons, info)
 
 
@@ -503,26 +641,20 @@ def valid_cli_report(returncode, text, expected_checks=27, min_executed=1,
     # R21-1: the real process exit code is authoritative, not a child-written
     # sidecar. Require a defined, accepted verdict and (if a sidecar was written)
     # that it agrees with what the process actually returned.
-    if returncode is None or int(returncode) not in allowed_codes:
-        reasons.append("exit code %s is not an accepted clean verdict %s"
+    # R49-3: the REAL process exit is a required int — compared WITHOUT int()
+    # coercion, like every other count/code the gate reads.
+    if not _is_int(returncode) or returncode not in allowed_codes:
+        reasons.append("exit code %r is not an accepted clean verdict %s"
                        % (returncode, tuple(allowed_codes)))
-    if declared_code is not _UNSET and declared_code is not None \
-            and returncode is not None:
-        # R48-4: require an EXACT integer match — NO int() coercion. The old
-        # ``int(declared_code) != int(returncode)`` accepted a float like 2.9 (→2),
-        # a bool, or a numeric string "2" as "agreeing" with a real exit of 2, so a
-        # child could declare a non-integer/garbled code that merely ROUNDS to the
-        # real exit. The declared code must be a real int (never bool/float/str) and
-        # equal the real process exit exactly.
-        if not (isinstance(declared_code, int)
-                and not isinstance(declared_code, bool)):
-            reasons.append("child-written exit code %r is not an integer; it must be a "
-                           "real int equal to the real process exit, never a value that "
-                           "merely coerces to it (R48-4)" % (declared_code,))
-        elif declared_code != int(returncode):
-            reasons.append("child-written exit code %s disagrees with the "
-                           "real process exit %s (R21-1)"
-                           % (declared_code, returncode))
+    # R48-4 / R49-3: the child-written declared code is an OPTIONAL declaration. If
+    # the caller OMITS it (ABSENT), there is nothing to cross-check. If it is
+    # SUPPLIED — including an explicit null, which earlier code silently read as
+    # "absent" and so skipped the agreement check — it must be a real int (never a
+    # bool/float/numeric string, never None) AND equal the real process exit exactly.
+    _dc = _exit_decl("child-written exit code", declared_code, reasons)
+    if _is_int(_dc) and _dc != returncode:
+        reasons.append("child-written exit code %s disagrees with the "
+                       "real process exit %r (R21-1)" % (_dc, returncode))
     # R21-1: a crash can leave a valid-looking report but a traceback on stderr,
     # which the parent used to throw away. Inspect report body AND child output.
     blob = text + "\n" + (child_stderr or "")
@@ -807,10 +939,10 @@ def _derived_overall(statuses):
 
 def valid_cli_scan(returncode, text, invoked_ids, returned_findings, expected_ids,
                    allowed_codes=(0,), child_stderr="", declared_code=_UNSET,
-                   required_ids=None, report_meta=None, require_meta=False,
-                   provenance=None, expected_blender=None, expected_file=None,
+                   required_ids=None, report_meta=_UNSET, require_meta=False,
+                   provenance=_UNSET, expected_blender=None, expected_file=None,
                    require_provenance=False, require_cache_verified=False,
-                   cache_evidence=None, evidence_schema=_UNSET,
+                   cache_evidence=_UNSET, evidence_schema=_UNSET,
                    require_evidence_schema=False):
     """R24-1 / R25-1: certify a CLI scan from the SAME child's report AND that
     child's OWN recorded execution evidence — never from a second, independent
@@ -930,35 +1062,43 @@ def valid_cli_scan(returncode, text, invoked_ids, returned_findings, expected_id
     # changing it from 1 to false — or deleting it — left the extracted certification
     # evidence unchanged and still certified. In certification mode the envelope must
     # declare the KNOWN version as the integer 1 (bool/float/string/missing rejected),
-    # the same discipline the report's own ``schema`` gets.
-    if require_evidence_schema:
-        if not (isinstance(evidence_schema, int)
-                and not isinstance(evidence_schema, bool)
-                and evidence_schema == 1):
-            reasons.append("evidence envelope schema is not the integer 1 (schema=%r); "
+    # the same discipline the report's own ``schema`` gets. R49-3: a SUPPLIED schema is
+    # validated even outside certification mode (absent and malformed are distinct).
+    if require_evidence_schema or evidence_schema is not _UNSET:
+        if not (_is_int(evidence_schema) and evidence_schema == 1):
+            reasons.append("evidence envelope schema is not the integer 1 (schema=%s); "
                            "the recorded-evidence envelope must declare the known "
-                           "version, so a tampered/absent schema cannot certify (R47-6)"
-                           % (None if evidence_schema is _UNSET else evidence_schema,))
+                           "version, so a tampered/absent schema cannot certify (R47-6%s)"
+                           % ("ABSENT" if evidence_schema is _UNSET
+                              else repr(evidence_schema),
+                              "/R49-3" if evidence_schema is None else ""))
     vinv = valid_invocations(invoked_ids, expected_ids)
     info["invoked"] = vinv.info.get("invoked")
     info["invoked_unique"] = vinv.info.get("unique")
     reasons.extend(vinv.reasons)
     expected = sorted(expected_ids)
-    # R44-4: the returned-findings and report_meta evidence must be JSON OBJECTS
-    # (dicts), never a list/other. A JSON ARRAY OF [key, value] PAIRS passes through
-    # ``dict(...)`` and impersonates an evidence map, so validate the RAW container
-    # type here before any iteration and refuse a non-dict outright (treated as empty,
-    # which then fails closed on missing evidence).
-    if returned_findings is not None and not isinstance(returned_findings, dict):
-        reasons.append("returned-findings evidence is not a JSON object (got %s); a "
-                       "list or other container cannot impersonate the evidence map "
-                       "(R44-4)" % (type(returned_findings).__name__,))
-        returned_findings = {}
-    if report_meta is not None and not isinstance(report_meta, dict):
-        reasons.append("report_meta evidence is not a JSON object (got %s); a list or "
-                       "other container cannot impersonate the metadata map (R44-4)"
-                       % (type(report_meta).__name__,))
+    # R44-4 / R49-3: every evidence container goes through the ONE optional-declaration
+    # classifier. returned_findings is REQUIRED (positional): absent or null is missing
+    # evidence, never a skipped check. report_meta / provenance / cache_evidence are
+    # OPTIONAL: ABSENT means "not supplied"; a SUPPLIED value — an explicit null
+    # included — must be a JSON object. A JSON ARRAY OF [key, value] PAIRS would pass
+    # through ``dict(...)`` and impersonate an evidence map, so the RAW container type
+    # is validated before any iteration; a malformed container is treated as empty,
+    # which then fails closed on missing evidence.
+    _rf_state, returned_findings = _container_decl(
+        "returned-findings evidence", returned_findings, dict, reasons, "R44-4")
+    if _rf_state == "absent":
+        reasons.append("returned-findings evidence was not supplied; the per-check "
+                       "findings evidence is required (R25-1/R49-3)")
+    returned_findings = returned_findings or {}
+    _rm_state, report_meta = _container_decl(
+        "report_meta evidence", report_meta, dict, reasons, "R44-4")
+    if _rm_state == "malformed":
         report_meta = {}
+    _pv_state, provenance = _container_decl(
+        "child provenance evidence", provenance, dict, reasons, "R29-1")
+    _ce_state, cache_evidence = _container_decl(
+        "child cache-inventory evidence", cache_evidence, dict, reasons, "R36-1")
     # R42-2: normalise the recorded findings evidence with CANONICAL id keys only.
     # The earlier ``int(k)`` accepted aliases ("01", " 1 ", "+1") that resolved to a
     # real id and let two distinct keys collide on one id (the second silently
