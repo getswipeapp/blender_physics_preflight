@@ -3,22 +3,25 @@
 > **DRAFT for independent review. Nothing here authorizes a merge, publication, or
 > spend.** Planning/reconciliation document, not a release.
 >
-> **Certification status (rev 5, 2026-12-06):** the R45 candidate `3c36a13` was
+> **Certification status (rev 6, 2026-12-06):** the R46 candidate `020793d` was
 > FAILED by independent review (6 blockers). All six are fixed and verified in
-> round **R46** (new frozen candidate **`020793d`**): an EXACT marker-line record
-> (explicitly-permitted suffixes only), line-anchored uniquely-identified sentinel
-> AND summary records, rejection of non-finite JSON constants (NaN/Infinity),
-> exact-restoration reversion in the controlled helpers, raw invocation-container
-> validation (no `list()` coercion), and MINIMAL-MERGE single-cause cache tampers
-> (no whole-block replacement). Suite 978/0 and acceptance 112/112 verified on all
-> four Blender versions in Windows CI (run 47617436820, log-content checked). **The
-> two-review closure clock is RESET to 0 on `020793d`** — zero independent PASS so
+> round **R47** (new frozen candidate **`b3f2d54`**): the completion sentinel is a
+> COMPLETE end-anchored line (trailing junk after `ok=yes` rejected); the summary's
+> Blender version must AGREE with the sentinel; strict decoding rejects numeric
+> OVERFLOW to non-finite (e.g. `1e309`) as well as the literal NaN/Infinity; the
+> controlled cache tampers declare their mutation paths INDEPENDENTLY of the
+> override (a smuggled second defect is flagged); `_diff_paths` is TYPE-AWARE on
+> dict keys (int vs bool), retiring the last `_rej` carve-out; and the evidence
+> ENVELOPE schema is validated. Suite 988/0 and acceptance 114/114 verified on all
+> four Blender versions in Windows CI (run 47745220121, log-content checked). **The
+> two-review closure clock is RESET to 0 on `b3f2d54`** — zero independent PASS so
 > far; certification remains "hardened, not yet closed."
 >
-> *(rev 4, 2026-12-05: the R44 candidate `98fb2e1` was FAILED by independent review
-> (5 blockers), fixed in R45 (`3c36a13`): summary↔sentinel agreement, exact
-> line-prefix marker, duplicate-JSON-key rejection, exact-path + genuine-reversion
-> helpers, complete run_tests migration.)*
+> *(rev 5, 2026-12-06: R45 candidate `3c36a13` FAILED (6 blockers), fixed in R46
+> (`020793d`): exact marker record, anchored unique sentinel/summary, non-finite
+> JSON, exact-restoration reversion, raw invocation-container validation,
+> minimal-merge cache tampers. rev 4, 2026-12-05: R44 `98fb2e1` FAILED (5
+> blockers), fixed in R45 (`3c36a13`).)*
 >
 > **Created:** 2026-12-05, after certification round R44 (`98fb2e1`). **Revised:**
 > 2026-12-05 (rev 3) incorporating the second independent inventory review
@@ -28,8 +31,9 @@
 > multi-scene + cross-platform CI ahead of expanded checks, restored render-time/
 > scene-bloat scope, scheduled every remaining P0–P2 task, and added per-workstream
 > progress roll-up and explicit acceptance milestones. **rev 4** (R45, `3c36a13`)
-> and **rev 5** (2026-12-06, R46, `020793d`) record the subsequent certification
-> rounds; the bounded threat model (§2.3) now carries R45/R46 regression tags.
+> **rev 5** (2026-12-06, R46, `020793d`) and **rev 6** (2026-12-06, R47, `b3f2d54`)
+> record the subsequent certification rounds; the bounded threat model (§2.3) now
+> carries R45/R46/R47 regression tags.
 > **Branch:** `failsafe-expanded-hardening` (UNMERGED).
 > **Purpose:** reconcile the ENTIRE Failsafe product against the owner's **expanded,
 > category-leading** directive — **this expanded scope is owner-directed and
@@ -99,10 +103,10 @@ and under-weighted the expanded scope; this revision corrects both — see §8.)
 |---|---|---|---|---|---|---|---|
 | CERT-01 | Fail-closed gate verdict (never trusts exit code; rejects crashed/short/inconsistent runs) | DONE | P0 | — | Gate rejects every crafted bad log, 4 versions | `gate_check.py`, `gate_selfcheck_tests` n=209 | — |
 | CERT-02 | CLI-child certification (report + same-child invocation/findings/provenance/cache evidence) | DONE | P0 | CERT-01 | Honest scan certifies; every tamper rejected for its rule | `win_acceptance.py` 105/105 | — |
-| CERT-03 | Type/coercion, evidence-impersonation, cache-honesty, finding-schema, container-type, log-summary/marker/duplicate-key/non-finite closures (R39–R46) | DONE | P0 | CERT-02 | Each closed + discriminating regression on real Blender | `FLUID_GN_CACHE_NOTES.md` R39–R46 | — |
-| CERT-04 | Controlled negative-test methodology (NONEMPTY EXACT-path single-cause + genuine exact-restoration reversion; minimal-merge cache tampers) across BOTH test layers | DONE | P0 | CERT-02 | win_acceptance 100% controlled; every in-suite certification tamper negative migrated to `_ctl`/`_ctl_cache`; helpers require nonempty exact declared leaves + exact restoration (R46-4/R46-6); only direct validator unit-tests remain `_rej` by category | R45/R46 notes; suite 978/0 | — |
-| CERT-05 | Four-version Windows CI, log-content verified | DONE | P0 | CERT-01 | 4× SUITE_DONE ok=yes + ACCEPT_DONE verified in artifacts | CI run 47617436820 (R46) | — |
-| CERT-06 | **Finite cert-hardening completion criterion** (§2.2) | OUTSTANDING | P0 | CERT-04 | Criterion written, agreed, met on a **frozen candidate** (`020793d`; 0/2 PASS) | — | 0.5 |
+| CERT-03 | Type/coercion, evidence-impersonation, cache-honesty, finding-schema, container-type, log-record (sentinel/summary/marker/version), duplicate-key, non-finite + overflow closures (R39–R47) | DONE | P0 | CERT-02 | Each closed + discriminating regression on real Blender | `FLUID_GN_CACHE_NOTES.md` R39–R47 | — |
+| CERT-04 | Controlled negative-test methodology (NONEMPTY EXACT-path single-cause, INDEPENDENTLY declared; genuine exact-restoration reversion; type-aware key diff) across BOTH test layers | DONE | P0 | CERT-02 | win_acceptance 100% controlled; every in-suite certification tamper negative is `_ctl`/`_ctl_cache`; declared leaves stated independently of the override (R47-4); `_diff_paths` type-aware on keys, retiring the last `_rej` carve-out (R47-5); only genuine validator unit-tests + methodology self-tests remain `_rej` | R45/R46/R47 notes; suite 988/0 | — |
+| CERT-05 | Four-version Windows CI, log-content verified | DONE | P0 | CERT-01 | 4× SUITE_DONE ok=yes + ACCEPT_DONE verified in artifacts | CI run 47745220121 (R47) | — |
+| CERT-06 | **Finite cert-hardening completion criterion** (§2.2) | OUTSTANDING | P0 | CERT-04 | Criterion written, agreed, met on a **frozen candidate** (`b3f2d54`; 0/2 PASS) | — | 0.5 |
 | CERT-07 | **Bounded** threat-model matrix: each enumerated false-verdict class → a controlled **INVALID**-mutation regression; out-of-scope classes stated | PARTIAL | P1 | CERT-03 | A bounded matrix (enumerated in-scope classes + explicit out-of-scope) proving no single-field **invalid** mutation of an honest report certifies | per-round notes (§2.3) | 1 |
 
 ### 2.2 Finite certification-hardening completion criterion (revised, rev 3)
@@ -141,21 +145,26 @@ the unfixed code and passes on the fixed code, on real Blender. This list is the
 
 **In scope (closed, with regressions):**
 1. Exit-code trust (a child/suite that exits 0 after a crash) — R17/R20/R21.
-2. Completion-sentinel absence / inconsistency / self-reported not-ok — R17–R19.
+2. Completion-sentinel absence / inconsistency / self-reported not-ok — R17–R19;
+   **the sentinel is a COMPLETE end-anchored line, so trailing junk after `ok=yes`
+   ("… ok=yes BUT INVALID") is rejected — R47-1.**
 3. Summary-line vs sentinel disagreement, or a recorded failure in the summary — R45-1;
-   **both must be UNIQUELY-IDENTIFIED, line-anchored records (a narrated prefix such as
-   "Expected result:" or an "INVALID_"-prefixed sentinel no longer matches) — R46-2.**
+   both must be UNIQUELY-IDENTIFIED, line-anchored records (a narrated prefix such as
+   "Expected result:" or an "INVALID_"-prefixed sentinel no longer matches) — R46-2;
+   **the summary's Blender version must AGREE with the sentinel version — R47-2.**
 4. Completion-marker satisfied by a substring/negation — R45-2; **a marker line must be
    a COMPLETE record (exact marker, or marker + an explicitly-permitted suffix), so a
    contradictory suffix like "… is FALSE" is rejected — R46-1.**
 5. Crash/measurement-mode signatures in the log — R17/R19.
 6. Report validity: parseable, dict, tool marker, exactly 27 checks, summary present,
-   no internal-error marker, no duplicate JSON keys — R45-3; **no non-finite JSON
-   constants (NaN/Infinity/-Infinity), in report AND evidence/sidecar — R46-3.**
+   no internal-error marker, no duplicate JSON keys — R45-3; no non-finite JSON
+   constants (NaN/Infinity/-Infinity), in report AND evidence/sidecar — R46-3;
+   **also a numeric literal that OVERFLOWS to non-finite (e.g. 1e309) — R47-3.**
 7. Executed-check proof (all-N/A, forged summary, required-id subset) — R21/R22.
 8. Invocation evidence: every registered check invoked; ids are real ints (no
-   bool/float/string impersonation) — R40/R41; **the raw invocation container must be a
-   JSON array, validated not coerced — R46-5.**
+   bool/float/string impersonation) — R40/R41; the raw invocation container must be a
+   JSON array, validated not coerced — R46-5. **The evidence ENVELOPE's own schema
+   must be the integer 1 (a tampered/absent envelope schema is rejected) — R47-6.**
 9. Findings match (exact, type/null-preserving; schema/shape; container type) — R24–R26,
    R42-1, R43-1, R44-4.
 10. Evidence/meta id-key canonicality and exact registry key-set — R42-2, R43-2.
@@ -167,7 +176,9 @@ the unfixed code and passes on the fixed code, on real Blender. This list is the
     EXACT declared leaf set) with a GENUINE reversion that restores the actual mutated
     state EXACTLY; cache tampers are minimal MERGES onto the honest block, never
     whole-block replacements treated as inherently single-cause — R42-4, R43-4, R45-4,
-    **R46-4, R46-6.**
+    R46-4, R46-6; **the declared leaf set is stated INDEPENDENTLY of the override (a
+    smuggled second defect is flagged, not auto-declared), and `_diff_paths` is
+    TYPE-AWARE on dict keys so an int/bool key swap is visible — R47-4, R47-5.**
 
 **Out of scope (stated, not claimed closed):** a compromised build toolchain or
 tampered installed add-on bytes; a malicious Blender binary; collusion that rewrites
