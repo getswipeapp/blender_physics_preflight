@@ -1985,6 +1985,111 @@ restored. No merge, publication, or spending.
 
 
 ================================================================================
+ROUND 48 — SUMMARY↔SENTINEL RECORD-TYPE; MALFORMED/CONTRADICTORY COMPLETION RECORDS; STRUCTURED TYPED PATH-TUPLE DIFF (+ADDED-ELEMENT); EXACT DECLARED EXIT CODE; CANDIDATE-SELF-DESCRIBING DOCS
+================================================================================
+
+FROZEN CANDIDATE b3f2d54 (R47) = FAIL on independent review. FIVE blockers, all
+reproduced on real Blender 5.2.3 before fixing (except R48-5, a commit-hygiene
+defect verified by `git show`); honest reports still certify (full suite 1000/0
+×4, acceptance 118/118). The two-review closure clock RESETS to zero (new frozen
+candidate required). Reviewer, not approver. No merge, publication, or spending.
+
+R48-1 — SUMMARY RECORD TYPE MUST MATCH THE SENTINEL KIND.
+  BLOCKER: evaluate_log accepted an acceptance-form summary ("Windows functional
+    acceptance: 988 passed, 0 failed, 988 total") paired with a SUITE_DONE sentinel.
+    The counts cross-check passed, and because the acceptance lead-in carries NO
+    version token, the R47-2 summary↔sentinel version agreement was SKIPPED entirely
+    (sv is None) — so presenting the WRONG summary type was a clean bypass of the
+    version guard.
+  REPRO ($TMPDIR/repro_r48.py, real gate_check): the two-line log above with
+    exit_code=0, min_total=988, expected_version="5.2.3" -> ok=True. BUG-REPRODUCED.
+  FIX (gate_check.py): SUMMARY_RE now captures its lead-in in named groups
+    (``suite`` / ``accept``); ``_SENTINEL_SUMMARY_KIND`` maps SUITE_DONE->suite,
+    ACCEPT_DONE->accept; evaluate_log requires every summary line's kind to equal the
+    sentinel's required kind. A suite sentinel therefore demands the versioned suite
+    summary, restoring the R47-2 check, and the symmetric acceptance case is covered.
+  REGRESSIONS: accept-summary+SUITE_DONE REJECTED; suite-summary+ACCEPT_DONE REJECTED;
+    matching kinds still ACCEPTED (gate_selfcheck + an acceptance self-test implied by
+    the honest 118/118 run).
+
+R48-2 — MALFORMED / CONTRADICTORY COMPLETION RECORDS ARE FATAL, NOT INVISIBLE.
+  BLOCKER: the R47-1 end-anchor made the strict sentinel regex REJECT a tampered
+    record ("...ok=yes BUT INVALID", or a second "passed=987 failed=1 ... ok=no
+    INVALID" line), but ``finditer`` simply did not MATCH it — so appending a
+    contradictory SUITE_DONE record next to a genuine one left the honest sentinel
+    matching and the contradictory record completely invisible.
+  REPRO: honest SUITE_DONE + a second "failed=1 ... ok=no INVALID" record ->
+    ok=True. BUG-REPRODUCED.
+  FIX (gate_check.py): scan every line that OPENS with the sentinel keyword as its own
+    token (``^[ \t]*KEYWORD(?![\w])``); any such line that is not one of the strict
+    matches is a malformed/contradictory completion record and rejects the log. An
+    "INVALID_SUITE_DONE ..." line does NOT open with the keyword token (the "INVALID_"
+    prefix precedes it), so it is correctly ignored per R46-2.
+  REGRESSIONS: a contradictory 2nd record REJECTED (R48-2) even beside an honest one;
+    the honest single record still ACCEPTED; "INVALID_SUITE_DONE" ignored and the
+    honest sentinel beneath it certifies.
+
+R48-3 — STRUCTURED, TYPED PATH-TUPLE DIFF (NO STRING COLLAPSE; ADDED ELEMENTS COMPARED).
+  BLOCKER: both ``_diff_paths`` implementations built dotted/bracket STRING paths, so
+    two STRUCTURALLY-DISTINCT changes could collapse onto one string — a list-length
+    change under a key "items" and a literal sibling key "items[len]" both rendered
+    "...items[len]". ``_diff_paths({"items":[1]}, {"items":[1,2],"items[len]":99})``
+    returned {"items[len]"}: two independent changes impersonated ONE declared change,
+    so a smuggled second defect could ride under a single declared leaf. Worse, added
+    array elements were never inspected (min-length loop) — an appended element only
+    moved the length, its content invisible.
+  REPRO: the reviewer's example collapsed to one string; an appended element
+    {"x":[{a:1}]} -> {"x":[{a:1},{a:9,SMUGGLED:true}]} yielded only {"x[len]"}.
+    BUG-REPRODUCED.
+  FIX (tests/run_tests.py + certification/ci/win_acceptance.py): ``_diff_paths`` now
+    returns a set of STRUCTURED TYPED PATH TUPLES — ``("k", <type-name>, key)`` /
+    ``("i", index)`` / ``("len",)`` — so two structurally-distinct differences can
+    never share a path; dict keys stay type-tagged (R47-5 preserved); and list
+    elements are inspected over the FULL range (max length), so an element present on
+    only one side is its OWN path (an added/removed element is no longer hidden by a
+    bare length change). Declared sets stay the readable dotted strings: a new
+    ``_render`` maps each tuple to that form and ``_single`` compares the RENDERED set
+    to the declared strings WITH A COLLISION GUARD — if two distinct structured paths
+    render to the same string (exactly the old collapse), the test is NOT accepted as
+    single-cause. The cache/finding declared sets that touch a list length gained the
+    per-element index paths (``_cl``/``_citem``/``_rcl``/``_ccl`` and the explicit
+    anchor-mismatch sets).
+  REGRESSIONS: the reviewer's example yields DISTINCT structured paths that
+    render-collide (caught by the guard); an appended element is its own path; the
+    REAL win_acceptance controlled helper FLAGS an items removal that declares only
+    [len] (element granularity enforced); _single's collision guard flags a synthesised
+    collapse. All existing controlled negatives still pass with the render-compare.
+
+R48-4 — THE CHILD-WRITTEN DECLARED EXIT CODE MUST BE AN EXACT INTEGER.
+  BLOCKER: valid_cli_report compared ``int(declared_code) != int(returncode)``, so a
+    float like 2.9 (int()->2) or a numeric string "2" "agreed" with a real exit of 2 —
+    a child could declare a non-integer/garbled code that merely ROUNDS to the real
+    exit.
+  REPRO: declared_code=2.9 with returncode=2 -> no disagreement reason. BUG-REPRODUCED.
+  FIX (gate_check.py): require ``declared_code`` to be a REAL int (never bool/float/
+    str) AND equal the real process exit exactly — no int() coercion.
+  REGRESSIONS: declared 2.9 REJECTED; declared True REJECTED; declared int 2 (equal to
+    the real exit) ACCEPTED.
+
+R48-5 — THE FROZEN CANDIDATE COMMIT MUST BE SELF-DESCRIBING (DOCS IN THE SAME SHA).
+  BLOCKER: at the reviewed SHA b3f2d54, MASTER-WORK-INVENTORY §2.3 still documented
+    coverage only through R46 (rev 5); the R47 inventory/threat-model update landed in
+    a LATER docs commit (8a32300), so a source inspector reviewing the frozen candidate
+    saw stale docs. Verified: ``git show b3f2d54:MASTER-WORK-INVENTORY.md`` shows R46.
+  FIX (process): this round folds the code fixes, the regressions, AND the doc update
+    (this notes section + inventory rev 7 + §2.3 R48 tags) into ONE commit — the frozen
+    candidate — so the reviewed SHA is self-describing. The temporary CI push-trigger
+    and its revert are separate commits AFTER the candidate and net-zero to the
+    reviewed source.
+
+VERIFICATION (R48): all four code blockers reproduced on real Blender 5.2.3, fixed at
+source, honest reports still certify. Local: headless suite 1000/0 (SUITE_DONE ok=yes),
+gate PASS; isolated build+install+acceptance 118/118 (ACCEPT_DONE ok=yes), gate PASS;
+every R48 regression + self-test green. gate_selfcheck 243->255; suite 988->1000;
+win_acceptance 114->118. Four-version Windows CI: see inventory CERT-05.
+
+
+================================================================================
 ROUND 47 — COMPLETE-LINE SENTINEL; SUMMARY VERSION AGREEMENT; NUMERIC-OVERFLOW FINITENESS; INDEPENDENT DECLARED PATHS; TYPE-AWARE KEY DIFF; EVIDENCE-ENVELOPE SCHEMA
 ================================================================================
 

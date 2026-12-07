@@ -79,10 +79,24 @@ _SENTINEL_TMPL = (
 # carries no version — only one version runs acceptance — so ``sv`` is None there
 # and the cross-check is skipped; the sentinel version is still checked against
 # ``expected_version`` independently.)
+# R48-1: each lead-in is captured in a named group (``suite`` / ``accept``) so
+# evaluate_log can require the summary RECORD TYPE to match the sentinel kind. The
+# acceptance lead-in carries no version, so a "Windows functional acceptance: ..."
+# summary paired with a SUITE_DONE sentinel used to pass the counts cross-check AND
+# skip the R47-2 version agreement entirely (sv is None there) — the summary↔sentinel
+# version guard was bypassed by presenting the WRONG summary type. The sentinel now
+# dictates which lead-in is acceptable, closing that bypass.
 SUMMARY_RE = re.compile(
-    r"^(?:Blender (?P<sv>\S+)[^\n|]*\|[ \t]*|Windows functional acceptance:[ \t]*)"
+    r"^(?:(?P<suite>Blender (?P<sv>\S+)[^\n|]*\|[ \t]*)"
+    r"|(?P<accept>Windows functional acceptance:[ \t]*))"
     r"(?P<passed>\d+) passed, (?P<failed>\d+) failed, (?P<total>\d+) total[ \t\r]*$",
     re.MULTILINE)
+
+# R48-1: the summary record TYPE each completion sentinel requires. The suite
+# (SUITE_DONE) prints the "Blender <version> | ..." summary; the Windows functional
+# acceptance (ACCEPT_DONE) prints the "Windows functional acceptance: ..." summary.
+# A summary of the other type is a record-type mismatch and is rejected.
+_SENTINEL_SUMMARY_KIND = {"SUITE_DONE": "suite", "ACCEPT_DONE": "accept"}
 
 
 def _no_dupe_pairs(pairs):
@@ -279,7 +293,28 @@ def evaluate_log(text, exit_code=None, min_total=1, expected_version=None,
             reasons.append("measurement-mode marker present (%s): not a "
                            "certifiable run" % mk)
 
-    matches = list(_sentinel_re(sentinel_keyword).finditer(text))
+    strict = _sentinel_re(sentinel_keyword)
+    matches = list(strict.finditer(text))
+    # R48-2: a line that BEGINS with the sentinel keyword but is NOT a complete,
+    # well-formed record is a malformed/contradictory completion record and is fatal.
+    # The R47-1 end-anchor made the strict regex REJECT a tampered record ("...ok=yes
+    # BUT INVALID", or a second "passed=987 failed=1 ... ok=no INVALID" line) — but
+    # ``finditer`` simply did not MATCH such a line, so appending one next to a genuine
+    # record left the honest sentinel matching and the contradictory record invisible.
+    # Scan every line that opens with the keyword as its own token; any such line that
+    # is not one of the strict matches is a malformed record and rejects the log. (A
+    # line like "INVALID_SUITE_DONE ..." does NOT open with the keyword token — the
+    # "INVALID_" prefix precedes it — so it is correctly ignored, per R46-2.)
+    cand = re.compile(r"^[ \t]*" + re.escape(sentinel_keyword) + r"(?![\w]).*$",
+                      re.MULTILINE)
+    match_starts = {mm.start() for mm in matches}
+    malformed = [cm.group(0).rstrip("\r") for cm in cand.finditer(text)
+                 if cm.start() not in match_starts]
+    if malformed:
+        reasons.append("malformed or contradictory %s completion record(s): a line "
+                       "opens with the sentinel keyword but is not a complete, "
+                       "well-formed record — %r (R48-2)"
+                       % (sentinel_keyword, malformed[:4]))
     if not matches:
         reasons.append("no %s completion sentinel (suite did not finish or ran "
                        "in a non-certifiable mode)" % sentinel_keyword)
@@ -340,10 +375,22 @@ def evaluate_log(text, exit_code=None, min_total=1, expected_version=None,
     # certified. Every summary line is now cross-checked; any disagreement or any
     # recorded failure in the summary is fatal.
     summary_matches = list(SUMMARY_RE.finditer(text))
+    # R48-1: the summary record TYPE must match the sentinel kind. An acceptance-form
+    # summary ("Windows functional acceptance: ...") standing in for a SUITE_DONE run
+    # (or vice versa) used to pass the counts cross-check and, because the acceptance
+    # lead-in carries no version, SKIP the R47-2 summary↔sentinel version agreement —
+    # so the wrong summary type was a clean bypass of the version guard. Require the
+    # summary whose lead-in belongs to this sentinel.
+    required_kind = _SENTINEL_SUMMARY_KIND.get(sentinel_keyword)
     if not summary_matches:
         reasons.append("no 'N passed, M failed, T total' summary line")
     else:
         for sm in summary_matches:
+            s_kind = "suite" if sm.group("suite") is not None else "accept"
+            if required_kind is not None and s_kind != required_kind:
+                reasons.append("summary record type %r does not match the %s sentinel "
+                               "(expected the %s-form summary line) (R48-1)"
+                               % (s_kind, sentinel_keyword, required_kind))
             s_passed = int(sm.group("passed"))
             s_failed = int(sm.group("failed"))
             s_total = int(sm.group("total"))
@@ -461,14 +508,21 @@ def valid_cli_report(returncode, text, expected_checks=27, min_executed=1,
                        % (returncode, tuple(allowed_codes)))
     if declared_code is not _UNSET and declared_code is not None \
             and returncode is not None:
-        try:
-            if int(declared_code) != int(returncode):
-                reasons.append("child-written exit code %s disagrees with the "
-                               "real process exit %s (R21-1)"
-                               % (declared_code, returncode))
-        except (TypeError, ValueError):
-            reasons.append("child-written exit code %r is not an integer"
-                           % (declared_code,))
+        # R48-4: require an EXACT integer match — NO int() coercion. The old
+        # ``int(declared_code) != int(returncode)`` accepted a float like 2.9 (→2),
+        # a bool, or a numeric string "2" as "agreeing" with a real exit of 2, so a
+        # child could declare a non-integer/garbled code that merely ROUNDS to the
+        # real exit. The declared code must be a real int (never bool/float/str) and
+        # equal the real process exit exactly.
+        if not (isinstance(declared_code, int)
+                and not isinstance(declared_code, bool)):
+            reasons.append("child-written exit code %r is not an integer; it must be a "
+                           "real int equal to the real process exit, never a value that "
+                           "merely coerces to it (R48-4)" % (declared_code,))
+        elif declared_code != int(returncode):
+            reasons.append("child-written exit code %s disagrees with the "
+                           "real process exit %s (R21-1)"
+                           % (declared_code, returncode))
     # R21-1: a crash can leave a valid-looking report but a traceback on stderr,
     # which the parent used to throw away. Inspect report body AND child output.
     blob = text + "\n" + (child_stderr or "")

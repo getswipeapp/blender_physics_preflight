@@ -4889,41 +4889,70 @@ def gate_selfcheck_tests():
         reasons = getattr(v, "reasons", [])
         return (not v.ok) and all(any(s in r for r in reasons) for s in subs)
 
-    def _diff_paths(a, b, prefix=""):
-        """R44-2: the set of JSON paths where ``a`` and ``b`` differ, TYPE-SENSITIVELY
-        — a scalar differs when its TYPE or its value differs, so 1 vs True vs 1.0 vs
-        "1" all count as changes (``type(1) is not type(True)`` etc.). Dicts recurse by
-        key (a key present on one side only is a change); lists recurse by index (a
-        length change is a change). Used to prove a controlled mutation touched ONLY
-        its independently-declared path(s): reversion alone cannot prove single-cause,
-        because mutating and reverting TWO fields also restores certification.
-
-        R47-5: dict keys are compared TYPE-SENSITIVELY too. Python collapses 1, True
-        and 1.0 to a single dict key (``{1: x} == {True: x}``, equal hash), so a plain
-        ``set(a) | set(b)`` could not tell an int key from a bool/float key and a
-        key-type substitution was invisible to the diff. Tagging each key by its
-        ``(type, value)`` keeps them distinct, so swapping an int id key for its bool
-        twin IS a change and the exact-restoration guarantee covers it."""
+    def _diff_paths(a, b, prefix=()):
+        """R44-2/R48-3: the set of structured, TYPED PATH TUPLES where ``a`` and ``b``
+        differ. Each path is a tuple of typed segments — ``("k", <type-name>, key)`` for
+        a dict key, ``("i", index)`` for a list element, ``("len",)`` for a list-length
+        change — so two STRUCTURALLY-DISTINCT differences can never collapse onto one
+        path. The earlier dotted/bracket STRING form DID collapse: a literal dict key
+        ``"items[len]"`` and a length change under a sibling ``"items"`` list both
+        rendered ``"...items[len]"``, so two independent changes impersonated ONE declared
+        change (R48-3). TYPE-SENSITIVE at every level — a scalar differs when its TYPE or
+        value differs (1 vs True vs 1.0 vs "1"); dict keys are tagged by ``(type, value)``
+        so an int id key stays distinct from its bool/float twin (R47-5); and ADDED/REMOVED
+        list elements are inspected INDIVIDUALLY, not merely counted (R48-3) — an element
+        present on only one side is its own path, so a smuggled appended element cannot
+        hide behind a bare length change. Used to prove a controlled mutation touched ONLY
+        its independently-declared path(s); reversion alone cannot prove single-cause."""
         out = set()
         if isinstance(a, dict) and isinstance(b, dict):
             ka = {(type(k), k): k for k in a}
             kb = {(type(k), k): k for k in b}
             for tk in set(ka) | set(kb):
                 k = ka.get(tk, kb.get(tk))
-                p = "%s.%s" % (prefix, k) if prefix else str(k)
+                p = prefix + (("k", type(k).__name__, k),)
                 if tk not in ka or tk not in kb:
                     out.add(p)
                 else:
                     out |= _diff_paths(a[ka[tk]], b[kb[tk]], p)
         elif isinstance(a, list) and isinstance(b, list):
             if len(a) != len(b):
-                out.add(prefix + "[len]")
-            for i in range(min(len(a), len(b))):
-                out |= _diff_paths(a[i], b[i], "%s[%d]" % (prefix, i))
+                out.add(prefix + (("len",),))
+            for i in range(max(len(a), len(b))):
+                p = prefix + (("i", i),)
+                if i >= len(a) or i >= len(b):
+                    out.add(p)                     # element present on ONE side only
+                else:
+                    out |= _diff_paths(a[i], b[i], p)
         else:
             if type(a) is not type(b) or a != b:
                 out.add(prefix)
         return out
+
+    def _render(path):
+        """Render a structured path tuple to the readable dotted/bracket form the
+        declared sets use ("report.checks[0].findings[0]", "ev.1[0][2]",
+        "cache.items[len]"). A ``("k", type, key)`` segment prints the key (int 1 -> "1",
+        bool True -> "True", str "01" -> "01"); indices print "[i]"; a length change
+        prints "[len]"."""
+        s = ""
+        for seg in path:
+            if seg[0] == "k":
+                s = ("%s.%s" % (s, seg[2])) if s else str(seg[2])
+            elif seg[0] == "i":
+                s += "[%d]" % seg[1]
+            else:
+                s += "[len]"
+        return s
+
+    def _single(changed, declared):
+        """True iff the mutation touched EXACTLY the independently-declared leaves:
+        NONEMPTY, EQUAL to ``declared`` after rendering, AND the structured paths render
+        to UNIQUE strings. A rendering collision (two distinct structured paths -> the
+        same dotted string) means the declared form is ambiguous for this diff — exactly
+        the collapse R48-3 closed — so the test is NOT accepted as single-cause."""
+        rs = {_render(t) for t in changed}
+        return bool(changed) and len(rs) == len(changed) and rs == set(declared)
 
     full27 = list(range(1, 28))
 
@@ -5043,8 +5072,10 @@ def gate_selfcheck_tests():
         changed = _diff_paths(_before, st)
         # R46-6: the mutation must touch EXACTLY the independently declared leaf
         # path(s) — NONEMPTY and EQUAL to ``allowed``, not merely a subset (a no-op
-        # empty mutation satisfied ``changed <= allowed`` vacuously).
-        single_cause = bool(changed) and changed == set(allowed)
+        # empty mutation satisfied ``changed <= allowed`` vacuously). R48-3: the
+        # comparison is over structured path tuples rendered to the declared strings,
+        # with a collision guard, so two distinct changes can no longer share one path.
+        single_cause = _single(changed, allowed)
         rejected = _rej(_scan(st), *subs)
         # R46-4: revert the ACTUAL mutated state (not a fresh re-mutation) and require
         # it to both re-certify AND be restored EXACTLY to the pre-mutation baseline
@@ -5055,15 +5086,32 @@ def gate_selfcheck_tests():
 
     def _cl(*names):
         """R47-4: expand cache leaf NAMES to the mirrored report+evidence declared
-        PATHS (honest items is [], so an items change registers as items[len]). Lets a
-        caller state its INTENDED cache leaves INDEPENDENTLY of the override block, so
-        a smuggled extra defect — an override leaf not named here — makes the actual
-        diff exceed the declaration and is FLAGGED (exact-path equality in _ctl)."""
+        PATHS. Lets a caller state its INTENDED cache leaves INDEPENDENTLY of the override
+        block, so a smuggled extra defect — an override leaf not named here — makes the
+        actual diff exceed the declaration and is FLAGGED (exact-path equality in _ctl).
+        R48-3: honest _CACHE_OK items is [], so an items override ADDS element 0, which is
+        now its OWN path (an added element, not merely a length change) in addition to the
+        length change — a caller adding MORE than one item unions the extra ``_citem(...)``
+        indices."""
         out = set()
         for n in names:
-            p = "items[len]" if n == "items" else n
-            out.add("report.cache_disk_usage.%s" % p)
-            out.add("cache.%s" % p)
+            if n == "items":
+                for base in ("report.cache_disk_usage.items", "cache.items"):
+                    out.add(base + "[len]")
+                    out.add(base + "[0]")
+            else:
+                out.add("report.cache_disk_usage.%s" % n)
+                out.add("cache.%s" % n)
+        return out
+
+    def _citem(*idxs):
+        """R48-3: mirrored report+cache declared paths for ADDED items beyond element 0
+        (``_cl`` already covers the length change and element 0). A caller whose items
+        override adds N elements unions ``_citem(1, ..., N-1)``."""
+        out = set()
+        for i in idxs:
+            out.add("report.cache_disk_usage.items[%d]" % i)
+            out.add("cache.items[%d]" % i)
         return out
 
     def _ctl_cache(block, declared, *subs, evidence=_CEV_UNSET):
@@ -5567,7 +5615,8 @@ def gate_selfcheck_tests():
                                  st["report"]["checks"][0].__setitem__(
                                      "findings", [{"status": "WARNING", "object": None,
                                                    "message": "x", "hint": None}])),
-                     {"report.checks[0].status", "report.checks[0].findings[len]"},
+                     {"report.checks[0].status", "report.checks[0].findings[len]",
+                      "report.checks[0].findings[0]"},   # R48-3: the removed finding is its own path
                      "R25-1"), "rejected", "rejected"))
     # A genuine status difference with the SAME count: child recorded FAIL for id 1,
     # report shows WARNING.
@@ -5845,7 +5894,8 @@ def gate_selfcheck_tests():
                                       {"object": "b", "system": "Cloth",
                                        "bytes": None}]},
                            _cl("measured", "total_bytes", "known_subtotal_bytes",
-                               "unmeasured", "items"), "R31-2"),
+                               "unmeasured", "items") | _citem(1),  # 2 items added
+                           "R31-2"),
                 "rejected", "rejected"))
     # (c) measured:false asserted while EVERY item is measured -> REJECTED.
     res.append(("gate_check R31-2: measured:false while every item is measured is REJECTED for R31-2",
@@ -6200,7 +6250,7 @@ def gate_selfcheck_tests():
     res.append(("gate_check R36-1: a report whose cache_disk_usage disagrees with the recorded inventory is REJECTED for R36-1",
                 _ctl_cache(dict(_CACHE_OK),
                            {"cache.measured", "cache.total_bytes", "cache.unmeasured",
-                            "cache.items[len]"},   # only the evidence diverges here
+                            "cache.items[len]", "cache.items[0]"},  # only the evidence diverges (R48-3: +item 0)
                            "R36-1", evidence=dict(_CACHE_REAL)),
                 "rejected", "rejected"))
     # (positive) report matches its recorded evidence -> ACCEPTED (anchor doesn't
@@ -6218,7 +6268,9 @@ def gate_selfcheck_tests():
                            {"report.cache_disk_usage.measured",
                             "report.cache_disk_usage.total_bytes",
                             "report.cache_disk_usage.unmeasured",
-                            "report.cache_disk_usage.items[len]", "cache"},
+                            "report.cache_disk_usage.items[len]",
+                            "report.cache_disk_usage.items[0]",  # R48-3: +item 0
+                            "cache"},
                            "R36-1", evidence=None),
                 "rejected", "rejected"))
     # (legitimate zero preserved) a genuinely cache-free scene — report empty AND
@@ -6246,7 +6298,8 @@ def gate_selfcheck_tests():
                 _ctl_cache({"enumerated": True, "measured": False,
                             "total_bytes": None, "known_subtotal_bytes": 0,
                             "unmeasured": 1, "items": _real_items + [None]},
-                           _cl("measured", "total_bytes", "unmeasured", "items"),
+                           _cl("measured", "total_bytes", "unmeasured", "items")
+                           | {"report.cache_disk_usage.items[1]"},  # R48-3: report has 2 items, evidence 1
                            "R37-1", evidence=dict(_CACHE_REAL)),
                 "rejected", "rejected"))
     # (b) report appends a STRING item, evidence clean -> REJECTED.
@@ -6255,7 +6308,8 @@ def gate_selfcheck_tests():
                             "total_bytes": None, "known_subtotal_bytes": 0,
                             "unmeasured": 1,
                             "items": _real_items + ["sneaky-extra-cache"]},
-                           _cl("measured", "total_bytes", "unmeasured", "items"),
+                           _cl("measured", "total_bytes", "unmeasured", "items")
+                           | {"report.cache_disk_usage.items[1]"},  # R48-3: report has 2 items, evidence 1
                            "R37-1", evidence=dict(_CACHE_REAL)),
                 "rejected", "rejected"))
     # (c) INDEPENDENCE: even when the recorded evidence carries the SAME non-dict item
@@ -6265,7 +6319,8 @@ def gate_selfcheck_tests():
                         "items": _real_items + [None]}
     res.append(("gate_check R37-1: a non-dict item is REJECTED even when evidence carries the same one (independent of the anchor) for R37-1",
                 _ctl_cache(dict(_malformed_block),
-                           _cl("measured", "total_bytes", "unmeasured", "items"),
+                           _cl("measured", "total_bytes", "unmeasured", "items")
+                           | _citem(1),  # R48-3: malformed block has 2 items, mirrored on both sides
                            "R37-1"), "rejected", "rejected"))
     # (d) a dict item MISSING its bytes field -> REJECTED (report == evidence).
     res.append(("gate_check R37-1: a cache item missing its bytes field is REJECTED for R37-1",
@@ -6765,7 +6820,10 @@ def gate_selfcheck_tests():
             ({"status": "warn", "object": None, "message": "x", "hint": None}, "an unknown status"),
             ({"status": "WARNING", "object": 5, "message": "x", "hint": None}, "a non-string object"),
             ({"status": "WARNING", "object": None, "message": 5, "hint": None}, "a non-string message")):
-        _decl = _diff_paths(_HF, _bad_f, "report.checks[0].findings[0]")
+        _decl = {_render(t) for t in _diff_paths(
+            _HF, _bad_f,
+            (("k", "str", "report"), ("k", "str", "checks"), ("i", 0),
+             ("k", "str", "findings"), ("i", 0)))}   # R48-3: render tuple diff to strings
         res.append(("gate_check R43-1: a finding with %s is REJECTED (shape gate, independent of evidence)" % _why,
                     _ctl(lambda st, bf=_bad_f: st["report"]["checks"][0]["findings"].__setitem__(0, _copy.deepcopy(bf)),
                          lambda st: st["report"]["checks"][0]["findings"].__setitem__(0, dict(_HF)),
@@ -7099,7 +7157,7 @@ def gate_selfcheck_tests():
     # R47-5: _diff_paths is TYPE-SENSITIVE on dict keys — an int key and its bool twin
     # are distinct, so a key-type swap is a visible change (not collapsed by Python).
     res.append(("gate_check R47-5: _diff_paths distinguishes an int dict key from its bool twin",
-                _diff_paths({1: "x"}, {True: "x"}) == {"1", "True"},
+                {_render(t) for t in _diff_paths({1: "x"}, {True: "x"})} == {"1", "True"},
                 "distinguished", "distinguished"))
     # R47-6: the evidence ENVELOPE schema must be the integer 1. Tampering it (to
     # false, or deleting it to null) is REJECTED — controlled, single-cause.
@@ -7111,6 +7169,100 @@ def gate_selfcheck_tests():
                 _ctl(lambda st: st.__setitem__("ev_schema", None),
                      lambda st: st.__setitem__("ev_schema", 1),
                      {"ev_schema"}, "R47-6"), "rejected", "rejected"))
+
+    # ======================== R48 regressions ============================
+    # R48-1: the summary RECORD TYPE must match the sentinel kind. An acceptance-form
+    # summary standing in for a SUITE_DONE run (which also SKIPPED the R47-2 version
+    # agreement, since the acceptance lead-in carries no version) is now rejected; and
+    # the symmetric suite-summary-for-ACCEPT_DONE too. Matching kinds still accepted.
+    _R48_ACC_SUM = ("Windows functional acceptance: 954 passed, 0 failed, 954 total\n"
+                    "SUITE_DONE version=5.2.3 passed=954 failed=0 total=954 "
+                    "expected=954 consistent=yes ok=yes\n")
+    res.append(("gate_check R48-1: an acceptance-form summary paired with a SUITE_DONE sentinel is REJECTED",
+                _rej(gc.evaluate_log(_R48_ACC_SUM, exit_code=0, min_total=700,
+                                     expected_version="5.2.3"), "R48-1"),
+                "rejected", "rejected"))
+    _R48_SUITE_SUM = ("Blender 5.2.3 LTS  |  114 passed, 0 failed, 114 total\n"
+                      "ACCEPT_DONE version=5.2.3 passed=114 failed=0 total=114 "
+                      "expected=114 consistent=yes ok=yes\n")
+    res.append(("gate_check R48-1: a suite-form summary paired with an ACCEPT_DONE sentinel is REJECTED",
+                _rej(gc.evaluate_log(_R48_SUITE_SUM, exit_code=0, min_total=25,
+                                     sentinel_keyword="ACCEPT_DONE",
+                                     expected_version="5.2.3"), "R48-1"),
+                "rejected", "rejected"))
+    res.append(("gate_check R48-1: the matching suite summary + SUITE_DONE is still ACCEPTED",
+                gc.evaluate_log(_R47_SENT + "\n", exit_code=0, min_total=700,
+                                expected_version="5.2.3").ok is True,
+                "accepted", "accepted"))
+    # R48-2: a line that opens with the sentinel keyword but is not a complete, valid
+    # record is a malformed/contradictory completion record and is fatal — even when a
+    # genuine sentinel is also present, so the R47-1 end-anchor (which merely stops such
+    # a line from MATCHING) can no longer let a contradictory record ride invisibly.
+    _R48_HONEST = ("Blender 5.2.3 LTS  |  954 passed, 0 failed, 954 total\n"
+                   "SUITE_DONE version=5.2.3 passed=954 failed=0 total=954 "
+                   "expected=954 consistent=yes ok=yes\n")
+    _R48_CONTRA = (_R48_HONEST +
+                   "SUITE_DONE version=5.2.3 passed=953 failed=1 total=954 "
+                   "expected=954 consistent=no ok=no INVALID\n")
+    res.append(("gate_check R48-2: a contradictory 2nd SUITE_DONE record (trailing junk) is REJECTED, not ignored",
+                _rej(gc.evaluate_log(_R48_CONTRA, exit_code=0, min_total=700,
+                                     expected_version="5.2.3"), "R48-2"),
+                "rejected", "rejected"))
+    res.append(("gate_check R48-2: the honest single record alone is still ACCEPTED",
+                gc.evaluate_log(_R48_HONEST, exit_code=0, min_total=700,
+                                expected_version="5.2.3").ok is True,
+                "accepted", "accepted"))
+    # An "INVALID_SUITE_DONE ..." line does NOT open with the keyword token (R46-2), so
+    # it is neither a match nor a malformed record — it is correctly ignored, and the
+    # honest sentinel beneath it still certifies.
+    res.append(("gate_check R48-2: an 'INVALID_SUITE_DONE' line is ignored (not a keyword-opening record), honest sentinel certifies",
+                gc.evaluate_log("INVALID_SUITE_DONE version=5.2.3 passed=1 failed=9 total=10\n"
+                                + _R48_HONEST, exit_code=0, min_total=700,
+                                expected_version="5.2.3").ok is True,
+                "accepted", "accepted"))
+    # R48-3: _diff_paths uses structured TYPED PATH TUPLES, so two structurally-distinct
+    # changes no longer collapse onto one dotted string. The reviewer's exact example — a
+    # list-length change under key "items" PLUS a literal sibling key "items[len]" — now
+    # yields TWO distinct paths; _single's collision guard flags any rendering collapse.
+    _r48a = _diff_paths({"items": [1]}, {"items": [1, 2], "items[len]": 99})
+    _len_path = (("k", "str", "items"), ("len",))      # the list-length change under "items"
+    _key_path = (("k", "str", "items[len]"),)          # the literal sibling key "items[len]"
+    res.append(("gate_check R48-3: a list-length change and a literal 'items[len]' key are DISTINCT structured paths (the old string form collapsed them)",
+                _len_path in _r48a and _key_path in _r48a and _len_path != _key_path
+                and len({_render(t) for t in _r48a}) < len(_r48a),  # they render-collide -> caught by the guard
+                "distinct+collision-detected", "distinct+collision-detected"
+                if (_len_path in _r48a and _key_path in _r48a) else "collapsed"))
+    # R48-3: a smuggled APPENDED array element is its own path, not hidden behind [len].
+    _r48b = _diff_paths({"x": [{"a": 1}]},
+                        {"x": [{"a": 1}, {"a": 9, "SMUGGLED": True}]})
+    _r48b_r = {_render(t) for t in _r48b}
+    res.append(("gate_check R48-3: an appended array element is inspected (its index is a path), not merely length",
+                "x[len]" in _r48b_r and "x[1]" in _r48b_r,
+                "element visible", "element visible" if "x[1]" in _r48b_r else "hidden"))
+    # R48-3: _single FLAGS a declared set that cannot distinguish a collapsed diff — a
+    # two-change diff rendering to one declared string is NOT single-cause. (Synthesised
+    # directly: two distinct structured paths that render identically.)
+    _p1 = (("k", "str", "items"), ("len",))
+    _p2 = (("k", "str", "items[len]"),)
+    res.append(("gate_check R48-3: _single's collision guard FLAGS two distinct paths that render to one string",
+                _single({_p1, _p2}, {"items[len]"}) is False,
+                "flagged", "flagged"))
+    # R48-4: the child-written declared exit code must be an EXACT integer equal to the
+    # real process exit — a float 2.9 (which int()-coerces to 2) or a bool is rejected;
+    # an exact int that agrees is accepted.
+    _r48rep = _rep_find({1, 7, 8})
+    res.append(("gate_check R48-4: a declared exit code 2.9 (coerces to 2) is REJECTED (exact integer required)",
+                _rej(gc.valid_cli_report(2, _r48rep, allowed_codes=(0, 1, 2),
+                                         declared_code=2.9), "R48-4"),
+                "rejected", "rejected"))
+    res.append(("gate_check R48-4: a declared exit code True is REJECTED (bool is not an integer code)",
+                _rej(gc.valid_cli_report(2, _r48rep, allowed_codes=(0, 1, 2),
+                                         declared_code=True), "R48-4"),
+                "rejected", "rejected"))
+    res.append(("gate_check R48-4: a declared exit code equal to the real exit (int 2) is ACCEPTED",
+                gc.valid_cli_report(2, _r48rep, allowed_codes=(0, 1, 2),
+                                    declared_code=2).ok is True,
+                "accepted", "accepted"))
     return res
 
 
@@ -7151,9 +7303,9 @@ EXPECTED_GROUP_COUNTS = {
     "hash_edge2_tests": 30,
     "hash_fluid_tests": 93,
     "hash_gn_tests": 75,
-    "gate_selfcheck_tests": 243,
+    "gate_selfcheck_tests": 255,
     "couldnt_verify_tests": 7,
-}  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 988
+}  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 1000
 
 
 def main():

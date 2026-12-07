@@ -154,7 +154,7 @@ results = []  # (name, ok, detail)
 # confinement] — no uncontrolled _tamper remains except the R39-2/R40-2 completeness
 # self-tests; and R44-2 adds the TYPE-SENSITIVE single-cause path-diff so a both-
 # mutated+both-reverted double-defect is FLAGGED. Those strengthen existing checks.)
-EXPECTED_ACCEPT_CHECKS = 114
+EXPECTED_ACCEPT_CHECKS = 118
 
 # R22-1: the saved cloth fixture structurally guarantees these registered checks
 # EXECUTE (reach a non-N/A verdict), so a scan that ran fewer (e.g. engine.run_all
@@ -693,34 +693,67 @@ def main():
         ok, detail = _tamper_outcome(post, label)
         check(label, ok, detail)
 
-    def _diff_paths(a, b, prefix=""):
-        """R44-2: the set of JSON paths where ``a`` and ``b`` differ TYPE-SENSITIVELY
-        (1 vs True vs 1.0 vs "1" all count), so a controlled mutation can be proven to
-        touch ONLY its declared path(s). Reversion alone is not single-cause: mutating
-        and reverting TWO fields also restores certification."""
+    def _diff_paths(a, b, prefix=()):
+        """R44-2/R48-3: the set of structured, TYPED PATH TUPLES where ``a`` and ``b``
+        differ. Each path is a tuple of typed segments — ``("k", <type-name>, key)`` for
+        a dict key, ``("i", index)`` for a list element, ``("len",)`` for a list-length
+        change — so two STRUCTURALLY-DISTINCT differences can never collapse onto one
+        path. The earlier dotted/bracket STRING form DID collapse (a literal dict key
+        ``"items[len]"`` and a length change under a sibling ``"items"`` list rendered the
+        same string), letting two independent changes impersonate one declared change
+        (R48-3). TYPE-SENSITIVE: a scalar differs when its TYPE or value differs
+        (1 vs True vs 1.0 vs "1"); dict keys are tagged by ``(type, value)`` so an int id
+        key stays distinct from its bool/float twin (R47-5); and ADDED/REMOVED list
+        elements are inspected individually, not merely counted (R48-3) — an element
+        present on only one side is its own path."""
         out = set()
         if isinstance(a, dict) and isinstance(b, dict):
-            # R47-5: TYPE-SENSITIVE key comparison — Python collapses 1 / True / 1.0
-            # to one dict key, so tag each key by (type, value) to keep an int id key
-            # distinct from its bool/float twin (a key-type substitution is a change).
             ka = {(type(k), k): k for k in a}
             kb = {(type(k), k): k for k in b}
             for tk in set(ka) | set(kb):
                 k = ka.get(tk, kb.get(tk))
-                p = "%s.%s" % (prefix, k) if prefix else str(k)
+                p = prefix + (("k", type(k).__name__, k),)
                 if tk not in ka or tk not in kb:
                     out.add(p)
                 else:
                     out |= _diff_paths(a[ka[tk]], b[kb[tk]], p)
         elif isinstance(a, list) and isinstance(b, list):
             if len(a) != len(b):
-                out.add(prefix + "[len]")
-            for i in range(min(len(a), len(b))):
-                out |= _diff_paths(a[i], b[i], "%s[%d]" % (prefix, i))
+                out.add(prefix + (("len",),))
+            for i in range(max(len(a), len(b))):
+                p = prefix + (("i", i),)
+                if i >= len(a) or i >= len(b):
+                    out.add(p)                     # element present on ONE side only
+                else:
+                    out |= _diff_paths(a[i], b[i], p)
         else:
             if type(a) is not type(b) or a != b:
                 out.add(prefix)
         return out
+
+    def _render(path):
+        """Render a structured path tuple to the readable dotted/bracket form the
+        declared sets use ("report.checks[0].findings[0]", "inv.meta.1.display",
+        "inv.cache.items[len]")."""
+        s = ""
+        for seg in path:
+            if seg[0] == "k":
+                s = ("%s.%s" % (s, seg[2])) if s else str(seg[2])
+            elif seg[0] == "i":
+                s += "[%d]" % seg[1]
+            else:
+                s += "[len]"
+        return s
+
+    def _render_set(changed):
+        return {_render(t) for t in changed}
+
+    def _single(changed, declared):
+        """True iff the mutation touched EXACTLY the independently-declared leaves:
+        NONEMPTY, rendering to UNIQUE strings (no R48-3 collapse), and equal to the
+        declared set."""
+        rs = _render_set(changed)
+        return bool(changed) and len(rs) == len(changed) and rs == set(declared)
 
     # R43-4 / R44-2: a CONTROLLED negative on the REAL honest baseline, with reversion
     # AND single-cause-isolation baked into the shared helper. ``mutate``/``revert``
@@ -747,8 +780,9 @@ def main():
         changed = _diff_paths(_before, st)
         # R46-6: the mutation must touch EXACTLY the independently declared leaf
         # path(s) — NONEMPTY and EQUAL to ``allowed`` (not a mere subset, which an
-        # empty no-op mutation satisfied vacuously).
-        single_cause = bool(changed) and changed == set(allowed)
+        # empty no-op mutation satisfied vacuously). R48-3: structured-tuple diff
+        # rendered to the declared strings, with a collision guard.
+        single_cause = _single(changed, allowed)
         vm = _run(st)
         rejected = (not vm.ok) and all(any(t in r for r in vm.reasons) for t in tags)
         # R46-4: revert the ACTUAL rejected state (not a fresh re-mutation, which a
@@ -760,8 +794,8 @@ def main():
         reverts = after.ok and restored
         ok = bool(base_ok and single_cause and rejected and reverts)
         detail = ("base=%s single_cause=%s(%s) rejected=%s reverts=%s restored=%s -> %s"
-                  % (base_ok, single_cause, sorted(changed), rejected, reverts,
-                     restored, "; ".join(vm.reasons)[:90]))
+                  % (base_ok, single_cause, sorted(_render_set(changed)), rejected,
+                     reverts, restored, "; ".join(vm.reasons)[:90]))
         return ok, detail
 
     def _ctl_report(label, mutate, revert, allowed, *tags):
@@ -799,7 +833,8 @@ def main():
         mutate_state(st)
         changed = _diff_paths(_before, st)
         # R46-6: NONEMPTY and EXACTLY the declared leaf paths (not a subset).
-        single = bool(changed) and changed == set(declared)
+        # R48-3: structured-tuple diff rendered to the declared strings + collision guard.
+        single = _single(changed, declared)
         v = _run(st)
         rejected = (not v.ok) and all(any(t in r for r in v.reasons) for t in tags)
         # R46-4: revert the ACTUAL mutated state and require EXACT restoration (a
@@ -809,7 +844,7 @@ def main():
         after = _run(st)
         reverts = after.ok and (_diff_paths(_before, st) == set())
         ok = bool(base_ok and single and rejected and reverts)
-        return ok, v, sorted(changed)
+        return ok, v, sorted(_render_set(changed))
 
     def _report_cache_or_find_tamper(label, mutate, revert, declared, *tags):
         """Controlled report-dict tamper (R42-1/R43-1/R44-3): ``mutate``/``revert``
@@ -826,20 +861,33 @@ def main():
     _HC = _H.get("cache_disk_usage") or {}
 
     def _rcl(*names):
-        """R47-4: expand cache leaf NAMES to report-side declared paths (honest _HC
-        carries one item, so an items change registers as items[len]). An INDEPENDENT
-        statement of intent, NOT derived from the override block."""
-        return {"report.cache_disk_usage.%s" % ("items[len]" if n == "items" else n)
-                for n in names}
+        """R47-4: expand cache leaf NAMES to report-side declared paths. An INDEPENDENT
+        statement of intent, NOT derived from the override block. R48-3: the honest block
+        carries ONE item, so an items change is a length change AND element 0 (an element
+        removed/added is now its own path, not merely a count)."""
+        out = set()
+        for n in names:
+            if n == "items":
+                out.add("report.cache_disk_usage.items[len]")
+                out.add("report.cache_disk_usage.items[0]")
+            else:
+                out.add("report.cache_disk_usage.%s" % n)
+        return out
 
     def _ccl(*names):
         """R47-4: expand cache leaf NAMES to the MIRRORED report+evidence declared
-        paths, for a contra tamper that changes both sides identically."""
+        paths, for a contra tamper that changes both sides identically. R48-3: an items
+        change registers as the length change AND element 0 (honest block has one item)."""
         out = set()
         for n in names:
-            p = "items[len]" if n == "items" else n
-            out.add("report.cache_disk_usage.%s" % p)
-            out.add("inv.cache.%s" % p)
+            if n == "items":
+                out.add("report.cache_disk_usage.items[len]")
+                out.add("report.cache_disk_usage.items[0]")
+                out.add("inv.cache.items[len]")
+                out.add("inv.cache.items[0]")
+            else:
+                out.add("report.cache_disk_usage.%s" % n)
+                out.add("inv.cache.%s" % n)
         return out
 
     def _report_cache_block_tamper(label, overrides, declared, *tags):
@@ -1646,6 +1694,47 @@ def main():
           "(the envelope is validated, not ignored)", _r47sch_ok,
           "changed=%s -> %s" % (_r47sch_ch, "; ".join(r for r in _r47sch_v.reasons
                                                        if "R47-6" in r)[:110]))
+
+    # R48 self-tests on the REAL build.
+    #  R48-3: _diff_paths uses structured TYPED PATH TUPLES, so two structurally-distinct
+    #  changes no longer collapse onto one dotted string, and an added/removed array
+    #  element is its OWN path (not merely a length change); _single's collision guard
+    #  flags any rendering collapse.
+    _r48ex = _diff_paths({"items": [1]}, {"items": [1, 2], "items[len]": 99})
+    _r48lp = (("k", "str", "items"), ("len",))       # list-length change under "items"
+    _r48kp = (("k", "str", "items[len]"),)           # literal sibling key "items[len]"
+    check("R48-3: a list-length change and a literal 'items[len]' key are DISTINCT "
+          "structured paths (the old string form collapsed them)",
+          _r48lp in _r48ex and _r48kp in _r48ex
+          and len(_render_set(_r48ex)) < len(_r48ex),  # render-collide -> guard catches it
+          "distinct structured paths that render-collide: %s" % sorted(_render_set(_r48ex)))
+    _r48cp = {(("k", "str", "items"), ("len",)), (("k", "str", "items[len]"),)}
+    check("R48-3: _single's collision guard FLAGS two distinct paths rendering to one "
+          "string", _single(_r48cp, {"items[len]"}) is False, "flagged")
+    _r48ae = _render_set(_diff_paths({"x": [{"a": 1}]},
+                                     {"x": [{"a": 1}, {"a": 9, "S": True}]}))
+    check("R48-3: an appended array element is inspected (its index is a path), not "
+          "merely a length change", "x[len]" in _r48ae and "x[1]" in _r48ae,
+          "paths=%s" % sorted(_r48ae))
+    #  R48-3 in the REAL controlled helper: a cache tamper that removes the honest item
+    #  (items 1 -> 0) while DECLARING only the length path (omitting the removed element
+    #  index) is FLAGGED — element granularity is enforced, not merely length.
+    _r48el_ok, _, _ = _ctl_diff_outcome(
+        lambda st: (st["report"].__setitem__(
+                        "cache_disk_usage",
+                        json.loads(json.dumps({**_hon_cu, "unmeasured": 0, "items": []}))),
+                    st["inv"].__setitem__(
+                        "cache",
+                        json.loads(json.dumps({**_hon_ic, "unmeasured": 0, "items": []})))),
+        lambda st: (st["report"].__setitem__("cache_disk_usage",
+                                             json.loads(json.dumps(_hon_cu))),
+                    st["inv"].__setitem__("cache", json.loads(json.dumps(_hon_ic)))),
+        {"report.cache_disk_usage.unmeasured", "report.cache_disk_usage.items[len]",
+         "inv.cache.unmeasured", "inv.cache.items[len]"},   # OMITS the removed items[0]
+        "R42-3")
+    check("R48-3: the REAL controlled helper FLAGS an items removal that declares only "
+          "[len] (the removed element index is its own path)", _r48el_ok is False,
+          "flagged=%s" % (not _r48el_ok))
 
     # ===================== R44 on the REAL INSTALLED build =====================
     # R44-3: a TOP-LEVEL 'error' key (even null) on an otherwise honest report is
