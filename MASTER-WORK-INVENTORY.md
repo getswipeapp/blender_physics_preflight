@@ -16,7 +16,7 @@
 > coercion of `2.9`); and the frozen candidate commit is now SELF-DESCRIBING — code,
 > regressions, and this doc update land in ONE commit, so the reviewed SHA no longer
 > shows stale §2.3. Suite 1000/0 and acceptance 118/118 verified on all four Blender
-> versions in Windows CI (run `<R48_CI_RUN>`, log-content checked). **The two-review
+> versions in Windows CI (run `47859323179`, log-content checked). **The two-review
 > closure clock is RESET to 0 on the R48 candidate** — zero independent PASS so far;
 > certification remains "hardened, not yet closed."
 >
@@ -113,7 +113,7 @@ and under-weighted the expanded scope; this revision corrects both — see §8.)
 | CERT-02 | CLI-child certification (report + same-child invocation/findings/provenance/cache evidence) | DONE | P0 | CERT-01 | Honest scan certifies; every tamper rejected for its rule | `win_acceptance.py` 105/105 | — |
 | CERT-03 | Type/coercion, evidence-impersonation, cache-honesty, finding-schema, container-type, log-record (sentinel/summary/marker/version + record-type + malformed-record), duplicate-key, non-finite + overflow, structured path-diff closures (R39–R48) | DONE | P0 | CERT-02 | Each closed + discriminating regression on real Blender | `FLUID_GN_CACHE_NOTES.md` R39–R48 | — |
 | CERT-04 | Controlled negative-test methodology (NONEMPTY EXACT-path single-cause, INDEPENDENTLY declared; genuine exact-restoration reversion; STRUCTURED TYPED PATH-TUPLE diff with injective render + collision guard, added-element compared) across BOTH test layers | DONE | P0 | CERT-02 | win_acceptance 100% controlled; every in-suite certification tamper negative is `_ctl`/`_ctl_cache`; declared leaves stated independently of the override (R47-4); `_diff_paths` returns typed path tuples (no string collapse, added elements inspected — R48-3), type-aware on keys (R47-5); only genuine validator unit-tests + methodology self-tests remain `_rej` | R45–R48 notes; suite 1000/0 | — |
-| CERT-05 | Four-version Windows CI, log-content verified | DONE | P0 | CERT-01 | 4× SUITE_DONE ok=yes + ACCEPT_DONE verified in artifacts | CI run `<R48_CI_RUN>` (R48; prior 47745220121 R47) | — |
+| CERT-05 | Four-version Windows CI, log-content verified | DONE | P0 | CERT-01 | 4× SUITE_DONE ok=yes + ACCEPT_DONE verified in artifacts | CI run `47859323179` (R48; prior 47745220121 R47) | — |
 | CERT-06 | **Finite cert-hardening completion criterion** (§2.2) | OUTSTANDING | P0 | CERT-04 | Criterion written, agreed, met on a **frozen candidate** (R48 candidate; 0/2 PASS) | — | 0.5 |
 | CERT-07 | **Bounded** threat-model matrix: each enumerated false-verdict class → a controlled **INVALID**-mutation regression; out-of-scope classes stated | PARTIAL | P1 | CERT-03 | A bounded matrix (enumerated in-scope classes + explicit out-of-scope) proving no single-field **invalid** mutation of an honest report certifies | per-round notes (§2.3) | 1 |
 
