@@ -71,8 +71,16 @@ _SENTINEL_TMPL = (
 # NB: the trailing class includes \r so the end-anchor also matches Windows CRLF
 # logs (the CI captures stdout as "...total\r\n"); \r is not \n, so a bare ``$``
 # would otherwise fail to match before the carriage return.
+# R47-2: the suite lead-in CAPTURES the Blender version token (``sv``) printed in
+# the summary ("Blender 5.2.3 LTS  | ..." -> sv="5.2.3"), so evaluate_log can
+# require it to AGREE with the sentinel's version. A summary beginning
+# "Blender 4.2.9 | ..." alongside a 5.2.3 sentinel (counts agreeing) used to
+# certify; now the record-type's own version must match. (The acceptance lead-in
+# carries no version — only one version runs acceptance — so ``sv`` is None there
+# and the cross-check is skipped; the sentinel version is still checked against
+# ``expected_version`` independently.)
 SUMMARY_RE = re.compile(
-    r"^(?:Blender [^\n|]*\|[ \t]*|Windows functional acceptance:[ \t]*)"
+    r"^(?:Blender (?P<sv>\S+)[^\n|]*\|[ \t]*|Windows functional acceptance:[ \t]*)"
     r"(?P<passed>\d+) passed, (?P<failed>\d+) failed, (?P<total>\d+) total[ \t\r]*$",
     re.MULTILINE)
 
@@ -103,11 +111,31 @@ def _reject_nonfinite(tok):
                      "report/evidence (NaN/Infinity/-Infinity rejected)" % (tok,))
 
 
+def _finite_float(s):
+    """R47-3: parse_float hook that rejects a numeric literal which OVERFLOWS to a
+    non-finite float. ``parse_constant`` (R46-3) only fires for the literal tokens
+    NaN/Infinity/-Infinity, but a huge exponent like ``1e309`` is ordinary JSON
+    number syntax that Python's ``float()`` silently rounds to ``inf`` — so
+    ``{"value": 1e309}`` decoded to positive infinity and bypassed the constant
+    gate. Every float token is now parsed and checked for finiteness, so an
+    overflowing literal anywhere in the report or evidence is fatal. (Integer
+    literals do not reach this hook and cannot be infinite — Python ints are exact
+    and unbounded — so large integer byte counts are unaffected.)"""
+    f = float(s)
+    import math
+    if not math.isfinite(f):
+        raise ValueError("non-finite numeric value from literal %r (overflow to "
+                         "inf/nan) is not allowed in a certified report/evidence "
+                         "(R47-3)" % (s,))
+    return f
+
+
 def _loads_strict(text):
-    """json.loads that rejects duplicate keys at every object level (R45-3) AND the
-    nonstandard constants NaN / Infinity / -Infinity at any nesting level (R46-3)."""
+    """json.loads that rejects, at every nesting level, duplicate keys (R45-3), the
+    nonstandard constants NaN / Infinity / -Infinity (R46-3), AND numeric literals
+    that overflow to a non-finite float such as 1e309 (R47-3)."""
     return json.loads(text, object_pairs_hook=_no_dupe_pairs,
-                      parse_constant=_reject_nonfinite)
+                      parse_constant=_reject_nonfinite, parse_float=_finite_float)
 
 # Fatal crash signatures. Verified absent from clean passing runs on
 # 4.5.9 / 5.0.1 / 5.2.3, so their presence always means a real crash.
@@ -217,8 +245,14 @@ def _sentinel_re(keyword):
     # token such as "INVALID_" means the line no longer STARTS with the keyword, so
     # it is rejected; the genuine line (keyword at column 0, optional indentation)
     # still matches.
-    return re.compile(r"^[ \t]*" + _SENTINEL_TMPL % re.escape(keyword),
-                      re.MULTILINE)
+    # R47-1: ALSO anchor the END of the line. The sentinel was anchored only at the
+    # start, so an otherwise-honest record with trailing junk — "... ok=yes BUT
+    # INVALID" — still matched up to ``ok=yes`` and certified. Require the record to
+    # be a COMPLETE line: nothing may follow ``ok=<word>`` but optional trailing
+    # whitespace / CRLF. ``\w+`` stops at the space before "BUT", so the end-anchor
+    # then fails on the trailing text and the record is rejected.
+    return re.compile(r"^[ \t]*" + (_SENTINEL_TMPL % re.escape(keyword))
+                      + r"[ \t\r]*$", re.MULTILINE)
 
 
 class Verdict:
@@ -321,6 +355,17 @@ def evaluate_log(text, exit_code=None, min_total=1, expected_version=None,
                     "%s sentinel (%d passed, %d failed, %d total)"
                     % (s_passed, s_failed, s_total, sentinel_keyword,
                        passed, failed, total))
+            # R47-2: when the summary carries a Blender version token (the suite
+            # form, "Blender <sv> ... |"), it must AGREE with the sentinel's version.
+            # The summary prints the full version_string ("5.2.3 LTS") and ``sv`` is
+            # its leading token ("5.2.3"), which equals the sentinel's numeric version
+            # ("5.2.3"). A summary "Blender 4.2.9 | ..." alongside a 5.2.3 sentinel is
+            # a record-type/version mismatch and is rejected.
+            s_ver = sm.group("sv")
+            if s_ver is not None and s_ver != version:
+                reasons.append(
+                    "summary Blender version %r disagrees with the %s sentinel "
+                    "version %r (R47-2)" % (s_ver, sentinel_keyword, version))
     if exit_code is not None and int(exit_code) != 0:
         reasons.append("process exit code %s != 0" % exit_code)
 
@@ -711,7 +756,8 @@ def valid_cli_scan(returncode, text, invoked_ids, returned_findings, expected_id
                    required_ids=None, report_meta=None, require_meta=False,
                    provenance=None, expected_blender=None, expected_file=None,
                    require_provenance=False, require_cache_verified=False,
-                   cache_evidence=None):
+                   cache_evidence=None, evidence_schema=_UNSET,
+                   require_evidence_schema=False):
     """R24-1 / R25-1: certify a CLI scan from the SAME child's report AND that
     child's OWN recorded execution evidence — never from a second, independent
     scan.
@@ -824,6 +870,21 @@ def valid_cli_scan(returncode, text, invoked_ids, returned_findings, expected_id
                          required_ids=required_ids)
     reasons = list(v.reasons)
     info = dict(v.info)
+    # R47-6: validate the evidence ENVELOPE's own schema declaration. The child writes
+    # its recorded evidence as a sidecar envelope {invoked, findings, meta, provenance,
+    # cache, schema}; nothing previously checked the envelope ``schema`` field, so
+    # changing it from 1 to false — or deleting it — left the extracted certification
+    # evidence unchanged and still certified. In certification mode the envelope must
+    # declare the KNOWN version as the integer 1 (bool/float/string/missing rejected),
+    # the same discipline the report's own ``schema`` gets.
+    if require_evidence_schema:
+        if not (isinstance(evidence_schema, int)
+                and not isinstance(evidence_schema, bool)
+                and evidence_schema == 1):
+            reasons.append("evidence envelope schema is not the integer 1 (schema=%r); "
+                           "the recorded-evidence envelope must declare the known "
+                           "version, so a tampered/absent schema cannot certify (R47-6)"
+                           % (None if evidence_schema is _UNSET else evidence_schema,))
     vinv = valid_invocations(invoked_ids, expected_ids)
     info["invoked"] = vinv.info.get("invoked")
     info["invoked_unique"] = vinv.info.get("unique")

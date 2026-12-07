@@ -4896,15 +4896,25 @@ def gate_selfcheck_tests():
         key (a key present on one side only is a change); lists recurse by index (a
         length change is a change). Used to prove a controlled mutation touched ONLY
         its independently-declared path(s): reversion alone cannot prove single-cause,
-        because mutating and reverting TWO fields also restores certification."""
+        because mutating and reverting TWO fields also restores certification.
+
+        R47-5: dict keys are compared TYPE-SENSITIVELY too. Python collapses 1, True
+        and 1.0 to a single dict key (``{1: x} == {True: x}``, equal hash), so a plain
+        ``set(a) | set(b)`` could not tell an int key from a bool/float key and a
+        key-type substitution was invisible to the diff. Tagging each key by its
+        ``(type, value)`` keeps them distinct, so swapping an int id key for its bool
+        twin IS a change and the exact-restoration guarantee covers it."""
         out = set()
         if isinstance(a, dict) and isinstance(b, dict):
-            for k in set(a) | set(b):
+            ka = {(type(k), k): k for k in a}
+            kb = {(type(k), k): k for k in b}
+            for tk in set(ka) | set(kb):
+                k = ka.get(tk, kb.get(tk))
                 p = "%s.%s" % (prefix, k) if prefix else str(k)
-                if k not in a or k not in b:
+                if tk not in ka or tk not in kb:
                     out.add(p)
                 else:
-                    out |= _diff_paths(a[k], b[k], p)
+                    out |= _diff_paths(a[ka[tk]], b[kb[tk]], p)
         elif isinstance(a, list) and isinstance(b, list):
             if len(a) != len(b):
                 out.add(prefix + "[len]")
@@ -5014,7 +5024,8 @@ def gate_selfcheck_tests():
                     "cache": dict(_CACHE_OK),
                     "prov": {"blender": EXP_BL, "file": good_file},
                     "expected_file": good_file,
-                    "invoked": list(full27), "rc": 2}
+                    "invoked": list(full27), "rc": 2,
+                    "ev_schema": 1}  # R47-6: the evidence-envelope schema declaration
 
         def _scan(st):
             return gc.valid_cli_scan(
@@ -5023,7 +5034,8 @@ def gate_selfcheck_tests():
                 provenance=st["prov"], expected_blender=EXP_BL,
                 expected_file=st["expected_file"],
                 require_provenance=True, require_cache_verified=True,
-                cache_evidence=st["cache"])
+                cache_evidence=st["cache"],
+                evidence_schema=st["ev_schema"], require_evidence_schema=True)
         st = _state()
         _before = _copy.deepcopy(st)
         base_ok = _scan(st).ok
@@ -5041,26 +5053,31 @@ def gate_selfcheck_tests():
         reverts = _scan(st).ok and _diff_paths(_before, st) == set()
         return bool(base_ok and single_cause and rejected and reverts)
 
-    def _ctl_cache(block, *subs, evidence=_CEV_UNSET):
-        """R45-5: a CONTROLLED cache-honesty negative. Start from the honest
-        _CACHE_OK baseline, set the report cache block to ``block`` and the cache
-        EVIDENCE to ``evidence`` (defaults to ``block`` so the anchor matches and the
-        rule under test — not the anchor — rejects; pass a different ``evidence``, or
-        None, for the R36-1 anchor/fail-closed tests). Declare the EXACT leaf diff
-        (computed from the explicit constants _CACHE_OK vs block/evidence, for both
-        the report and the evidence mirror), require rejection citing ``subs`` and a
-        reversion to _CACHE_OK that re-certifies. Replaces the former uncontrolled
-        _rej(_certV(... cache ...)) cache negatives."""
-        # R46-6: MERGE the caller's override onto the honest _CACHE_OK baseline
-        # rather than REPLACING the whole block. A whole-block replacement differed
-        # from honest in every key the block happened to omit, and those incidental
-        # diffs were swept into the auto-derived ``declared`` so an entire replacement
-        # was treated as single-cause even when it was broken in several ways at once.
-        # With a merge, ONLY the leaves the caller explicitly overrides change, so the
-        # mutation is genuinely single-cause and ``block`` states exactly the leaf
-        # values under test. (A block that merges to the honest baseline leaves an
-        # EMPTY diff and is flagged by _ctl's nonempty requirement, so a no-op "tamper"
-        # can never pass.)
+    def _cl(*names):
+        """R47-4: expand cache leaf NAMES to the mirrored report+evidence declared
+        PATHS (honest items is [], so an items change registers as items[len]). Lets a
+        caller state its INTENDED cache leaves INDEPENDENTLY of the override block, so
+        a smuggled extra defect — an override leaf not named here — makes the actual
+        diff exceed the declaration and is FLAGGED (exact-path equality in _ctl)."""
+        out = set()
+        for n in names:
+            p = "items[len]" if n == "items" else n
+            out.add("report.cache_disk_usage.%s" % p)
+            out.add("cache.%s" % p)
+        return out
+
+    def _ctl_cache(block, declared, *subs, evidence=_CEV_UNSET):
+        """R45-5/R47-4: a CONTROLLED cache-honesty negative. MERGE the caller's
+        override ``block`` onto the honest _CACHE_OK baseline for the report (and for
+        the evidence, unless a distinct ``evidence`` is given for the R36-1 anchor /
+        fail-closed cases), require rejection citing ``subs``, and revert to _CACHE_OK.
+
+        ``declared`` is the INDEPENDENTLY-stated set of changed leaf PATHS (use ``_cl``
+        for the mirrored common case, or an explicit path set for an anchor-mismatch
+        case). It is NOT derived from ``block``: _ctl requires the actual type-sensitive
+        diff to equal ``declared`` EXACTLY, so an override carrying a SECOND defect leaf
+        that the caller did not declare is flagged — exact-path equality against an
+        override-derived declaration could never catch such a smuggled defect (R47-4)."""
         rep_block = {**_CACHE_OK, **block}
         if evidence is _CEV_UNSET:
             ev_block = rep_block
@@ -5068,11 +5085,6 @@ def gate_selfcheck_tests():
             ev_block = {**_CACHE_OK, **evidence}
         else:
             ev_block = evidence
-        declared = _diff_paths(_CACHE_OK, rep_block, "report.cache_disk_usage")
-        if isinstance(ev_block, dict):
-            declared = declared | _diff_paths(_CACHE_OK, ev_block, "cache")
-        else:
-            declared = declared | {"cache"}   # evidence set to None/non-dict
 
         def _mut(st):
             st["report"]["cache_disk_usage"] = dict(rep_block)
@@ -5669,7 +5681,8 @@ def gate_selfcheck_tests():
     # R45-5: an inconsistent cache total is now a CONTROLLED cache negative.
     res.append(("gate_check R28-2: an inconsistent cache_disk_usage total is REJECTED for R28-2",
                 _ctl_cache({"total_bytes": 999,
-                            "items": [{"object": "a", "bytes": 1}]}, "R28-2"),
+                            "items": [{"object": "a", "bytes": 1}]},
+                           _cl("total_bytes", "items"), "R28-2"),
                 "rejected", "rejected"))
 
     # R29-1: the child really scanned a DIFFERENT file that shares the fixture's
@@ -5709,9 +5722,11 @@ def gate_selfcheck_tests():
     # rule, and reverting to _CACHE_OK re-certifies.
     res.append(("gate_check R29-2: a could-not-enumerate cache (enumerated:false) is REJECTED for R29-2",
                 _ctl_cache({"enumerated": False, "total_bytes": None, "items": []},
-                           "R29-2"), "rejected", "rejected"))
+                           _cl("enumerated", "total_bytes"), "R29-2"),
+                "rejected", "rejected"))
     res.append(("gate_check R29-2: a failed enumeration dressed as a zero (enumerated:false, total:0) is REJECTED for R29-2",
-                _ctl_cache({"enumerated": False, "total_bytes": 0}, "R29-2"),
+                _ctl_cache({"enumerated": False, "total_bytes": 0},
+                           _cl("enumerated"), "R29-2"),
                 "rejected", "rejected"))
 
     # ---- R30-1: a SUCCESSFUL enumeration whose per-cache SIZE could not be
@@ -5724,7 +5739,8 @@ def gate_selfcheck_tests():
                             "total_bytes": 0, "known_subtotal_bytes": 0,
                             "unmeasured": 1,
                             "items": [{"object": "a", "system": "Cloth",
-                                       "bytes": None}]}, "R30-1"),
+                                       "bytes": None}]},
+                           _cl("measured", "unmeasured", "items"), "R30-1"),
                 "rejected", "rejected"))
     # The HONEST unknown (null total, measured:false) is ACCEPTED — a truthfully
     # labelled "size unknown" is not a false zero, and the correctness scan does not
@@ -5743,7 +5759,8 @@ def gate_selfcheck_tests():
     res.append(("gate_check R30-1: a null total claiming measured:true is REJECTED (contradiction) for R30-1",
                 _ctl_cache({"enumerated": True, "measured": True,
                             "total_bytes": None, "known_subtotal_bytes": 0,
-                            "unmeasured": 0, "items": []}, "R30-1"),
+                            "unmeasured": 0, "items": []},
+                           _cl("total_bytes"), "R30-1"),
                 "rejected", "rejected"))
     # A non-null total_bytes declared over an admitted unmeasured cache — a
     # confident number laid over an unknown — is REJECTED.
@@ -5752,7 +5769,8 @@ def gate_selfcheck_tests():
                             "total_bytes": 4096, "known_subtotal_bytes": 0,
                             "unmeasured": 1,
                             "items": [{"object": "a", "system": "Cloth",
-                                       "bytes": None}]}, "R30-1"),
+                                       "bytes": None}]},
+                           _cl("total_bytes", "unmeasured", "items"), "R30-1"),
                 "rejected", "rejected"))
     # An honest FULLY-measured cache (measured:true, total == known subtotal == sum
     # of item bytes) is ACCEPTED — the two-axis schema does not reject a real figure.
@@ -5773,7 +5791,8 @@ def gate_selfcheck_tests():
                             "total_bytes": 4096, "known_subtotal_bytes": 999,
                             "unmeasured": 0,
                             "items": [{"object": "a", "system": "Cloth",
-                                       "bytes": 4096}]}, "R30-1"),
+                                       "bytes": 4096}]},
+                           _cl("total_bytes", "known_subtotal_bytes", "items"), "R30-1"),
                 "rejected", "rejected"))
 
     # ---- R30-2: _same_file must not treat two identical NONEXISTENT paths as the
@@ -5813,7 +5832,8 @@ def gate_selfcheck_tests():
                             "total_bytes": None, "known_subtotal_bytes": 0,
                             "unmeasured": 0,
                             "items": [{"object": "a", "system": "Cloth",
-                                       "bytes": None}]}, "R31-2"),
+                                       "bytes": None}]},
+                           _cl("total_bytes", "items"), "R31-2"),
                 "rejected", "rejected"))
     # (b) unmeasured count disagrees with the number of null-byte items -> REJECTED.
     res.append(("gate_check R31-2: an unmeasured count disagreeing with null items is REJECTED for R31-2",
@@ -5823,7 +5843,9 @@ def gate_selfcheck_tests():
                             "items": [{"object": "a", "system": "Cloth",
                                        "bytes": 100},
                                       {"object": "b", "system": "Cloth",
-                                       "bytes": None}]}, "R31-2"),
+                                       "bytes": None}]},
+                           _cl("measured", "total_bytes", "known_subtotal_bytes",
+                               "unmeasured", "items"), "R31-2"),
                 "rejected", "rejected"))
     # (c) measured:false asserted while EVERY item is measured -> REJECTED.
     res.append(("gate_check R31-2: measured:false while every item is measured is REJECTED for R31-2",
@@ -5831,7 +5853,9 @@ def gate_selfcheck_tests():
                             "total_bytes": None, "known_subtotal_bytes": 100,
                             "unmeasured": 0,
                             "items": [{"object": "a", "system": "Cloth",
-                                       "bytes": 100}]}, "R31-2"),
+                                       "bytes": 100}]},
+                           _cl("measured", "total_bytes", "known_subtotal_bytes",
+                               "items"), "R31-2"),
                 "rejected", "rejected"))
     # (d) POSITIVE: an honest PARTIAL-unknown cache — one measured, one genuinely
     # unmeasured, a null total, a labelled known subtotal, and fields that match
@@ -6146,7 +6170,8 @@ def gate_selfcheck_tests():
                             "total_bytes": None, "known_subtotal_bytes": 0,
                             "unmeasured": None,   # dropped — rejected in cert mode
                             "items": [{"object": "a", "system": "Cloth",
-                                       "bytes": None}]}, "R32-2"),
+                                       "bytes": None}]},
+                           _cl("measured", "total_bytes", "unmeasured", "items"), "R32-2"),
                 "rejected", "rejected"))
     # POSITIVE: the SAME report with an explicit integer unmeasured that matches the
     # one null item is ACCEPTED — the rule targets the missing/garbled summary only.
@@ -6173,7 +6198,10 @@ def gate_selfcheck_tests():
     # report keeps the honest-empty block while the evidence shows the real cache ->
     # anchor mismatch (CONTROLLED: only the evidence differs from the matched baseline).
     res.append(("gate_check R36-1: a report whose cache_disk_usage disagrees with the recorded inventory is REJECTED for R36-1",
-                _ctl_cache(dict(_CACHE_OK), "R36-1", evidence=dict(_CACHE_REAL)),
+                _ctl_cache(dict(_CACHE_OK),
+                           {"cache.measured", "cache.total_bytes", "cache.unmeasured",
+                            "cache.items[len]"},   # only the evidence diverges here
+                           "R36-1", evidence=dict(_CACHE_REAL)),
                 "rejected", "rejected"))
     # (positive) report matches its recorded evidence -> ACCEPTED (anchor doesn't
     # block a legitimate, honest inventory).
@@ -6186,7 +6214,12 @@ def gate_selfcheck_tests():
                 "accepted", "accepted"))
     # (fail-closed) no recorded cache evidence at all -> REJECTED in cert mode.
     res.append(("gate_check R36-1: a certified report with NO recorded cache evidence is REJECTED (fail-closed) for R36-1",
-                _ctl_cache(dict(_CACHE_REAL), "R36-1", evidence=None),
+                _ctl_cache(dict(_CACHE_REAL),
+                           {"report.cache_disk_usage.measured",
+                            "report.cache_disk_usage.total_bytes",
+                            "report.cache_disk_usage.unmeasured",
+                            "report.cache_disk_usage.items[len]", "cache"},
+                           "R36-1", evidence=None),
                 "rejected", "rejected"))
     # (legitimate zero preserved) a genuinely cache-free scene — report empty AND
     # evidence empty, matching -> ACCEPTED (an empty inventory is fine when it is the
@@ -6213,6 +6246,7 @@ def gate_selfcheck_tests():
                 _ctl_cache({"enumerated": True, "measured": False,
                             "total_bytes": None, "known_subtotal_bytes": 0,
                             "unmeasured": 1, "items": _real_items + [None]},
+                           _cl("measured", "total_bytes", "unmeasured", "items"),
                            "R37-1", evidence=dict(_CACHE_REAL)),
                 "rejected", "rejected"))
     # (b) report appends a STRING item, evidence clean -> REJECTED.
@@ -6221,6 +6255,7 @@ def gate_selfcheck_tests():
                             "total_bytes": None, "known_subtotal_bytes": 0,
                             "unmeasured": 1,
                             "items": _real_items + ["sneaky-extra-cache"]},
+                           _cl("measured", "total_bytes", "unmeasured", "items"),
                            "R37-1", evidence=dict(_CACHE_REAL)),
                 "rejected", "rejected"))
     # (c) INDEPENDENCE: even when the recorded evidence carries the SAME non-dict item
@@ -6229,12 +6264,15 @@ def gate_selfcheck_tests():
                         "known_subtotal_bytes": 0, "unmeasured": 1,
                         "items": _real_items + [None]}
     res.append(("gate_check R37-1: a non-dict item is REJECTED even when evidence carries the same one (independent of the anchor) for R37-1",
-                _ctl_cache(dict(_malformed_block), "R37-1"), "rejected", "rejected"))
+                _ctl_cache(dict(_malformed_block),
+                           _cl("measured", "total_bytes", "unmeasured", "items"),
+                           "R37-1"), "rejected", "rejected"))
     # (d) a dict item MISSING its bytes field -> REJECTED (report == evidence).
     res.append(("gate_check R37-1: a cache item missing its bytes field is REJECTED for R37-1",
                 _ctl_cache({"enumerated": True, "measured": False, "total_bytes": None,
                             "known_subtotal_bytes": 0, "unmeasured": 1,
                             "items": [{"object": "Plane", "system": "Cloth"}]},
+                           _cl("measured", "total_bytes", "unmeasured", "items"),
                            "R37-1"), "rejected", "rejected"))
     # (e) a dict item whose bytes is a STRING ('0') -> REJECTED (report == evidence);
     # int('0') would not crash the sum, so the type gate is what catches it.
@@ -6242,14 +6280,17 @@ def gate_selfcheck_tests():
                 _ctl_cache({"enumerated": True, "measured": True, "total_bytes": 0,
                             "known_subtotal_bytes": 0, "unmeasured": 0,
                             "items": [{"object": "Plane", "system": "Cloth",
-                                       "bytes": "0"}]}, "R37-1"),
+                                       "bytes": "0"}]},
+                           _cl("items"), "R37-1"),
                 "rejected", "rejected"))
     # (f) a dict item whose object is a non-string (123) -> REJECTED (report == evidence).
     res.append(("gate_check R37-1: a cache item whose object is not a string is REJECTED for R37-1",
                 _ctl_cache({"enumerated": True, "measured": False, "total_bytes": None,
                             "known_subtotal_bytes": 0, "unmeasured": 1,
                             "items": [{"object": 123, "system": "Cloth",
-                                       "bytes": None}]}, "R37-1"),
+                                       "bytes": None}]},
+                           _cl("measured", "total_bytes", "unmeasured", "items"),
+                           "R37-1"),
                 "rejected", "rejected"))
     # (g) POSITIVE: well-formed items, including a legitimate NULL byte size, with
     # report == evidence -> ACCEPTED. The validity gate must not reject honest nulls.
@@ -6541,20 +6582,15 @@ def gate_selfcheck_tests():
                      {"invoked[0]"}, "R41-1"), "rejected", "rejected"))
     # Defensive: a BOOL key in the returned-findings evidence (int(True) == 1) is
     # rejected by the R42-2 canonical id-key gate, never silently coerced to id 1.
-    # This is a DIRECT validator unit-test (the documented _rej category), NOT a
-    # controlled _ctl negative: the mutation (dict key 1 -> True) is INVISIBLE to the
-    # single-cause structural diff, because a Python dict cannot distinguish 1 from
-    # True (``{1: x} == {True: x}`` and they share a hash), so _diff_paths sees no
-    # change — yet valid_cli_scan's ``.items()`` iteration sees the bool key and
-    # rejects it. A mutation with no observable single-cause diff has no honest _ctl
-    # representation, so it stays a direct validator unit-test on crafted input.
-    _r42k_ev = {(True if i == 1 else i):
-                ([["WARNING", None, "x", None]] if i in {1, 7, 8} else [])
-                for i in full27}            # honest key 1 replaced by the bool True
+    # R47-5: now CONTROLLED again. The mutation (dict key 1 -> True) was previously a
+    # direct _rej unit-test because _diff_paths could not see it (Python collapses 1
+    # and True to one dict key); _diff_paths is now TYPE-SENSITIVE on keys, so the
+    # swap registers as a change at exactly inv.ev.1 (removed) + inv.ev.True (added),
+    # giving it an honest single-cause representation with a genuine reversion.
     res.append(("gate_check R41-1/R42-2: a boolean findings-evidence key is REJECTED, not coerced to id 1",
-                _rej(gc.valid_cli_scan(2, _rep_find({1, 7, 8}), list(full27), _r42k_ev,
-                                       full27, allowed_codes=(0, 1, 2)), "R42-2"),
-                "rejected", "rejected"))
+                _ctl(lambda st: st["ev"].__setitem__(True, st["ev"].pop(1)),
+                     lambda st: st["ev"].__setitem__(1, st["ev"].pop(True)),
+                     {"ev.1", "ev.True"}, "R42-2"), "rejected", "rejected"))
 
     # ======================== R42 regressions ============================
     # R42-1: findings comparison is EXACT (type/null-preserving). The earlier
@@ -6642,11 +6678,14 @@ def gate_selfcheck_tests():
     res.append(("gate_check R42-3: measured=False with empty items + unmeasured=0 (nothing unmeasured) is REJECTED",
                 _ctl_cache({"enumerated": True, "measured": False, "unmeasured": 0,
                             "items": [], "known_subtotal_bytes": 0,
-                            "total_bytes": None}, "R42-3"), "rejected", "rejected"))
+                            "total_bytes": None},
+                           _cl("measured", "total_bytes"), "R42-3"),
+                "rejected", "rejected"))
     res.append(("gate_check R42-3: enumerated=True carrying an error field is REJECTED",
                 _ctl_cache({"enumerated": True, "measured": True, "unmeasured": 0,
                             "items": [], "known_subtotal_bytes": 0, "total_bytes": 0,
-                            "error": "boom"}, "R42-3"), "rejected", "rejected"))
+                            "error": "boom"}, _cl("error"), "R42-3"),
+                "rejected", "rejected"))
     # POSITIVE: an honest fully-measured cache-free scene (measured=True) still ACCEPTED.
     _r3c, _e3c, _m3c = _rep_full({1, 7, 8})
     _r3c["blender"], _r3c["file"] = EXP_BL, good_file
@@ -6757,7 +6796,8 @@ def gate_selfcheck_tests():
         _eblk = dict(_CACHE_OK)
         _eblk["error"] = _ev_err
         res.append(("gate_check R43-3: a successful enumeration with a FALSY error=%r key is REJECTED" % (_ev_err,),
-                    _ctl_cache(dict(_eblk), "R43-3"), "rejected", "rejected"))
+                    _ctl_cache(dict(_eblk), _cl("error"), "R43-3"),
+                    "rejected", "rejected"))
 
     # ======================== R44 regressions ============================
     # R44-3: a TOP-LEVEL 'error' key on an otherwise honest report is REJECTED by
@@ -7004,7 +7044,73 @@ def gate_selfcheck_tests():
                 _ctl(lambda st: None, lambda st: None, {"report.schema"}, "R40-1") is False,
                 "flagged", "flagged"))
     res.append(("gate_check R46-6: _ctl_cache FLAGS a cache override that merges back to the honest baseline (no change)",
-                _ctl_cache({"total_bytes": 0}, "R29-2") is False, "flagged", "flagged"))
+                _ctl_cache({"total_bytes": 0}, _cl("total_bytes"), "R29-2") is False,
+                "flagged", "flagged"))
+
+    # ======================== R47 regressions ============================
+    _R47_SENT = ("Blender 5.2.3 LTS  |  954 passed, 0 failed, 954 total\n"
+                 "SUITE_DONE version=5.2.3 passed=954 failed=0 total=954 "
+                 "expected=954 consistent=yes ok=yes")
+    # R47-1: the sentinel is a COMPLETE line record — trailing text after ok=<word>
+    # ("ok=yes BUT INVALID") no longer matches, so the record is rejected as absent.
+    res.append(("gate_check R47-1: a sentinel with trailing junk after ok=yes is REJECTED (complete-line record)",
+                _rej(gc.evaluate_log(_R47_SENT + " BUT INVALID\n", exit_code=0,
+                                     min_total=700, expected_version="5.2.3"),
+                     "no SUITE_DONE completion sentinel"), "rejected", "rejected"))
+    res.append(("gate_check R47-1: the same sentinel as a clean complete line is ACCEPTED",
+                gc.evaluate_log(_R47_SENT + "\n", exit_code=0, min_total=700,
+                                expected_version="5.2.3").ok is True,
+                "accepted", "accepted"))
+    # R47-2: the summary's Blender version must AGREE with the sentinel version. A
+    # summary "Blender 4.2.9 | ..." alongside a 5.2.3 sentinel (counts agreeing) is
+    # rejected; the matching-version summary is accepted.
+    _R47_VER = ("Blender 4.2.9 LTS  |  954 passed, 0 failed, 954 total\n"
+                "SUITE_DONE version=5.2.3 passed=954 failed=0 total=954 "
+                "expected=954 consistent=yes ok=yes\n")
+    res.append(("gate_check R47-2: a summary Blender version disagreeing with the sentinel is REJECTED",
+                _rej(gc.evaluate_log(_R47_VER, exit_code=0, min_total=700,
+                                     expected_version="5.2.3"), "R47-2"),
+                "rejected", "rejected"))
+    res.append(("gate_check R47-2: a summary whose Blender version matches the sentinel is ACCEPTED",
+                gc.evaluate_log(_R47_SENT + "\n", exit_code=0, min_total=700,
+                                expected_version="5.2.3").ok is True,
+                "accepted", "accepted"))
+    # R47-3: a numeric literal that OVERFLOWS to a non-finite float (1e309) is
+    # rejected by strict decoding, at any nesting level and in the report gate.
+    _r47_ov = False
+    try:
+        gc._loads_strict('{"n": {"v": 1e309}}')
+    except Exception as _e:
+        _r47_ov = ("R47-3" in str(_e)) or ("non-finite" in str(_e))
+    res.append(("gate_check R47-3: _loads_strict rejects a nested overflow literal (1e309 -> inf)",
+                _r47_ov, "rejected", "rejected"))
+    _r47_ovrep = ('{"tool": "failsafe", "schema": 1, "checks": [], '
+                  '"summary": {"PASS": 0}, "overflow": 1e309}')
+    res.append(("gate_check R47-3: valid_cli_report rejects a report carrying a 1e309 overflow",
+                _rej(gc.valid_cli_report(2, _r47_ovrep, allowed_codes=(0, 1, 2)),
+                     "non-finite"), "rejected", "rejected"))
+    # R47-4: declared mutation paths are INDEPENDENT of the override. A cache tamper
+    # that smuggles a SECOND defect (total_bytes:-1) alongside the declared one
+    # (error) is FLAGGED, because the actual diff exceeds the independent declaration
+    # — exact-path equality against an override-derived declaration could not.
+    res.append(("gate_check R47-4: _ctl_cache FLAGS a smuggled second defect not in the independent declaration",
+                _ctl_cache({"error": "boom", "total_bytes": -1}, _cl("error"),
+                           "R42-3") is False, "flagged", "flagged"))
+    # R47-5: _diff_paths is TYPE-SENSITIVE on dict keys — an int key and its bool twin
+    # are distinct, so a key-type swap is a visible change (not collapsed by Python).
+    res.append(("gate_check R47-5: _diff_paths distinguishes an int dict key from its bool twin",
+                _diff_paths({1: "x"}, {True: "x"}) == {"1", "True"},
+                "distinguished", "distinguished"))
+    # R47-6: the evidence ENVELOPE schema must be the integer 1. Tampering it (to
+    # false, or deleting it to null) is REJECTED — controlled, single-cause.
+    res.append(("gate_check R47-6: an evidence-envelope schema tampered to false is REJECTED for R47-6",
+                _ctl(lambda st: st.__setitem__("ev_schema", False),
+                     lambda st: st.__setitem__("ev_schema", 1),
+                     {"ev_schema"}, "R47-6"), "rejected", "rejected"))
+    res.append(("gate_check R47-6: an evidence-envelope schema deleted (null) is REJECTED for R47-6",
+                _ctl(lambda st: st.__setitem__("ev_schema", None),
+                     lambda st: st.__setitem__("ev_schema", 1),
+                     {"ev_schema"}, "R47-6"), "rejected", "rejected"))
     return res
 
 
@@ -7045,9 +7151,9 @@ EXPECTED_GROUP_COUNTS = {
     "hash_edge2_tests": 30,
     "hash_fluid_tests": 93,
     "hash_gn_tests": 75,
-    "gate_selfcheck_tests": 233,
+    "gate_selfcheck_tests": 243,
     "couldnt_verify_tests": 7,
-}  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 978
+}  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 988
 
 
 def main():

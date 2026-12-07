@@ -1985,6 +1985,83 @@ restored. No merge, publication, or spending.
 
 
 ================================================================================
+ROUND 47 — COMPLETE-LINE SENTINEL; SUMMARY VERSION AGREEMENT; NUMERIC-OVERFLOW FINITENESS; INDEPENDENT DECLARED PATHS; TYPE-AWARE KEY DIFF; EVIDENCE-ENVELOPE SCHEMA
+================================================================================
+
+FROZEN CANDIDATE 020793d (R46) = FAIL on independent review. SIX source-level
+blockers, all reproduced on real Blender 5.2.3 before fixing; honest reports still
+certify (full suite 988/0 ×4, acceptance 114/114). The two-review closure clock
+RESETS to zero (new frozen candidate required).
+
+R47-1 — _sentinel_re anchored only the START, not the END.
+  BLOCKER: an otherwise-honest sentinel with trailing junk — "... ok=yes BUT
+    INVALID" — still matched up to ok=yes and certified. REPRO: that log -> ok=True.
+  FIX: the sentinel regex now also END-anchors (``[ \t\r]*$``, MULTILINE); ``\w+``
+    stops at the space before "BUT", so the trailing text fails the anchor and the
+    record is rejected. A complete, nothing-after-ok=<word> line is required.
+
+R47-2 — SUMMARY_RE did not capture or validate the Blender version.
+  BLOCKER: a summary "Blender 4.2.9 | 964 passed, 0 failed, 964 total" alongside a
+    5.2.3 sentinel (counts agreeing) certified. REPRO: that log -> ok=True.
+  FIX: the suite lead-in captures the version token (``sv``); evaluate_log requires
+    it to AGREE with the sentinel version. (Acceptance carries no version in its
+    summary, so ``sv`` is None and the cross-check is skipped there.)
+
+R47-3 — _loads_strict rejected literal Infinity but accepted numeric OVERFLOW.
+  BLOCKER: ``{"nested":{"value":1e309}}`` is ordinary JSON number syntax that
+    float() rounds to +inf; parse_constant (R46-3) only fires for the literal
+    tokens NaN/Infinity/-Infinity. REPRO: _loads_strict decoded it to inf.
+  FIX: a parse_float hook parses every float literal and rejects a non-finite
+    result (math.isfinite), at every nesting level, in report AND evidence/sidecar.
+    (Integer literals never reach parse_float and cannot be infinite.)
+
+R47-4 — the controlled cache helpers DERIVED their declared paths from the overrides.
+  BLOCKER: _cache_contra_tamper (and _report_cache_block_tamper / in-suite
+    _ctl_cache) computed declared = diff(honest, merged), i.e. FROM the override —
+    so adding error="boom" AND total_bytes=-1 made BOTH defects auto-declared, both
+    reverted, and the intended error rule still fired. Exact-path equality against an
+    override-derived declaration can never catch a smuggled second defect.
+  FIX: every cache tamper now passes an INDEPENDENT ``declared`` leaf set (helpers
+    _rcl / _ccl in win_acceptance, _cl in run_tests) stated by the caller, NOT
+    derived from the override; _ctl / _ctl_diff_outcome require the actual
+    type-sensitive diff to EQUAL it, so an override leaf beyond the declaration
+    exceeds it and FLAGS the test. Self-tests prove a smuggled total_bytes defect
+    beyond a declared single leaf is flagged.
+
+R47-5 — _diff_paths conflated integer and boolean dict keys.
+  BLOCKER: Python collapses 1 / True / 1.0 to one dict key, so ``set(a) | set(b)``
+    could not tell an int id key from its bool twin — the R46 bool-findings-KEY
+    negative had to live as a direct _rej unit-test (its mutation was invisible to
+    the diff). The reviewer required exact-restoration to EXCLUDE this limitation or
+    implement type-aware key comparison.
+  FIX: _diff_paths (both test layers) now tags each dict key by (type, value), so an
+    int→bool key swap is a real change at inv.ev.1 (removed) + inv.ev.True (added).
+    The bool-findings-KEY negative is MIGRATED BACK to a controlled _ctl test with a
+    genuine reversion; the limitation is removed, not merely disclosed.
+
+R47-6 — _evidence ignored the sidecar's schema field.
+  BLOCKER: changing the evidence-envelope ``schema`` from 1 to false, or deleting
+    it, left the extracted certification evidence unchanged and still certified.
+  FIX: _evidence extracts the envelope schema; valid_cli_scan gains
+    evidence_schema / require_evidence_schema and, in certification mode, requires it
+    to be the integer 1 (bool/float/string/absent rejected) — the same discipline
+    the report's own schema gets. Controlled negatives (schema=false, schema deleted)
+    added in both layers.
+
+REGRESSIONS: +10 in-suite gate_selfcheck (233->243; suite 978->988) and +2
+win_acceptance self-tests (112->114). The bool-findings-KEY negative returned from
+a direct _rej unit-test to a controlled _ctl negative (R47-5), so the documented
+_rej inventory now holds only the genuine validator unit-tests and methodology
+self-tests.
+
+VERIFICATION: all six blockers reproduced against the real gate module BEFORE the
+fix and closed after; honest logs/reports still certify (CRLF-safe). Local Blender
+5.2.3: full suite 988/0 (SUITE_DONE ok=yes), isolated acceptance 114/114 (ACCEPT_DONE
+ok=yes, all R47 self-tests PASS). Four-version Windows CI content verified separately.
+No merge, publication, or spending.
+
+
+================================================================================
 ROUND 46 — EXACT MARKER RECORD; ANCHORED UNIQUE SENTINEL/SUMMARY; NON-FINITE JSON; EXACT-RESTORATION REVERSION; RAW-CONTAINER VALIDATION; MINIMAL-MERGE CACHE TAMPERS
 ================================================================================
 

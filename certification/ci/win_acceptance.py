@@ -154,7 +154,7 @@ results = []  # (name, ok, detail)
 # confinement] — no uncontrolled _tamper remains except the R39-2/R40-2 completeness
 # self-tests; and R44-2 adds the TYPE-SENSITIVE single-cause path-diff so a both-
 # mutated+both-reverted double-defect is FLAGGED. Those strengthen existing checks.)
-EXPECTED_ACCEPT_CHECKS = 112
+EXPECTED_ACCEPT_CHECKS = 114
 
 # R22-1: the saved cloth fixture structurally guarantees these registered checks
 # EXECUTE (reach a non-N/A verdict), so a scan that ran fewer (e.g. engine.run_all
@@ -533,21 +533,29 @@ def main():
         meta = inv.get("meta")
         prov = inv.get("provenance")
         cache = inv.get("cache")
-        return ids, finds, meta, prov, cache
+        # R47-6: the evidence ENVELOPE declares its own schema; extract it so the gate
+        # can require it to be the known version. Nothing previously read it, so
+        # tampering schema (to false, or deleting it) left the extracted evidence
+        # unchanged and still certified. Use a distinct sentinel for "absent" so a
+        # deleted schema is rejected as not-the-integer-1 rather than read as None==1.
+        schema = inv.get("schema", gate_check._UNSET)
+        return ids, finds, meta, prov, cache, schema
 
     # Certify in FULL certification mode: invocation, exact findings, verdict
     # consistency, registry metadata (require_meta -> fail CLOSED on missing
-    # metadata), and provenance (the report's blender/file must match what the
-    # child really ran and the intended fixture). R22..R28.
+    # metadata), provenance (the report's blender/file must match what the child
+    # really ran and the intended fixture), and the evidence-envelope schema
+    # (R47-6). R22..R28 / R47-6.
     def _certify(rc, decl, raw, out, inv, required_ids=None):
-        ids_, finds_, meta_, prov_, cache_ = _evidence(inv)
+        ids_, finds_, meta_, prov_, cache_, schema_ = _evidence(inv)
         return gate_check.valid_cli_scan(
             rc, raw, ids_, finds_, registry_ids, child_stderr=out,
             declared_code=decl, allowed_codes=(0, 1, 2), required_ids=required_ids,
             report_meta=meta_, require_meta=True, provenance=prov_,
             expected_blender=EXP_BLENDER, expected_file=blend,
             require_provenance=True, require_cache_verified=True,
-            cache_evidence=cache_)
+            cache_evidence=cache_, evidence_schema=schema_,
+            require_evidence_schema=True)
 
     rc_ok, decl_ok, raw_ok, out_ok, inv_ok = cli_json_child(instrumented_expr(),
                                                             open_blend=blend)
@@ -692,12 +700,18 @@ def main():
         and reverting TWO fields also restores certification."""
         out = set()
         if isinstance(a, dict) and isinstance(b, dict):
-            for k in set(a) | set(b):
+            # R47-5: TYPE-SENSITIVE key comparison — Python collapses 1 / True / 1.0
+            # to one dict key, so tag each key by (type, value) to keep an int id key
+            # distinct from its bool/float twin (a key-type substitution is a change).
+            ka = {(type(k), k): k for k in a}
+            kb = {(type(k), k): k for k in b}
+            for tk in set(ka) | set(kb):
+                k = ka.get(tk, kb.get(tk))
                 p = "%s.%s" % (prefix, k) if prefix else str(k)
-                if k not in a or k not in b:
+                if tk not in ka or tk not in kb:
                     out.add(p)
                 else:
-                    out |= _diff_paths(a[k], b[k], p)
+                    out |= _diff_paths(a[ka[tk]], b[kb[tk]], p)
         elif isinstance(a, list) and isinstance(b, list):
             if len(a) != len(b):
                 out.add(prefix + "[len]")
@@ -811,19 +825,32 @@ def main():
     _H = json.loads(raw_ok)   # pristine honest report, for reversion to honest values
     _HC = _H.get("cache_disk_usage") or {}
 
-    def _report_cache_block_tamper(label, overrides, *tags):
-        """R46-6: a report-ONLY cache tamper applied as a MINIMAL MERGE onto the
-        honest cache block, NOT a whole-block replacement. A whole-block replacement
-        differed from the honest inventory in every key it omitted, and those
-        incidental diffs were swept into the auto-derived ``declared`` set — so an
-        entire replacement was treated as inherently single-cause even when it was
-        broken in several independent ways at once. Merging ``overrides`` onto the
-        honest block changes ONLY the leaf(s) named, so the mutation is genuinely
-        single-cause and ``overrides`` states exactly the leaf values under test; the
-        declared set is their exact type-sensitive diff (nonempty). Evidence is left
-        honest, so the R36-1 anchor also fires alongside the specific rule."""
+    def _rcl(*names):
+        """R47-4: expand cache leaf NAMES to report-side declared paths (honest _HC
+        carries one item, so an items change registers as items[len]). An INDEPENDENT
+        statement of intent, NOT derived from the override block."""
+        return {"report.cache_disk_usage.%s" % ("items[len]" if n == "items" else n)
+                for n in names}
+
+    def _ccl(*names):
+        """R47-4: expand cache leaf NAMES to the MIRRORED report+evidence declared
+        paths, for a contra tamper that changes both sides identically."""
+        out = set()
+        for n in names:
+            p = "items[len]" if n == "items" else n
+            out.add("report.cache_disk_usage.%s" % p)
+            out.add("inv.cache.%s" % p)
+        return out
+
+    def _report_cache_block_tamper(label, overrides, declared, *tags):
+        """R46-6/R47-4: a report-ONLY cache tamper. Merge ``overrides`` onto the honest
+        block (minimal, so only the named leaf(s) change), and require the change to be
+        EXACTLY ``declared`` — an INDEPENDENT statement of the intended leaf paths (use
+        ``_rcl``), NOT derived from ``overrides``. Deriving declared from the overrides
+        meant a smuggled SECOND defect leaf automatically joined the declaration and
+        rode through; an independent declaration makes that extra leaf exceed it and
+        FLAGS the test (R47-4). Evidence left honest, so the R36-1 anchor fires too."""
         merged = {**_HC, **overrides}
-        declared = _diff_paths(_HC, merged, "report.cache_disk_usage")
         _report_cache_or_find_tamper(
             label,
             lambda _d: _d.__setitem__("cache_disk_usage", json.loads(json.dumps(merged))),
@@ -1012,15 +1039,15 @@ def main():
     _report_cache_block_tamper(
         "CLI child whose report marks the enumeration unverified (enumerated:false) is "
         "REJECTED (R29-2)",
-        {"enumerated": False}, "R29-2")
+        {"enumerated": False}, _rcl("enumerated"), "R29-2")
     _report_cache_block_tamper(
         "CLI child whose report presents total_bytes:0 for an unmeasured cache is "
         "REJECTED (R30-1 false zero)",
-        {"total_bytes": 0}, "R30-1")
+        {"total_bytes": 0}, _rcl("total_bytes"), "R30-1")
     _report_cache_block_tamper(
         "CLI child whose report declares a fabricated non-zero total over an unmeasured "
         "cache is REJECTED (R30-1)",
-        {"total_bytes": 4096}, "R30-1")
+        {"total_bytes": 4096}, _rcl("total_bytes"), "R30-1")
 
     # R30-1 positive: a report that HONESTLY reports an unmeasured cache as unknown
     # (total_bytes:null, measured:false) is ACCEPTED — the honest unknown is not a
@@ -1084,11 +1111,11 @@ def main():
     _report_cache_block_tamper(
         "CLI child claiming measured:true over a null-byte cache item is REJECTED "
         "(R31-2 contradiction)",
-        {"measured": True}, "R31-2")
+        {"measured": True}, _rcl("measured"), "R31-2")
     _report_cache_block_tamper(
         "CLI child whose unmeasured count disagrees with its null-byte items is "
         "REJECTED (R31-2)",
-        {"unmeasured": 0}, "R31-2")
+        {"unmeasured": 0}, _rcl("unmeasured"), "R31-2")
 
     # R31-2 positive: an HONEST partial-unknown cache — one stage/frame measured,
     # another genuinely unmeasured, a null total, a labelled known subtotal, and
@@ -1402,20 +1429,20 @@ def main():
     _hon_cu = json.loads(json.dumps(_H.get("cache_disk_usage") or {}))
     _hon_ic = json.loads(json.dumps(inv_ok.get("cache") or {}))
 
-    def _cache_contra_tamper(label, overrides, *tags):
-        # R46-6: apply ``overrides`` as a MINIMAL MERGE onto the honest cache block for
-        # BOTH the report and the recorded evidence (so the R36-1 anchor MATCHES and
-        # the internal-consistency rule under test — not the anchor — is what rejects).
-        # A whole-block replacement differed from honest in every omitted key and the
-        # auto-derived declared swept those incidental diffs in, treating any
-        # replacement as single-cause. Merging changes only the overridden leaf(s), so
-        # the contradiction is genuinely single-cause; the declared set is their exact
-        # type-sensitive diff (nonempty), and the inverse restores the honest block so
-        # the reversion re-certifies (R45-4/R46-4).
+    def _cache_contra_tamper(label, overrides, declared, *tags):
+        # R46-6/R47-4: apply ``overrides`` as a MINIMAL MERGE onto the honest cache
+        # block for BOTH the report and the recorded evidence (so the R36-1 anchor
+        # MATCHES and the internal-consistency rule under test — not the anchor — is
+        # what rejects). ``declared`` is an INDEPENDENT statement of the intended leaf
+        # paths (use ``_ccl``), NOT derived from ``overrides``: deriving it from the
+        # overrides meant a smuggled SECOND defect (e.g. ``error`` plus
+        # ``total_bytes=-1``) automatically joined the declaration, both reverted, and
+        # the intended rule still fired — exact-path equality against an
+        # override-derived declaration cannot catch that. An independent declaration
+        # makes the extra leaf exceed it and FLAGS the test (R47-4). The inverse
+        # restores the honest block, so the reversion re-certifies (R45-4/R46-4).
         merged_cu = {**_hon_cu, **overrides}
         merged_ic = {**_hon_ic, **overrides}
-        declared = (_diff_paths(_hon_cu, merged_cu, "report.cache_disk_usage")
-                    | _diff_paths(_hon_ic, merged_ic, "inv.cache"))
         def _mut(st):
             st["report"]["cache_disk_usage"] = json.loads(json.dumps(merged_cu))
             st["inv"]["cache"] = json.loads(json.dumps(merged_ic))
@@ -1430,11 +1457,11 @@ def main():
     _cache_contra_tamper(
         "CLI child whose cache claims measured=False with empty items + unmeasured=0 "
         "(nothing unmeasured, anchor MATCHES) is REJECTED for R42-3",
-        {"unmeasured": 0, "items": []}, "R42-3")
+        {"unmeasured": 0, "items": []}, _ccl("unmeasured", "items"), "R42-3")
     _cache_contra_tamper(
         "CLI child whose cache claims a successful enumeration carrying an error field "
         "(anchor MATCHES) is REJECTED for R42-3",
-        {"error": "boom"}, "R42-3")
+        {"error": "boom"}, _ccl("error"), "R42-3")
 
     # ===================== R43 on the REAL INSTALLED build =====================
     # R43-1: the report's finding SHAPE/TYPES are validated independently of the
@@ -1491,7 +1518,7 @@ def main():
         _cache_contra_tamper(
             "CLI child whose cache reports a successful enumeration with a FALSY "
             "error=%r key (anchor MATCHES) is REJECTED for R43-3" % (_ferr,),
-            {"error": _ferr}, "R43-3")
+            {"error": _ferr}, _ccl("error"), "R43-3")
 
     # R43-4: reproduce the schema=true PLUS blender="9.9.9" double-defect THROUGH the
     # REAL shared controlled helper. A clean single mutation (blender only) is a VALID
@@ -1592,6 +1619,33 @@ def main():
           "for R46-5 (raw container validated, not coerced)", _r46inv_ok,
           "changed=%s -> %s" % (_r46inv_ch, "; ".join(r for r in _r46inv_v.reasons
                                                        if "R46-5" in r)[:110]))
+
+    # R47 self-tests on the REAL build.
+    #  R47-4: the cache tampers declare their intended leaves INDEPENDENTLY of the
+    #  override, so a smuggled SECOND defect (an override leaf beyond the declaration)
+    #  makes the actual diff exceed the declared set and is FLAGGED — exact-path
+    #  equality against an override-derived declaration could not catch it.
+    _r47smug_ok, _, _ = _ctl_diff_outcome(
+        lambda st: st["report"].__setitem__(
+            "cache_disk_usage",
+            json.loads(json.dumps({**_HC, "total_bytes": 0, "measured": True}))),
+        lambda st: st["report"].__setitem__(
+            "cache_disk_usage", json.loads(json.dumps(_HC))),
+        {"report.cache_disk_usage.total_bytes"},  # declares ONE leaf; override touched TWO
+        "R30-1")
+    check("R47-4: a cache tamper smuggling a second defect beyond the independent "
+          "declaration is FLAGGED (actual diff exceeds declared)",
+          _r47smug_ok is False, "flagged=%s" % (not _r47smug_ok))
+    #  R47-6: the evidence ENVELOPE schema must be the integer 1 — tampering it to
+    #  false (or deleting it) is REJECTED, controlled single-cause.
+    _r47sch_ok, _r47sch_v, _r47sch_ch = _ctl_diff_outcome(
+        lambda st: st["inv"].__setitem__("schema", False),
+        lambda st: st["inv"].__setitem__("schema", 1),
+        {"inv.schema"}, "R47-6")
+    check("R47-6: an evidence-envelope schema tampered to false is REJECTED for R47-6 "
+          "(the envelope is validated, not ignored)", _r47sch_ok,
+          "changed=%s -> %s" % (_r47sch_ch, "; ".join(r for r in _r47sch_v.reasons
+                                                       if "R47-6" in r)[:110]))
 
     # ===================== R44 on the REAL INSTALLED build =====================
     # R44-3: a TOP-LEVEL 'error' key (even null) on an otherwise honest report is
@@ -1880,7 +1934,7 @@ def main():
     _report_cache_block_tamper(
         "A certified cache_disk_usage with items but a null (non-integer) unmeasured "
         "count is REJECTED (R32-2, controlled)",
-        {"unmeasured": None}, "R32-2")
+        {"unmeasured": None}, _rcl("unmeasured"), "R32-2")
 
     # Real child-failure repro (R20-1): a child that exits 0 but produces NO
     # report (the crash-exit-0 class) must be REJECTED by the very same gate.
