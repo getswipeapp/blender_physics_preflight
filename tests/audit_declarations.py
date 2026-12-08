@@ -10,6 +10,13 @@ TypeError). Anything else (e.g. a string path set) is reported. The only permitt
 non-structured sites are the deliberate R49-2 refusal tests, whose string set is
 expected to raise. Plain Python, no Blender needed:
 
+LIMITATION (stated per R50 review): this is a SYNTACTIC coverage check. A plain-name
+argument is accepted WITHOUT resolving what the name is bound to, and no declaration's
+CONTENT is checked here. It establishes that every helper call site was migrated to the
+structured form — not that any declaration is correct. The stronger guarantee is the
+RUNTIME one: every helper calls ``mutation_decl.verify``, which refuses any non-Mutation
+with a TypeError and checks every declared path and value against the actual mutation.
+
     python3 tests/audit_declarations.py
 """
 import ast

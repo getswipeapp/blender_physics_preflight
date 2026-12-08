@@ -7492,6 +7492,22 @@ def gate_selfcheck_tests():
                     Mutation({P("meta", K("28")): _r50_shared}), "R43-2")
     res.append(("gate_check R50-2: _ctl FLAGS a mutation that edits the declared object itself (declaration snapshotted at declare time)",
                 _r50_ctl is False, "flagged", "flagged" if _r50_ctl is False else "accepted"))
+    # R50-2 (follow-up): verify's diagnostics must not expose the private snapshot (or
+    # the caller's after-state) by reference. The reviewer's case: editing the reported
+    # expected value used to rewrite the declaration so a second verify succeeded.
+    _r50l_d = Mutation({P("item"): {"bytes": 1}})
+    _r50l_ok, _r50l_diag = md.verify({}, {"item": {"bytes": -1}}, _r50l_d)
+    _r50l_diag["value_mismatch"][0][2]["bytes"] = -1
+    res.append(("gate_check R50-2: editing verify's reported EXPECTED value cannot rewrite the declaration (diagnostics are copies)",
+                _r50l_ok is False
+                and md.verify({}, {"item": {"bytes": -1}}, _r50l_d)[0] is False
+                and md.verify({}, {"item": {"bytes": 1}}, _r50l_d)[0] is True,
+                "isolated", "isolated"))
+    _r50l_after = {"item": {"bytes": -1}}
+    _r50l_diag2 = md.verify({}, _r50l_after, _r50l_d)[1]
+    _r50l_diag2["value_mismatch"][0][1]["bytes"] = 99
+    res.append(("gate_check R50-2: editing verify's reported OBSERVED value cannot alter the caller's after-state",
+                _r50l_after == {"item": {"bytes": -1}}, "isolated", "isolated"))
     # R50 coverage: a static AST audit of EVERY controlled-helper call site in BOTH test
     # layers — each must pass a structured declaration; the only exception allowed is
     # the single deliberate R49-2 string-refusal probe per layer.
@@ -7544,9 +7560,9 @@ EXPECTED_GROUP_COUNTS = {
     "hash_edge2_tests": 30,
     "hash_fluid_tests": 93,
     "hash_gn_tests": 75,
-    "gate_selfcheck_tests": 300,
+    "gate_selfcheck_tests": 302,
     "couldnt_verify_tests": 7,
-}  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 1045
+}  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 1047
 
 
 def main():

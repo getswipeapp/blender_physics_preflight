@@ -290,7 +290,11 @@ def verify(before, after, decl):
         got = get_at(after, p)
         want = decl._frozen[p]   # the private snapshot taken at declaration time
         if not typed_equal(got, want):
-            bad_vals.append((render(p), got, want))
+            # R50-2 (follow-up): diagnostics carry DEEP COPIES of both the observed and
+            # the expected value. Handing out ``want`` by reference exposed the private
+            # snapshot — editing the diagnostic rewrote the declaration — and handing
+            # out ``got`` by reference exposed the caller's ``after`` state.
+            bad_vals.append((render(p), copy.deepcopy(got), copy.deepcopy(want)))
     ok = bool(changed) and not undeclared and not unchanged and not bad_vals
     diag = {
         "changed": sorted(render(p) for p in changed),

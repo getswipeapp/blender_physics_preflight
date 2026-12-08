@@ -1985,6 +1985,51 @@ restored. No merge, publication, or spending.
 
 
 ================================================================================
+ROUND 50 FOLLOW-UP — VERIFY DIAGNOSTICS NO LONGER EXPOSE THE DECLARATION SNAPSHOT
+================================================================================
+
+FROZEN CANDIDATE b717dba (R50) = PARTIAL PASS on independent review: R50-1 PASS by
+source inspection; inventory and threat-model updates verified at the frozen SHA. ONE
+remaining R50-2 encapsulation defect. No redesign, no scope or threat-model expansion.
+Closure remains 0/2. Reviewer, not approver. No merge, publication, or spending.
+
+R50-2 (follow-up) — verify()'s value_mismatch diagnostics returned the declaration's
+  private snapshot value BY REFERENCE (and the observed value by reference into the
+  caller's after-state). REPRO (b717dba): d=Mutation({P("item"):{"bytes":1}});
+  ok,diag=verify({}, {"item":{"bytes":-1}}, d); diag["value_mismatch"][0][2]["bytes"]=-1;
+  verify({}, {"item":{"bytes":-1}}, d)[0] -> True. BUG-REPRODUCED.
+  FIX (tests/mutation_decl.py): each value_mismatch entry now carries DEEP COPIES of
+  the observed and the expected value. Nothing in the module hands out a reference to
+  the snapshot any more (``changes`` copies; ``paths()`` returns immutable tuples;
+  ``__repr__`` is text).
+  REGRESSIONS (+2 in-suite): the reviewer's case — editing the reported expected value
+  leaves the declaration intact (second verify still fails; the original value still
+  verifies); editing the reported observed value leaves the caller's after-state
+  intact. All earlier regressions preserved.
+
+AST AUDIT LIMITATION (clarified per review, in tests/audit_declarations.py): it is a
+SYNTACTIC coverage check — a plain-name argument is accepted without resolving its
+binding and no declaration content is checked. It shows every helper call site was
+migrated to the structured form, not that any declaration is correct; the stronger
+guarantee is the RUNTIME verify() inside every helper (TypeError on a non-Mutation;
+every declared path and value checked against the actual mutation).
+
+COUNTS: gate_selfcheck 300 -> 302; suite 1045 -> 1047; win_acceptance unchanged at 124.
+
+VERIFICATION: local Blender 5.2.3 — headless suite 1047/0 (SUITE_DONE ok=yes), gate
+PASS; isolated build+install+acceptance 124/124, gate PASS; real-batch marker gate PASS.
+Four-version Windows CI: run 48064678759, headSha 0d5cfc0 on the TEMPORARY branch r50b-ci
+(code tree byte-identical to this candidate; differs only by its own push trigger and
+these doc lines; deleted after the run). All four jobs success; downloaded artifacts
+content-verified: 4x SUITE_DONE version=<4.2.9|4.5.9|5.0.1|5.2.3> passed=1047 failed=0
+total=1047 expected=1047 consistent=yes ok=yes, per version 13/13 R50 (incl. both new
+diagnostic-copy regressions) and 34/34 R49 checks PASS, 0 FAIL/ERROR, 0 tracebacks;
+ACCEPT_DONE version=5.2.3 124/124 ok=yes, 0 FAIL; real-batch marker exactly once, gate
+PASS; install FINISHED; every log re-gated locally = PASS. Artifact digests in the review
+handoff. Independent review required. No merge, publication, or spending.
+
+
+================================================================================
 ROUND 50 — MARKER RECORDS THROUGH THE CONSOLIDATED CLASSIFIER; IMMUTABLE SNAPSHOT DECLARATIONS; CALL-SITE COVERAGE AUDIT
 ================================================================================
 
