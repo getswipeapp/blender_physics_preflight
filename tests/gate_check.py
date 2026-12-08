@@ -587,12 +587,38 @@ def require_marker(text, marker, forbidden=(), exit_code=_UNSET, allowed_suffixe
             reasons.append("forbidden marker present: %r" % bad)
     # R46-1: accept a line iff it is EXACTLY the marker, or the marker plus one
     # explicitly-permitted genuine suffix — never the marker plus arbitrary text.
-    accepted = {marker} | {marker + s for s in allowed_suffixes}
-    present = any(line.strip() in accepted for line in text.splitlines())
-    if not present:
+    # R50-1: the marker goes through the SAME consolidated record classifier as the
+    # sentinel and summary (``_classify_records``). R46-1 only asked whether ANY line
+    # was an exact marker record, so a contradictory second marker record ("ALL CHECKS
+    # PASSED is FALSE") beside a genuine one was ignored and the log certified. Now:
+    #   * STRICT record = the whole line (surrounding whitespace aside) is exactly the
+    #     marker, or the marker plus one explicitly-permitted suffix;
+    #   * OPENER = any line that CONTAINS the marker text — it presents itself as a
+    #     marker record; one that is not strict is MALFORMED and fatal;
+    #   * the strict record must be UNIQUE.
+    # (A negation that does not contain the marker verbatim — "NOT ALL CHECKS PASSED"
+    # vs marker "REAL BATCH PROOF: ALL CHECKS PASSED" — is not an opener and leaves the
+    # marker absent, as before.)
+    if not marker:
+        reasons.append("require_marker needs a non-empty marker")
+        return Verdict(False, reasons, info)
+    _sfx = "|".join(re.escape(x) for x in allowed_suffixes)
+    strict = re.compile(r"^\s*" + re.escape(marker)
+                        + (r"(?:%s)?" % _sfx if _sfx else "") + r"\s*$")
+    opener = re.compile(re.escape(marker))
+    m_ok, m_bad = _classify_records(text, strict, (opener,))
+    info["marker_records"] = len(m_ok)
+    if m_bad:
+        reasons.append("malformed or contradictory marker record(s): a line contains "
+                       "the marker %r but is not exactly the marker (or the marker plus "
+                       "a permitted suffix) — %r (R50-1)" % (marker, m_bad[:4]))
+    if not m_ok:
         reasons.append("required completion marker absent as a COMPLETE line "
                        "(exact marker, optionally one permitted suffix %r): %r"
                        % (tuple(allowed_suffixes), marker))
+    elif len(m_ok) > 1:
+        reasons.append("multiple marker records (%d); the completion marker must be "
+                       "unique (R50-1)" % len(m_ok))
     return Verdict(len(reasons) == 0, reasons, info)
 
 

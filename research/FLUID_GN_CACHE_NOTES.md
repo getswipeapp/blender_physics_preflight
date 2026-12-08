@@ -1985,6 +1985,79 @@ restored. No merge, publication, or spending.
 
 
 ================================================================================
+ROUND 50 — MARKER RECORDS THROUGH THE CONSOLIDATED CLASSIFIER; IMMUTABLE SNAPSHOT DECLARATIONS; CALL-SITE COVERAGE AUDIT
+================================================================================
+
+FROZEN CANDIDATE e2d0ec2 (R49) = FAIL on independent review (closure 0/2). R49's three
+fixes were judged sound from source; TWO remaining defects, both reproduced against
+e2d0ec2 before fixing. The architecture is preserved and the threat model is NOT
+expanded (both fixes sit inside existing classes 4 and 14). The two-review closure
+clock RESETS to 0/2 on the R50 candidate. Reviewer, not approver. No merge,
+publication, or spending.
+
+R50-1 — require_marker STAYED OUTSIDE THE CONSOLIDATED RECORD CLASSIFIER.
+  BLOCKER: require_marker asked only whether ANY line was an exact marker record, so a
+    contradictory second marker record beside a genuine one was ignored.
+  REPRO (e2d0ec2): require_marker("ALL CHECKS PASSED\nALL CHECKS PASSED is FALSE\n",
+    "ALL CHECKS PASSED", exit_code=0) -> ok=True. BUG-REPRODUCED.
+  FIX: the marker goes through ``_classify_records`` like the sentinel and summary:
+    STRICT = the whole line (surrounding whitespace aside) is exactly the marker or the
+    marker + one explicitly permitted suffix; OPENER = any line CONTAINING the marker
+    text; a non-strict opener line is a malformed/contradictory marker record (fatal,
+    R50-1); the strict record must be UNIQUE; every Python line boundary delimits a
+    line. The honest real-batch log carries the marker exactly once (verified locally
+    and in CI), so it still certifies.
+  REGRESSIONS (+5 in-suite): the reviewer's case REJECTED; genuine suffixed batch
+    marker + contradictory marker line REJECTED; duplicated marker REJECTED;
+    contradictory marker after \u2028 REJECTED; single genuine marker ACCEPTED.
+
+R50-2 — Mutation STORED DECLARED VALUES BY REFERENCE.
+  BLOCKER: Mutation._add kept the caller's object, so modifying it after declaring it
+    (including a mutation that installs and then edits the very object it declared)
+    silently rewrote the expected value and verify() followed it.
+  REPRO (e2d0ec2): item={"bytes":1}; decl=Mutation({P("item"): item});
+    item["bytes"]=-1; verify({}, {"item": item}, decl) -> success. BUG-REPRODUCED.
+  FIX (tests/mutation_decl.py): every declared value is DEEP-COPIED at declaration
+    time into a private snapshot (also through ``|``); ``changes`` returns a fresh deep
+    copy on each access; the instance (``__slots__``) refuses attribute assignment and
+    deletion after construction; ``verify`` compares against the private snapshot.
+  REGRESSIONS (+5 in-suite): the reviewer's case FLAGGED; editing the ``changes`` view
+    does not alter the declaration; attribute assignment refused; a ``|``-combined
+    declaration is snapshotted; through the REAL ``_ctl`` helper, a mutation that edits
+    the declared object itself is FLAGGED.
+
+CALL-SITE COVERAGE (reviewer: "complete call-site coverage ... unverified"). New
+tests/audit_declarations.py (plain Python, no Blender) parses both layers and
+classifies the declaration argument of EVERY call to a controlled-negative helper.
+Result: run_tests.py 84 calls (Mutation 55, _cl 20, _cle 1, unions 3, names 4),
+win_acceptance.py 54 calls (Mutation 35, _rcl 7, _ccl 3, names 8); NON-STRUCTURED = []
+in both; exactly one deliberate R49-2 string-refusal probe per layer. "names" are
+wrapper parameters or variables bound to Mutation/_cl/_rcl/expand, and the runtime
+verify() refuses anything else with a TypeError. This runs as a fail-closed in-suite
+check (+1), so coverage is re-proven on every version.
+
+COUNTS: gate_selfcheck 289 -> 300 (R50-1 +5, R50-2 +5, audit +1); suite 1034 -> 1045;
+win_acceptance unchanged at 124.
+
+VERIFICATION (R50): local Blender 5.2.3 — headless suite 1045/0 (SUITE_DONE ok=yes),
+gate PASS; isolated BLENDER_USER_RESOURCES build+install+acceptance 124/124
+(ACCEPT_DONE ok=yes), gate PASS; real-batch proof through the new marker classifier,
+gate PASS.
+Four-version Windows CI: run 47961559418, headSha 2c4ed82 on the TEMPORARY branch r50-ci
+(code tree byte-identical to this candidate; differs only by its own push trigger and
+these doc lines; deleted after the run). All four jobs success; downloaded artifacts
+content-verified: 4x SUITE_DONE version=<4.2.9|4.5.9|5.0.1|5.2.3> passed=1045 failed=0
+total=1045 expected=1045 consistent=yes ok=yes, per version 11/11 R50 and 34/34 R49
+checks PASS (AST audit "complete"), 0 FAIL/ERROR lines, 0 tracebacks; ACCEPT_DONE
+version=5.2.3 124/124 ok=yes, 0 FAIL; real-batch marker present exactly once and gated
+through the new classifier = PASS; install FINISHED; every log re-gated locally = PASS.
+Artifact digests (GitHub): 4.2.9 sha256:248a26a9...af17f, 4.5.9 sha256:9b8c95ed...86f24,
+5.0.1 sha256:7b5fabfe...792a3f, 5.2.3 sha256:63adb081...9fe58 (full values in the
+review handoff). Independent review of this candidate required. No merge, publication,
+or spending.
+
+
+================================================================================
 ROUND 49 — CONSOLIDATED VALIDATION: ONE RECORD CLASSIFIER (MALFORMED SUMMARIES FATAL); STRUCTURED VALUE-CARRYING MUTATION DECLARATIONS END-TO-END; ABSENT vs MALFORMED OPTIONAL DECLARATIONS
 ================================================================================
 

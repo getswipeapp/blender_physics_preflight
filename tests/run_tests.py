@@ -7421,6 +7421,89 @@ def gate_selfcheck_tests():
                 _rej(gc.valid_cli_scan(2, _json.dumps(_r49r), full27, _r49e, full27,
                                        allowed_codes=(0, 1, 2), provenance="5.2.3"),
                      "R29-1"), "rejected", "rejected"))
+
+    # ======================== R50 regressions ============================
+    # R50-1: require_marker goes through the consolidated record classifier — a line
+    # that CONTAINS the marker but is not exactly the marker (+ a permitted suffix) is a
+    # malformed/contradictory marker record and is fatal even beside a genuine one, and
+    # the genuine marker record must be UNIQUE.
+    res.append(("gate_check R50-1: the reviewer's genuine marker + 'marker is FALSE' second record is REJECTED",
+                _rej(gc.require_marker("ALL CHECKS PASSED\nALL CHECKS PASSED is FALSE\n",
+                                       "ALL CHECKS PASSED", exit_code=0), "R50-1"),
+                "rejected", "rejected"))
+    _R50_GEN = "%s (real subprocesses)\n" % _R46_MARK
+    res.append(("gate_check R50-1: a genuine suffixed batch marker + a contradictory marker line is REJECTED",
+                _rej(gc.require_marker(_R50_GEN + "%s -- 2 workers FAILED\n" % _R46_MARK,
+                                       _R46_MARK, exit_code=0,
+                                       allowed_suffixes=[" (real subprocesses)"]), "R50-1"),
+                "rejected", "rejected"))
+    res.append(("gate_check R50-1: a DUPLICATED marker record is REJECTED (the marker must be unique)",
+                _rej(gc.require_marker(_R50_GEN + _R50_GEN, _R46_MARK, exit_code=0,
+                                       allowed_suffixes=[" (real subprocesses)"]),
+                     "multiple marker records"), "rejected", "rejected"))
+    res.append(("gate_check R50-1: a contradictory marker record after a \\u2028 separator is REJECTED",
+                _rej(gc.require_marker("note\u2028%s is FALSE\n" % _R46_MARK + _R50_GEN,
+                                       _R46_MARK, exit_code=0,
+                                       allowed_suffixes=[" (real subprocesses)"]), "R50-1"),
+                "rejected", "rejected"))
+    res.append(("gate_check R50-1: the single genuine suffixed marker among ordinary lines is ACCEPTED",
+                gc.require_marker("=== batch ===\nworker 1 ok\n" + _R50_GEN, _R46_MARK,
+                                  exit_code=0,
+                                  allowed_suffixes=[" (real subprocesses)"]).ok is True,
+                "accepted", "accepted"))
+
+    # R50-2: a Mutation declaration is an independent, immutable SNAPSHOT. Before R50
+    # it held declared values BY REFERENCE, so mutating the declared object after
+    # declaring it silently rewrote the expected value.
+    _r50_item = {"bytes": 1}
+    _r50_decl = Mutation({P("item"): _r50_item})
+    _r50_item["bytes"] = -1
+    res.append(("gate_check R50-2: the reviewer's case — modifying the declared object afterwards does NOT change the declaration (verify fails)",
+                md.verify({}, {"item": _r50_item}, _r50_decl)[0] is False,
+                "diverged-flagged", "diverged-flagged"))
+    _r50_d2 = Mutation({P("x"): [1, 2]})
+    _r50_view = _r50_d2.changes
+    _r50_view[P("x")].append(3)
+    res.append(("gate_check R50-2: editing the .changes view cannot alter the declaration",
+                md.verify({}, {"x": [1, 2]}, _r50_d2)[0] is True
+                and md.verify({}, {"x": [1, 2, 3]}, _r50_d2)[0] is False,
+                "isolated", "isolated"))
+    try:
+        _r50_d2.changes = {}
+        _r50_frozen = "assignable"
+    except AttributeError:
+        _r50_frozen = "frozen"
+    res.append(("gate_check R50-2: a declaration refuses attribute assignment after construction",
+                _r50_frozen == "frozen", "frozen", _r50_frozen))
+    _r50_src = {"v": 1}
+    _r50_comb = Mutation({P("a"): 0}) | Mutation({P("b"): _r50_src})
+    _r50_src["v"] = 2
+    res.append(("gate_check R50-2: a combined (|) declaration is snapshotted too",
+                md.verify({}, {"a": 0, "b": {"v": 1}}, _r50_comb)[0] is True,
+                "snapshotted", "snapshotted"))
+    # Through the REAL shared controlled helper: the mutation installs the very object
+    # the declaration names and then edits it (smuggling a non-string name). By
+    # reference, the declaration followed the edit and _ctl accepted; snapshotted, the
+    # value diverges and _ctl FLAGS it.
+    _r50_shared = {"display": "ghost", "name": "ghost", "group": "g"}
+    _r50_ctl = _ctl(lambda st: (st["meta"].__setitem__("28", _r50_shared),
+                                _r50_shared.__setitem__("name", 5)),
+                    lambda st: st["meta"].pop("28", None),
+                    Mutation({P("meta", K("28")): _r50_shared}), "R43-2")
+    res.append(("gate_check R50-2: _ctl FLAGS a mutation that edits the declared object itself (declaration snapshotted at declare time)",
+                _r50_ctl is False, "flagged", "flagged" if _r50_ctl is False else "accepted"))
+    # R50 coverage: a static AST audit of EVERY controlled-helper call site in BOTH test
+    # layers — each must pass a structured declaration; the only exception allowed is
+    # the single deliberate R49-2 string-refusal probe per layer.
+    import audit_declarations as _ad
+    _aud = _ad.audit()
+    _aud_bad = {os.path.basename(k): v[2] for k, v in _aud.items() if v[2]}
+    _aud_ok = (len(_aud) == 2 and not _aud_bad
+               and all(v[3] == 1 and v[0] > 40 for v in _aud.values()))
+    res.append(("gate_check R50: every controlled-helper call site in BOTH layers passes a structured declaration (AST audit)",
+                _aud_ok, "complete",
+                "calls=%s bad=%r" % ({os.path.basename(k): v[0] for k, v in _aud.items()},
+                                     _aud_bad)))
     return res
 
 
@@ -7461,9 +7544,9 @@ EXPECTED_GROUP_COUNTS = {
     "hash_edge2_tests": 30,
     "hash_fluid_tests": 93,
     "hash_gn_tests": 75,
-    "gate_selfcheck_tests": 289,
+    "gate_selfcheck_tests": 300,
     "couldnt_verify_tests": 7,
-}  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 1034
+}  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 1045
 
 
 def main():

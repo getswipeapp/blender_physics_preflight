@@ -34,6 +34,8 @@ an extra leaf, a different value, extra content inside an added container — fa
 ``verify``.
 """
 
+import copy
+
 __all__ = ["GONE", "LEN", "K", "I", "P", "Mutation", "diff_paths", "typed_equal",
            "get_at", "expand", "verify", "render"]
 
@@ -193,36 +195,65 @@ class Mutation(object):
 
     Build it from a dict or an iterable of (path, value) pairs, and/or by ``|``-ing
     Mutations together. Every path must be a structured tuple (strings refused). A
-    path may be declared only once; a conflicting re-declaration raises."""
+    path may be declared only once; a conflicting re-declaration raises.
+
+    R50-2: a declaration is an INDEPENDENT, IMMUTABLE SNAPSHOT. Every declared value
+    is deep-copied when it is declared, so a caller object that the mutation later
+    modifies (or that IS the mutated object) can never change what was declared; the
+    stored snapshot is private, ``changes`` hands out a fresh deep copy on every
+    access, and the instance refuses attribute assignment after construction. Before
+    R50 the value was stored BY REFERENCE: declaring ``item`` and then mutating
+    ``item`` silently rewrote the declaration to match, defeating the independent
+    expected-value check."""
+
+    __slots__ = ("_frozen",)
 
     def __init__(self, changes=()):
-        self.changes = {}
+        snap = {}
         items = changes.items() if isinstance(changes, dict) else changes
         for p, v in items:
-            self._add(p, v)
+            Mutation._add_to(snap, p, v)
+        object.__setattr__(self, "_frozen", snap)
 
-    def _add(self, p, v):
+    @staticmethod
+    def _add_to(snap, p, v):
         _check_path(p)
-        if p in self.changes and not typed_equal(self.changes[p], v):
+        v = copy.deepcopy(v)   # R50-2: snapshot NOW, never hold the caller's object
+        if p in snap and not typed_equal(snap[p], v):
             raise ValueError("path %s declared twice with different values"
                              % render(p))
-        self.changes[p] = v
+        snap[p] = v
+
+    def __setattr__(self, name, value):
+        raise AttributeError("a Mutation declaration is immutable (R50-2)")
+
+    def __delattr__(self, name):
+        raise AttributeError("a Mutation declaration is immutable (R50-2)")
+
+    @property
+    def changes(self):
+        """A fresh DEEP COPY of the declared {path: value} map: modifying it (or any
+        value in it) cannot alter the declaration (R50-2)."""
+        return copy.deepcopy(self._frozen)
 
     def __or__(self, other):
         if not isinstance(other, Mutation):
             raise TypeError("can only combine a Mutation with a Mutation")
-        m = Mutation(self.changes)
-        for p, v in other.changes.items():
-            m._add(p, v)
+        snap = {}
+        for src in (self._frozen, other._frozen):
+            for p, v in src.items():
+                Mutation._add_to(snap, p, v)
+        m = Mutation()
+        object.__setattr__(m, "_frozen", snap)
         return m
 
     def paths(self):
-        return set(self.changes)
+        return set(self._frozen)
 
     def __repr__(self):
         return "Mutation(%s)" % ", ".join(
             "%s=%r" % (render(p), v) for p, v in sorted(
-                self.changes.items(), key=lambda kv: repr(kv[0])))
+                self._frozen.items(), key=lambda kv: repr(kv[0])))
 
 
 def expand(base, honest, new):
@@ -257,8 +288,9 @@ def verify(before, after, decl):
     bad_vals = []
     for p in declared & changed:
         got = get_at(after, p)
-        if not typed_equal(got, decl.changes[p]):
-            bad_vals.append((render(p), got, decl.changes[p]))
+        want = decl._frozen[p]   # the private snapshot taken at declaration time
+        if not typed_equal(got, want):
+            bad_vals.append((render(p), got, want))
     ok = bool(changed) and not undeclared and not unchanged and not bad_vals
     diag = {
         "changed": sorted(render(p) for p in changed),
