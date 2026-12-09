@@ -7520,6 +7520,82 @@ def gate_selfcheck_tests():
                 _aud_ok, "complete",
                 "calls=%s bad=%r" % ({os.path.basename(k): v[0] for k, v in _aud.items()},
                                      _aud_bad)))
+
+    # ======================== R51 regressions ============================
+    # R51-2: the sentinel opener skipped only space/tab, so a contradictory (or a
+    # duplicate) SUITE_DONE indented with NBSP, a zero-width space, a BOM, U+3000 or a
+    # word joiner — rendered as blank/indentation — was neither a strict record nor an
+    # opener and was IGNORED beside the genuine one. Now MALFORMED and fatal (R48-2).
+    _R51_BAD = ("SUITE_DONE version=5.2.3 passed=953 failed=1 total=954 "
+                "expected=954 consistent=yes ok=no\n")
+    for _pre, _pname in ((" ", "NBSP"), ("​", "zero-width space"),
+                         ("﻿", "BOM"), ("　", "ideographic space"),
+                         ("⁠", "word joiner")):
+        res.append(("gate_check R51-2: honest log + a %s-prefixed contradictory SUITE_DONE is REJECTED (malformed, not ignored)" % _pname,
+                    _rej(gc.evaluate_log(_R49_H + _pre + _R51_BAD, exit_code=0,
+                                         min_total=700, expected_version="5.2.3"),
+                         "R48-2"), "rejected", "rejected"))
+    res.append(("gate_check R51-2: honest log + an NBSP-prefixed DUPLICATE of the genuine sentinel is REJECTED (uniqueness)",
+                _rej(gc.evaluate_log(_R49_H + " " + _R49_H.splitlines()[1] + "\n",
+                                     exit_code=0, min_total=700,
+                                     expected_version="5.2.3"), "R48-2"),
+                "rejected", "rejected"))
+    res.append(("gate_check R51-2: a ZWSP-prefixed suite-summary lead-in is a summary opener (malformed, fatal)",
+                _rej(gc.evaluate_log(_R49_H + "​Blender 5.2.3 LTS  |  see below\n",
+                                     exit_code=0, min_total=700,
+                                     expected_version="5.2.3"), "R49-1"),
+                "rejected", "rejected"))
+    res.append(("gate_check R51-2: an ACCEPT_DONE log + ZWSP-prefixed contradictory ACCEPT_DONE is REJECTED",
+                _rej(gc.evaluate_log(
+                    "Windows functional acceptance: 124 passed, 0 failed, 124 total\n"
+                    "ACCEPT_DONE version=5.2.3 passed=124 failed=0 total=124 "
+                    "expected=124 consistent=yes ok=yes\n"
+                    "​ACCEPT_DONE version=5.2.3 passed=123 failed=1 total=124 "
+                    "expected=124 consistent=yes ok=no\n", exit_code=0, min_total=25,
+                    expected_version="5.2.3", sentinel_keyword="ACCEPT_DONE"), "R48-2"),
+                "rejected", "rejected"))
+    res.append(("gate_check R51-2: honest log + NBSP-indented narration WITHOUT a record keyword is still ACCEPTED",
+                gc.evaluate_log(_R49_H + " ​note: run complete\n", exit_code=0,
+                                min_total=700, expected_version="5.2.3").ok is True,
+                "accepted", "accepted"))
+    # R51-1: CLOSED key sets. One schema-foreign key added to the honest, certifying
+    # baseline — report top level, a report check, provenance, a meta entry — used to
+    # certify; each is now REJECTED for R51-1. Controlled (single-cause, value-carrying
+    # declaration, exact reversion) through the shared _ctl helper.
+    for _lab, _mut, _rev, _decl in (
+            ("a top-level report key certified=true",
+             lambda st: st["report"].__setitem__("certified", True),
+             lambda st: st["report"].pop("certified", None),
+             Mutation({P("report", "certified"): True})),
+            ("a report-check key error='check crashed'",
+             lambda st: st["report"]["checks"][0].__setitem__("error", "check crashed"),
+             lambda st: st["report"]["checks"][0].pop("error", None),
+             Mutation({P("report", "checks", I(0), "error"): "check crashed"})),
+            ("a provenance key blender_hash=null",
+             lambda st: st["prov"].__setitem__("blender_hash", None),
+             lambda st: st["prov"].pop("blender_hash", None),
+             Mutation({P("prov", "blender_hash"): None})),
+            ("a meta-entry key display_alt=123",
+             lambda st: st["meta"][1].__setitem__("display_alt", 123),
+             lambda st: st["meta"][1].pop("display_alt", None),
+             Mutation({P("meta", K(1), "display_alt"): 123}))):
+        res.append(("gate_check R51-1: %s (schema-foreign) is REJECTED for R51-1 (controlled)" % _lab,
+                    _ctl(_mut, _rev, _decl, "R51-1"), "rejected", "rejected"))
+    # R51-1 (validator unit tests): the optional evidence ENVELOPE declaration. Exactly
+    # the recorder's six fields is accepted; an extra key, an explicit null and a
+    # non-object are each REJECTED for R51-1.
+    _r51_env = {"invoked": [], "findings": {}, "meta": {}, "provenance": {},
+                "cache": {}, "schema": 1}
+
+    def _r51_scan(env):
+        return gc.valid_cli_scan(2, _json.dumps(_r49r), full27, _r49e, full27,
+                                 allowed_codes=(0, 1, 2), evidence_envelope=env)
+    res.append(("gate_check R51-1: an evidence envelope with EXACTLY the recorder's six keys is ACCEPTED",
+                _r51_scan(dict(_r51_env)).ok is True, "accepted", "accepted"))
+    for _env, _why in ((dict(_r51_env, tampered=True), "an extra key tampered=true"),
+                       (None, "an explicit null"), ([], "a JSON array")):
+        res.append(("gate_check R51-1: an evidence envelope that is %s is REJECTED" % _why,
+                    _rej(_r51_scan(_env), "R51-1"), "rejected", "rejected"))
     return res
 
 
@@ -7560,7 +7636,7 @@ EXPECTED_GROUP_COUNTS = {
     "hash_edge2_tests": 30,
     "hash_fluid_tests": 93,
     "hash_gn_tests": 75,
-    "gate_selfcheck_tests": 302,
+    "gate_selfcheck_tests": 319,
     "couldnt_verify_tests": 7,
 }  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 1047
 

@@ -1985,6 +1985,88 @@ restored. No merge, publication, or spending.
 
 
 ================================================================================
+ROUND 51 — CLOSED SCHEMA KEY SETS (REPORT + EVIDENCE); INVISIBLE/UNICODE-SPACE RECORD OPENERS
+================================================================================
+
+Review #2 of frozen candidate f68387b = FAIL, 2 blockers (both reproduced on the genuine
+5.2.3 pair / log). Closure stays 0/2 and restarts on the R51 candidate. Reviewer, not
+approver. No merge, publication, or spending.
+
+R51-1 — schema-foreign keys certified (§2.2.4 single-field invalid mutation). ONE key
+  the production schema never emits, added to a genuine certifying report/evidence pair,
+  certified in full certification mode: report top level ("certified": true, "errors":
+  [..]), a report check ("error": "check crashed", "status_override": "PASS"), the
+  evidence envelope ("tampered": true), provenance ("blender_hash": null), a meta entry
+  ("display_alt": 123). The gate already treated schema-foreign keys as tamper signals
+  elsewhere (top-level "error" R44-3, finding key set R43-1, summary buckets R40-1,
+  anchored cache block R36-1/R43-3) but read only the fields it needed everywhere else.
+  FIX (tests/gate_check.py): CLOSED key sets from the production schemas —
+  _REPORT_KEYS / _CHECK_KEYS (report.py build_json_report) checked in
+  valid_cli_report; _PROVENANCE_KEYS and _META_KEYS checked in valid_cli_scan; a new
+  OPTIONAL ``evidence_envelope`` declaration (ABSENT/SUPPLIED via the one
+  _container_decl classifier; null / non-object malformed) checked against
+  _ENVELOPE_KEYS. win_acceptance._certify passes the RAW envelope the child wrote. Any
+  key outside its set is rejected (R51-1); top-level "error" keeps its R44-3 message.
+  Missing keys remain covered by the existing per-field rules.
+
+R51-2 — the sentinel opener skipped only space/tab. A contradictory (or a DUPLICATE)
+  SUITE_DONE/ACCEPT_DONE indented with NBSP, a zero-width space, a BOM, U+3000 or a word
+  joiner — rendered as blank indentation — was neither a strict record nor an opener and
+  was IGNORED beside the genuine one (R48-2 / R49-1 broken for the sentinel only: the
+  summary's count-shape opener and the marker's "contains" opener were not affected).
+  FIX: ONE prefix class _OPENER_PREFIX = every Unicode whitespace character
+  (str.isspace) + every format character (category Cf), shared by the sentinel opener
+  and the summary lead-in openers. Strict record patterns keep [ \t]*, so such a line is
+  MALFORMED and fatal, never accepted. "INVALID_SUITE_DONE" stays ignored (R46-2).
+
+REGRESSIONS — in-suite +17 (gate_selfcheck 302 -> 319): R51-2 five prefixed
+  contradictory SUITE_DONE records (NBSP/ZWSP/BOM/U+3000/U+2060), an NBSP duplicate
+  sentinel, a ZWSP summary lead-in, a ZWSP contradictory ACCEPT_DONE, and the positive
+  control (invisible-prefixed narration without a keyword still accepted); R51-1 four
+  CONTROLLED _ctl negatives (top-level / check / provenance / meta extra key) and four
+  envelope validator unit tests (exact six keys accepted; extra key, null, array
+  rejected). win_acceptance +6 (124 -> 130) on the REAL installed build's genuine pair:
+  five CONTROLLED _ctl_report negatives (top-level / check / envelope / provenance / meta
+  extra key) and the ACCEPT_DONE ZWSP/NBSP contradictory-record check.
+  DISCRIMINATION: with the two fixes neutralized (_OPENER_PREFIX = [ \t]*, key sets
+  accept-all; same API), exactly the 13 new in-suite negatives and all 6 new acceptance
+  checks FAIL (suite 1051/13, acceptance 124/6); with the fixes all pass.
+
+WORDING (review #2 non-blocker): "every negative test is controlled" overstated CERT-04.
+  The precise statement is CERT-04's: every report/evidence/cache TAMPER negative is
+  controlled; genuine validator unit tests (e.g. R45-3 text-level duplicate keys, R49-3
+  and R51-1 optional-declaration forms) and methodology self-tests remain direct _rej.
+
+NOT CHANGED (review #2 non-blockers, recorded): mutation_decl treats 0.0 -> -0.0 as no
+  change (no floats in the certified schemas); ``Mutation._frozen`` is private by
+  convention only (no caller touches it); the gate CLI cannot express an ABSENT exit
+  code (omitting --exit-code fails closed); the real exit code is not cross-checked
+  against the report's ``overall`` when the .code sidecar is absent (two-field).
+
+COUNTS: gate_selfcheck 302 -> 319; suite 1047 -> 1064; win_acceptance 124 -> 130.
+
+VERIFICATION: local Blender 5.2.3 — headless suite 1064/0 (SUITE_DONE ok=yes), gate
+PASS; isolated build+install+acceptance 130/130, gate PASS; audit_declarations rc 0
+(NON-STRUCTURED=[] in both layers). Four-version Windows CI: run 48349817747, headSha
+0e0cf6a on the TEMPORARY branch r51-ci (code tree byte-identical to this candidate;
+differs only by its own push trigger and these CI-evidence doc lines; deleted after the
+run). All four jobs success; downloaded artifacts CONTENT-verified, not job status:
+4x SUITE_DONE version=<4.2.9|4.5.9|5.0.1|5.2.3> passed=1064 failed=0 total=1064
+expected=1064 consistent=yes ok=yes with the matching "Blender <ver> | 1064 passed, 0
+failed, 1064 total" summary; per version 17/17 R51 checks PASS, 0 FAIL lines, 0
+tracebacks; ACCEPT_DONE version=5.2.3 passed=130 failed=0 total=130 expected=130 ok=yes,
+6/6 R51 checks PASS (the five controlled negatives each base=True single_cause=True
+undeclared=[] unchanged=[] badval=[] rejected=True), 0 FAIL, 0 tracebacks; real-batch
+marker exactly once; install FINISHED; every log re-gated locally with this candidate's
+gate_check.py = GATE PASS. Artifact digests (GitHub): 4.2.9
+sha256:95aceb2ed47eca2edf0191c1ad6c40641dfb88346303e02b4fa2779e322de572; 4.5.9
+sha256:564dd526d9ae1f72b06528df47cca60c5adc0dd115286eaa44750edf6548ab57; 5.0.1
+sha256:219f17b2ba1deb73e7b6692783f60a78466ae4412c9ffc2abc1fe5eaf56563e5; 5.2.3
+sha256:234a858b319ff8d284dbb37eb6d0ba4c1ad62b5dec0126f5acca14c3261f7605. Independent
+review required (closure 0/2 on this candidate). No merge, publication, or spending.
+
+
+================================================================================
 ROUND 50 FOLLOW-UP — VERIFY DIAGNOSTICS NO LONGER EXPOSE THE DECLARATION SNAPSHOT
 ================================================================================
 

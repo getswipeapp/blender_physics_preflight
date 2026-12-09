@@ -165,7 +165,13 @@ results = []  # (name, ok, detail)
 # envelope rejected as malformed -> 124. (R49-2 also MIGRATES every controlled negative
 # in this file to structured, value-carrying Mutation declarations from the shared
 # tests/mutation_decl.py; that strengthens existing checks, it does not add any.)
-EXPECTED_ACCEPT_CHECKS = 124
+# (R50 added no acceptance checks.)
+# R51 adds SIX checks — (R51-1) ONE schema-foreign key on the genuine certifying pair —
+# report top level, a report check, the evidence envelope, provenance, a meta entry —
+# each REJECTED for R51-1 through the controlled helper (five); (R51-2) a ZWSP/NBSP-
+# prefixed contradictory ACCEPT_DONE beside the genuine record is REJECTED as malformed
+# while the genuine record alone is accepted (one) -> 130.
+EXPECTED_ACCEPT_CHECKS = 130
 
 # R22-1: the saved cloth fixture structurally guarantees these registered checks
 # EXECUTE (reach a non-N/A verdict), so a scan that ran fewer (e.g. engine.run_all
@@ -589,7 +595,10 @@ def main():
             expected_blender=EXP_BLENDER, expected_file=blend,
             require_provenance=True, require_cache_verified=True,
             cache_evidence=cache_, evidence_schema=schema_,
-            require_evidence_schema=True)
+            require_evidence_schema=True,
+            # R51-1: the RAW envelope as the child wrote it (None if unreadable), so
+            # the gate can reject a schema-foreign envelope key.
+            evidence_envelope=inv)
 
     rc_ok, decl_ok, raw_ok, out_ok, inv_ok = cli_json_child(instrumented_expr(),
                                                             open_blend=blend)
@@ -1827,6 +1836,62 @@ def main():
           "R44-5 (strings required independently)", _r44n_ok,
           "changed=%s -> %s" % (_r44n_ch, "; ".join(r for r in _r44n_v.reasons
                                                     if "R44-5" in r)[:110]))
+
+    # ===================== R51 on the REAL INSTALLED build =====================
+    # R51-1: every report/evidence container has a CLOSED key set. ONE schema-foreign
+    # key added to the genuine certifying pair — report top level, a report check, the
+    # evidence envelope, provenance, or a per-check meta entry — used to certify; each
+    # is now REJECTED for R51-1. Controlled (single-cause, value-carrying declaration,
+    # exact reversion), on THIS build's genuine report + evidence.
+    _ctl_report(
+        "CLI child whose report carries a schema-foreign top-level key "
+        "certified=true is REJECTED for R51-1",
+        lambda st: st["report"].__setitem__("certified", True),
+        lambda st: st["report"].pop("certified", None),
+        Mutation({P("report", "certified"): True}), "R51-1")
+    _ctl_report(
+        "CLI child whose report check carries a schema-foreign key error=... is "
+        "REJECTED for R51-1",
+        lambda st: st["report"]["checks"][0].__setitem__("error", "check crashed"),
+        lambda st: st["report"]["checks"][0].pop("error", None),
+        Mutation({P("report", "checks", I(0), "error"): "check crashed"}), "R51-1")
+    _ctl_report(
+        "CLI child whose evidence ENVELOPE carries a schema-foreign key tampered=true "
+        "is REJECTED for R51-1",
+        lambda st: st["inv"].__setitem__("tampered", True),
+        lambda st: st["inv"].pop("tampered", None),
+        Mutation({P("inv", "tampered"): True}), "R51-1")
+    _ctl_report(
+        "CLI child whose evidence PROVENANCE carries a schema-foreign key "
+        "blender_hash=null is REJECTED for R51-1",
+        lambda st: st["inv"]["provenance"].__setitem__("blender_hash", None),
+        lambda st: st["inv"]["provenance"].pop("blender_hash", None),
+        Mutation({P("inv", "provenance", "blender_hash"): None}), "R51-1")
+    _ctl_report(
+        "CLI child whose evidence META entry carries a schema-foreign key "
+        "display_alt=123 is REJECTED for R51-1",
+        lambda st: st["inv"]["meta"]["1"].__setitem__("display_alt", 123),
+        lambda st: st["inv"]["meta"]["1"].pop("display_alt", None),
+        Mutation({P("inv", "meta", "1", "display_alt"): 123}), "R51-1")
+    # R51-2: the completion-record opener skips ANY Unicode whitespace / invisible
+    # format character, so a contradictory ACCEPT_DONE behind a zero-width space (or
+    # NBSP) beside the genuine record is MALFORMED and fatal, not ignored.
+    _r51_acc = ("Windows functional acceptance: 124 passed, 0 failed, 124 total\n"
+                "ACCEPT_DONE version=5.2.3 passed=124 failed=0 total=124 "
+                "expected=124 consistent=yes ok=yes\n")
+    _r51_bad = ("ACCEPT_DONE version=5.2.3 passed=123 failed=1 total=124 "
+                "expected=124 consistent=yes ok=no\n")
+    _r51_hon = gate_check.evaluate_log(_r51_acc, exit_code=0, min_total=25,
+                                       expected_version="5.2.3",
+                                       sentinel_keyword="ACCEPT_DONE")
+    _r51_rej = [_pre for _pre in ("​", " ")
+                if _rej_ok(gate_check.evaluate_log(
+                    _r51_acc + _pre + _r51_bad, exit_code=0, min_total=25,
+                    expected_version="5.2.3", sentinel_keyword="ACCEPT_DONE"), "R48-2")]
+    check("R51-2: a ZWSP/NBSP-prefixed contradictory ACCEPT_DONE beside the genuine "
+          "record is REJECTED (malformed), the genuine record alone is ACCEPTED",
+          _r51_hon.ok and len(_r51_rej) == 2,
+          "honest=%s rejected_prefixes=%r" % (_r51_hon.ok, _r51_rej))
 
     # R31-1 repro on the REAL INSTALLED build: the cache_inspect size helpers must
     # propagate a per-file measurement failure as unknown (None), never a silently

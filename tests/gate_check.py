@@ -186,6 +186,19 @@ CHECK_INTERNAL_ERROR = "This check could not run (internal error)"
 # Distinguishes "caller passed declared_code=None" from "caller passed nothing".
 _UNSET = object()
 
+# R51-1: the CLOSED key sets of the production schemas. A key outside its set is a
+# tamper signal and is rejected (never silently ignored).
+#   report top level / each check   — failsafe/report.py build_json_report
+#   evidence envelope / provenance / per-check meta — the acceptance child's recorder
+#   (certification/ci/win_acceptance.py instrumented_expr)
+_REPORT_KEYS = frozenset({"tool", "schema", "blender", "file", "summary", "overall",
+                          "checks", "cache_disk_usage"})
+_CHECK_KEYS = frozenset({"id", "name", "group", "status", "display", "findings"})
+_ENVELOPE_KEYS = frozenset({"invoked", "findings", "meta", "provenance", "cache",
+                            "schema"})
+_PROVENANCE_KEYS = frozenset({"blender", "file"})
+_META_KEYS = frozenset({"display", "name", "group"})
+
 # ===========================================================================
 # R49: CONSOLIDATED VALIDATION LAYER
 #
@@ -298,11 +311,37 @@ def _classify_records(text, strict_re, openers):
     return matches, malformed
 
 
+def _invisible_prefix_class():
+    """R51-2: the character class an OPENER skips before deciding a line "opens with"
+    a record keyword: every Unicode WHITESPACE character (``str.isspace``: NBSP,
+    U+3000 ideographic space, the U+2000.. spaces, ...) and every FORMAT character
+    (Unicode category Cf: zero-width space/joiners, U+2060 word joiner, U+FEFF BOM,
+    bidi controls, tag characters, ...). A viewer renders all of these as nothing or
+    as blank indentation, so a record behind them still READS as opening with the
+    keyword. Openers used ``[ \\t]*``, so an NBSP- or ZWSP-indented contradictory
+    sentinel was neither a strict record nor an opener and was silently IGNORED —
+    a second, contradictory (or duplicate) SUITE_DONE could ride beside a genuine one.
+    (The STRICT record patterns keep ``[ \\t]*``: such a line is never a genuine
+    record, so it becomes MALFORMED and fatal, never accepted.)"""
+    import unicodedata
+    chars = [chr(c) for c in range(0x110000)
+             if not 0xD800 <= c <= 0xDFFF
+             and (chr(c).isspace() or unicodedata.category(chr(c)) == "Cf")]
+    return "[" + "".join(re.escape(ch) for ch in chars) + "]*"
+
+
+# R51-2: ONE prefix class shared by every start-anchored opener (sentinel + summary).
+_OPENER_PREFIX = _invisible_prefix_class()
+
+
 def _sentinel_openers(keyword):
     # R48-2: a line that OPENS with the sentinel keyword as its own token presents
     # itself as a completion record. ("INVALID_SUITE_DONE ..." does not: the
     # "INVALID_" prefix precedes the keyword, so it is ignored per R46-2.)
-    return (re.compile(r"^[ \t]*" + re.escape(keyword) + r"(?![\w])"),)
+    # R51-2: "opens with" skips ANY Unicode whitespace or invisible format character
+    # (_OPENER_PREFIX), not just space/tab, so an NBSP/ZWSP/BOM/U+3000-indented
+    # contradictory or duplicate sentinel is MALFORMED and fatal, never ignored.
+    return (re.compile("^" + _OPENER_PREFIX + re.escape(keyword) + r"(?![\w])"),)
 
 
 # R49-1: a line presents itself as a SUMMARY record if it opens with either
@@ -313,9 +352,11 @@ def _sentinel_openers(keyword):
 # sit beside an honest one unseen. (Blender's own startup banner "Blender 5.2.3
 # LTS (hash ...)" has no "|" and no count shape, so it is not a summary opener;
 # acceptance's header "Windows functional acceptance — Blender ..." has no ":".)
+# R51-2: the lead-in openers skip the same invisible/Unicode-whitespace prefix as the
+# sentinel opener (_OPENER_PREFIX).
 _SUMMARY_OPENERS = (
-    re.compile(r"^[ \t]*Blender[ \t]+\S+[^\n|]*\|"),
-    re.compile(r"^[ \t]*Windows functional acceptance[ \t]*:"),
+    re.compile("^" + _OPENER_PREFIX + r"Blender[ \t]+\S+[^\n|]*\|"),
+    re.compile("^" + _OPENER_PREFIX + r"Windows functional acceptance[ \t]*:"),
     re.compile(r"\d+[ \t]*passed[ \t]*,[ \t]*\d+[ \t]*failed[ \t]*,[ \t]*\d+[ \t]*total",
                re.IGNORECASE),
 )
@@ -727,6 +768,26 @@ def valid_cli_report(returncode, text, expected_checks=27, min_executed=1,
         reasons.append("report carries a top-level 'error' key (error=%r); the honest "
                        "report schema omits it entirely, so its presence is rejected "
                        "(R44-3)" % (jd.get("error"),))
+    # R51-1: generalise R44-3 from ONE named key to the whole schema. The report's
+    # top-level keys and every check's keys must come from the production schema
+    # (report.py build_json_report); ANY other key — "certified": true, "errors": [..],
+    # a per-check "error" / "status_override" — is a tamper signal and is rejected,
+    # the same discipline the finding key set (R43-1), the summary buckets (R40-1) and
+    # the anchored cache block (R36-1/R43-3) already get. (Top-level "error" keeps its
+    # R44-3 message above.)
+    _top_extra = sorted(k for k in jd if k not in _REPORT_KEYS and k != "error")
+    if _top_extra:
+        reasons.append("report carries top-level key(s) %s outside the production "
+                       "schema %s; a schema-foreign key is rejected, never ignored "
+                       "(R51-1)" % (_top_extra, sorted(_REPORT_KEYS)))
+    if isinstance(checks, list):
+        _chk_extra = [(c.get("id"), sorted(k for k in c if k not in _CHECK_KEYS))
+                      for c in checks if isinstance(c, dict)
+                      and any(k not in _CHECK_KEYS for k in c)]
+        if _chk_extra:
+            reasons.append("report check(s) carry key(s) outside the production check "
+                           "schema %s: %s (R51-1)"
+                           % (sorted(_CHECK_KEYS), _chk_extra[:6]))
     # R21-2: prove checks actually executed, not merely that 27 registry entries
     # were listed. Count the checks that reached a real verdict (non-N/A); an
     # all-N/A report is exactly what engine.run_all()==[] produces and is no
@@ -969,7 +1030,7 @@ def valid_cli_scan(returncode, text, invoked_ids, returned_findings, expected_id
                    provenance=_UNSET, expected_blender=None, expected_file=None,
                    require_provenance=False, require_cache_verified=False,
                    cache_evidence=_UNSET, evidence_schema=_UNSET,
-                   require_evidence_schema=False):
+                   require_evidence_schema=False, evidence_envelope=_UNSET):
     """R24-1 / R25-1: certify a CLI scan from the SAME child's report AND that
     child's OWN recorded execution evidence — never from a second, independent
     scan.
@@ -1125,6 +1186,24 @@ def valid_cli_scan(returncode, text, invoked_ids, returned_findings, expected_id
         "child provenance evidence", provenance, dict, reasons, "R29-1")
     _ce_state, cache_evidence = _container_decl(
         "child cache-inventory evidence", cache_evidence, dict, reasons, "R36-1")
+    # R51-1: closed key sets on the EVIDENCE side too. The raw evidence ENVELOPE (when
+    # the caller supplies it — the acceptance always does) may carry only the recorder's
+    # six fields, and a supplied provenance only {blender, file}: an extra key such as
+    # "tampered": true or "blender_hash": null is a schema-foreign field and is rejected,
+    # never ignored. (Per-check meta entries are checked where meta is read, below.)
+    _env_state, _env = _container_decl(
+        "evidence envelope", evidence_envelope, dict, reasons, "R51-1")
+    if _env_state == "ok":
+        _env_extra = sorted(map(str, (k for k in _env if k not in _ENVELOPE_KEYS)))
+        if _env_extra:
+            reasons.append("evidence envelope carries key(s) %s outside the recorder "
+                           "schema %s (R51-1)" % (_env_extra, sorted(_ENVELOPE_KEYS)))
+    if _pv_state == "ok":
+        _pv_extra = sorted(map(str, (k for k in provenance
+                                     if k not in _PROVENANCE_KEYS)))
+        if _pv_extra:
+            reasons.append("child provenance evidence carries key(s) %s outside "
+                           "%s (R51-1)" % (_pv_extra, sorted(_PROVENANCE_KEYS)))
     # R42-2: normalise the recorded findings evidence with CANONICAL id keys only.
     # The earlier ``int(k)`` accepted aliases ("01", " 1 ", "+1") that resolved to a
     # real id and let two distinct keys collide on one id (the second silently
@@ -1369,6 +1448,12 @@ def valid_cli_scan(returncode, text, invoked_ids, returned_findings, expected_id
                         if require_meta:
                             meta_bad.append((cid, "no canonical meta"))
                         continue
+                    # R51-1: a recorded meta entry may carry only display/name/group.
+                    _me_extra = sorted(map(str, (k for k in want
+                                                 if k not in _META_KEYS)))
+                    if _me_extra:
+                        meta_bad.append((cid, "schema-foreign meta key(s) %s (R51-1)"
+                                         % (_me_extra,)))
                     if require_meta and any(want.get(f) is None
                                             for f in ("display", "name", "group")):
                         meta_bad.append((cid, "incomplete canonical meta"))

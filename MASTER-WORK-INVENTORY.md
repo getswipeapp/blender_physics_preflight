@@ -3,7 +3,19 @@
 > **DRAFT for independent review. Nothing here authorizes a merge, publication, or
 > spend.** Planning/reconciliation document, not a release.
 >
-> **Certification status (rev 10, 2026-12-08):** the R50 candidate `b717dba` received
+> **Certification status (rev 11, 2026-12-09):** review #2 of the R50 follow-up
+> candidate `f68387b` returned **FAIL** with two blockers, both fixed in round **R51**
+> inside the consolidated architecture: (R51-1) every report and evidence container now
+> has a CLOSED key set — a single schema-foreign key no longer certifies; (R51-2) the
+> record openers skip any Unicode whitespace / invisible format character, so an
+> NBSP/ZWSP-indented contradictory or duplicate sentinel is fatal. Each has controlled,
+> discriminating regressions in both layers. The frozen candidate is the single R51
+> commit on this branch (exact SHA in the review handoff). Suite 1064/0, acceptance
+> 130/130 (local 5.2.3 AND four-version Windows CI run `48349817747`, log content
+> verified); its code tree is byte-identical to the tree CI ran.
+> **Certification closure RESET to 0/2 on the R51 candidate** — "hardened, not yet closed."
+>
+> *(rev 10, 2026-12-08):* the R50 candidate `b717dba` received
 > a PARTIAL PASS (R50-1 PASS by source inspection; inventory/threat-model verified). The
 > one remaining R50-2 encapsulation defect — `verify` diagnostics exposing the
 > declaration snapshot by reference — is closed in the R50 follow-up (diagnostics carry
@@ -84,7 +96,7 @@
 - **Effort** = rough **ideal engineering-days** (planning figure, not a quote); ranges
   show uncertainty.
 - **Completion %** is computed from the **weighted inventory (§8)**, NOT the test count,
-  and each workstream's % is rolled up from its own tasks (§8.1). The 1047-test suite
+  and each workstream's % is rolled up from its own tasks (§8.1). The 1064-test suite
   proves the *implemented* core is sound; it says nothing about *unbuilt* scope.
 
 **Verification discipline (do not weaken):** competitor **prices** were confirmed on
@@ -129,11 +141,11 @@ and under-weighted the expanded scope; this revision corrects both — see §8.)
 | ID | Capability | Status | Prio | Deps | Acceptance criteria | Evidence | Effort |
 |---|---|---|---|---|---|---|---|
 | CERT-01 | Fail-closed gate verdict (never trusts exit code; rejects crashed/short/inconsistent runs) | DONE | P0 | — | Gate rejects every crafted bad log, 4 versions | `gate_check.py`, `gate_selfcheck_tests` n=302 | — |
-| CERT-02 | CLI-child certification (report + same-child invocation/findings/provenance/cache evidence) | DONE | P0 | CERT-01 | Honest scan certifies; every tamper rejected for its rule | `win_acceptance.py` 124/124 | — |
+| CERT-02 | CLI-child certification (report + same-child invocation/findings/provenance/cache evidence) | DONE | P0 | CERT-01 | Honest scan certifies; every tamper rejected for its rule | `win_acceptance.py` 130/130 | — |
 | CERT-03 | Type/coercion, evidence-impersonation, cache-honesty, finding-schema, container-type, log-record (sentinel/summary/marker/version + record-type + malformed sentinel AND summary records, one classifier), duplicate-key, non-finite + overflow, structured path-diff, absent-vs-malformed optional declarations, marker records in the same classifier (R39–R50) | DONE | P0 | CERT-02 | Each closed + discriminating regression on real Blender | `FLUID_GN_CACHE_NOTES.md` R39–R50 | — |
-| CERT-04 | Controlled negative-test methodology (NONEMPTY EXACT-path single-cause, INDEPENDENTLY declared; genuine exact-restoration reversion; STRUCTURED, VALUE-CARRYING declarations end-to-end from ONE shared module) across BOTH test layers | DONE | P0 | CERT-02 | win_acceptance 100% controlled; every in-suite certification tamper negative is `_ctl`/`_ctl_cache`; declared leaves stated independently of the override (R47-4); typed path tuples (R48-3), type-aware keys (R47-5); since R49-2 every declaration is a structured `Mutation` {path-tuple: independently stated value} from `tests/mutation_decl.py` (shared by both layers), string declarations refused, rendering diagnostics-only, and the value at every declared path — incl. the full content of an added/replaced container — is compared type-exactly; declarations are immutable deep-copied snapshots, never exposed by reference — not even through `verify` diagnostics (R50-2 + follow-up); a syntactic AST audit shows every helper call site in both layers was migrated (coverage only — runtime `verify` is the stronger guarantee); only genuine validator unit-tests + methodology self-tests remain `_rej` | R45–R50 notes; suite 1047/0 | — |
-| CERT-05 | Four-version Windows CI, log-content verified | DONE | P0 | CERT-01 | 4× SUITE_DONE ok=yes + ACCEPT_DONE verified in artifacts | CI run `48064678759` (R50 follow-up; headSha `0d5cfc0` on temp branch `r50b-ci`, code tree identical to the candidate; prior 47961559418 R50) | — |
-| CERT-06 | **Finite cert-hardening completion criterion** (§2.2) | OUTSTANDING | P0 | CERT-04 | Criterion written, agreed, met on a **frozen candidate** (R50 candidate; 0/2 PASS) | — | 0.5 |
+| CERT-04 | Controlled negative-test methodology (NONEMPTY EXACT-path single-cause, INDEPENDENTLY declared; genuine exact-restoration reversion; STRUCTURED, VALUE-CARRYING declarations end-to-end from ONE shared module) across BOTH test layers | DONE | P0 | CERT-02 | every report/evidence/cache TAMPER negative in both layers is controlled (`_ctl`/`_ctl_cache` in-suite, `_ctl_report`/`_ctl_diff_outcome`/cache helpers in win_acceptance); direct `_rej` remains only for validator unit tests (e.g. text-level duplicate keys, optional-declaration forms) and methodology self-tests; declared leaves stated independently of the override (R47-4); typed path tuples (R48-3), type-aware keys (R47-5); since R49-2 every declaration is a structured `Mutation` {path-tuple: independently stated value} from `tests/mutation_decl.py` (shared by both layers), string declarations refused, rendering diagnostics-only, and the value at every declared path — incl. the full content of an added/replaced container — is compared type-exactly; declarations are immutable deep-copied snapshots, never exposed by reference — not even through `verify` diagnostics (R50-2 + follow-up); a syntactic AST audit shows every helper call site in both layers was migrated (coverage only — runtime `verify` is the stronger guarantee); only genuine validator unit-tests + methodology self-tests remain `_rej` | R45–R51 notes; suite 1064/0 | — |
+| CERT-05 | Four-version Windows CI, log-content verified | DONE | P0 | CERT-01 | 4× SUITE_DONE ok=yes + ACCEPT_DONE verified in artifacts | CI run `48349817747` (R51; headSha `0e0cf6a` on temp branch `r51-ci`, code tree identical to the candidate: 4× 1064/1064, acceptance 130/130; prior 48064678759 R50 follow-up) | — |
+| CERT-06 | **Finite cert-hardening completion criterion** (§2.2) | OUTSTANDING | P0 | CERT-04 | Criterion written, agreed, met on a **frozen candidate** (R51 candidate; 0/2 PASS — f68387b FAILED review #2) | — | 0.5 |
 | CERT-07 | **Bounded** threat-model matrix: each enumerated false-verdict class → a controlled **INVALID**-mutation regression; out-of-scope classes stated | PARTIAL | P1 | CERT-03 | A bounded matrix (enumerated in-scope classes + explicit out-of-scope) proving no single-field **invalid** mutation of an honest report certifies | per-round notes (§2.3) | 1 |
 
 ### 2.2 Finite certification-hardening completion criterion (revised, rev 3)
@@ -183,7 +195,11 @@ the unfixed code and passes on the fixed code, on real Blender. This list is the
    ("… ok=yes BUT INVALID") is rejected — R47-1; **a line that OPENS with the sentinel
    keyword but is not a complete, well-formed record is a malformed/contradictory
    completion record and is FATAL — a tampered second record can no longer ride
-   invisibly next to a genuine one — R48-2.**
+   invisibly next to a genuine one — R48-2.** **"Opens with" skips ANY Unicode
+   whitespace or invisible format character (NBSP, zero-width space, BOM, U+3000, word
+   joiner …), one prefix class shared by the sentinel and summary openers, so such an
+   indented contradictory or duplicate sentinel is malformed and fatal, never ignored —
+   R51-2.**
 3. Summary-line vs sentinel disagreement, or a recorded failure in the summary — R45-1;
    both must be UNIQUELY-IDENTIFIED, line-anchored records (a narrated prefix such as
    "Expected result:" or an "INVALID_"-prefixed sentinel no longer matches) — R46-2;
@@ -215,6 +231,11 @@ the unfixed code and passes on the fixed code, on real Blender. This list is the
    **Every optional evidence container (report_meta, provenance, cache evidence,
    envelope schema) is ABSENT or SUPPLIED; a supplied null or wrong-typed container is
    rejected as malformed (never crashed on, never read as absent) — R49-3.**
+   **Every report and evidence container has a CLOSED key set taken from the production
+   schema — report top level, each report check, the evidence envelope (supplied raw by
+   the acceptance), provenance, each meta entry — so a single schema-foreign key
+   ("certified": true, a per-check "error", an envelope "tampered") is rejected, never
+   ignored — R51-1.**
 9. Findings match (exact, type/null-preserving; schema/shape; container type) — R24–R26,
    R42-1, R43-1, R44-4.
 10. Evidence/meta id-key canonicality and exact registry key-set — R42-2, R43-2.
