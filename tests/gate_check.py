@@ -1002,6 +1002,50 @@ _FINDING_SEVERITY = {"FAIL": 4, "WARNING": 3, "UNKNOWN": 2, _NA_DISPLAY: 1,
                      "PASS": 0}
 
 
+def _typed_equal(a, b):
+    """R52-1: deep, TYPE-EXACT equality for evidence values: ``1``/``True``/``1.0``/
+    ``"1"`` all differ, dict keys are matched by (type, value) so an int key never
+    aliases its string or bool twin, float signs are compared (``0.0`` vs ``-0.0``),
+    and the ABSENT sentinel equals only itself."""
+    if a is _UNSET or b is _UNSET:
+        return a is b
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        ka = {(type(k), k): k for k in a}
+        kb = {(type(k), k): k for k in b}
+        return (set(ka) == set(kb)
+                and all(_typed_equal(a[ka[t]], b[kb[t]]) for t in ka))
+    if isinstance(a, list):
+        return len(a) == len(b) and all(_typed_equal(x, y) for x, y in zip(a, b))
+    if isinstance(a, float):
+        return repr(a) == repr(b)
+    return a == b
+
+
+def valid_cli_scan_envelope(returncode, text, envelope, expected_ids, **kw):
+    """R52-1: certify a CLI scan from ONE authoritative evidence source — the RAW
+    envelope the child wrote ({invoked, findings, meta, provenance, cache, schema}).
+    Every evidence argument of ``valid_cli_scan`` is taken from that single envelope
+    (an absent field reaches the gate as ABSENT, a non-object envelope yields no
+    fields) and the envelope itself is supplied, so completeness and consistency are
+    enforced by the same gate. The evidence arguments may NOT also be passed here."""
+    clash = sorted(set(kw) & {"invoked_ids", "returned_findings", "report_meta",
+                              "provenance", "cache_evidence", "evidence_schema",
+                              "evidence_envelope"})
+    if clash:
+        raise TypeError("valid_cli_scan_envelope takes its evidence ONLY from the "
+                        "envelope; do not also pass %s (R52-1)" % clash)
+    env = envelope if isinstance(envelope, dict) else {}
+    return valid_cli_scan(returncode, text, env.get("invoked", _UNSET),
+                          env.get("findings", _UNSET), expected_ids,
+                          report_meta=env.get("meta", _UNSET),
+                          provenance=env.get("provenance", _UNSET),
+                          cache_evidence=env.get("cache", _UNSET),
+                          evidence_schema=env.get("schema", _UNSET),
+                          evidence_envelope=envelope, **kw)
+
+
 def _derived_status(rows):
     """The per-check status the engine assigns from a check's findings: the worst
     finding status by severity, or NOT APPLICABLE when it returned none (mirrors
@@ -1138,6 +1182,11 @@ def valid_cli_scan(returncode, text, invoked_ids, returned_findings, expected_id
     process that wrote ``text`` (a recorder wrapped around each registered check
     function before the child ran the CLI), so this proves what happened in the
     certified scan, not a parallel one."""
+    # R52-1: the evidence arguments EXACTLY as the caller supplied them (before any
+    # container classification rebinds them), for the envelope consistency check.
+    _supplied = {"invoked": invoked_ids, "findings": returned_findings,
+                 "meta": report_meta, "provenance": provenance,
+                 "cache": cache_evidence, "schema": evidence_schema}
     v = valid_cli_report(returncode, text, allowed_codes=allowed_codes,
                          child_stderr=child_stderr, declared_code=declared_code,
                          required_ids=required_ids)
@@ -1198,6 +1247,26 @@ def valid_cli_scan(returncode, text, invoked_ids, returned_findings, expected_id
         if _env_extra:
             reasons.append("evidence envelope carries key(s) %s outside the recorder "
                            "schema %s (R51-1)" % (_env_extra, sorted(_ENVELOPE_KEYS)))
+        # R52-1: a SUPPLIED envelope is the ONE authoritative evidence record, so it
+        # must be COMPLETE (all six recorder fields) and every evidence argument the
+        # caller passed separately must be TYPE-EXACTLY the envelope's own field — an
+        # omitted argument beside a present field, or a differing value (e.g. envelope
+        # schema false while evidence_schema=1), is an inconsistent evidence record.
+        # R51-1 checked only for EXTRA keys, so an envelope of {} or one whose fields
+        # disagreed with the arguments actually used was accepted.
+        _env_missing = sorted(k for k in _ENVELOPE_KEYS if k not in _env)
+        if _env_missing:
+            reasons.append("evidence envelope is INCOMPLETE: missing recorder field(s) "
+                           "%s; a supplied envelope must carry all of %s (R52-1)"
+                           % (_env_missing, sorted(_ENVELOPE_KEYS)))
+        _env_disagree = sorted(
+            k for k in _ENVELOPE_KEYS
+            if k in _env and not _typed_equal(_env[k], _supplied[k]))
+        if _env_disagree:
+            reasons.append("evidence envelope field(s) %s disagree with the evidence "
+                           "arguments the gate was given (omitted or a different, "
+                           "type-exact value); the envelope is the one authoritative "
+                           "evidence record (R52-1)" % (_env_disagree,))
     if _pv_state == "ok":
         _pv_extra = sorted(map(str, (k for k in provenance
                                      if k not in _PROVENANCE_KEYS)))

@@ -1985,6 +1985,80 @@ restored. No merge, publication, or spending.
 
 
 ================================================================================
+ROUND 52 — THE EVIDENCE ENVELOPE IS COMPLETE, CONSISTENT AND THE ONE AUTHORITATIVE SOURCE
+================================================================================
+
+Independent source review of frozen candidate dd707e5 (R51) = FAIL, one correction
+required; the R51 foreign-key and Unicode-prefix corrections were judged implemented as
+claimed. Closure stays 0/2 and restarts on the R52 candidate. Reviewer, not approver.
+No merge, publication, or spending.
+
+R52-1 — valid_cli_scan validated a supplied ``evidence_envelope`` for EXTRA keys only.
+  It neither required the six recorder fields nor compared them with the evidence
+  arguments the gate actually used, so the shared validator did not establish envelope
+  integrity. REPRO (dd707e5, genuine 5.2.3 pair, every other argument honest and
+  unchanged): evidence_envelope={} -> certified; envelope schema=false beside
+  evidence_schema=1 -> certified; envelope invocations short by one -> certified.
+  BUG-REPRODUCED. (The acceptance adapter extracted its arguments from that same
+  envelope, which masked it there, but the validator itself did not enforce it.)
+  FIX (tests/gate_check.py):
+  * a SUPPLIED envelope must be COMPLETE — all of invoked/findings/meta/provenance/
+    cache/schema present (missing -> R52-1) — and CONSISTENT: each separately supplied
+    evidence argument must be TYPE-EXACTLY the envelope's own field (_typed_equal: no
+    1/True/1.0/"1" collapse, (type,key)-matched dict keys, float sign compared, ABSENT
+    equals only ABSENT); an omitted argument beside a present field, or any differing
+    value, is rejected (R52-1). Closed key set (R51-1) unchanged.
+  * ONE authoritative source: new ``valid_cli_scan_envelope(rc, text, envelope,
+    expected_ids, **kw)`` takes EVERY evidence field from the raw envelope (absent field
+    -> ABSENT; non-object -> no fields) and supplies the envelope itself; it refuses
+    (TypeError) any evidence argument passed alongside. win_acceptance._certify now
+    calls it with the RAW envelope the child wrote — the adapter no longer extracts
+    fields separately.
+  Not changed: an OMITTED envelope remains a valid optional declaration for direct
+  validator callers (in-suite unit tests); the certification path (acceptance) always
+  supplies it through the single-source entry point.
+
+REGRESSIONS — in-suite +9 (gate_selfcheck 319 -> 328): six CONTROLLED negatives
+  through the new _ctl_env helper (registered with the AST call-site audit) that change
+  ONLY the envelope on a full-certification baseline — the reviewer's {} and
+  schema=false cases, a missing cache field, invocations short by one, a different
+  provenance file, a meta key retyped int 1 -> "1"; validator unit tests: the
+  single-source entry point accepts a complete consistent envelope in full mode, refuses
+  a second evidence argument, rejects a null envelope. The R51-1 envelope unit tests
+  were moved onto the same full-mode, argument-consistent baseline (their old positive
+  control used a placeholder envelope that R52-1 now correctly rejects).
+  win_acceptance +3 (130 -> 133) on the REAL installed build: through the single-source
+  adapter, an envelope missing its cache field and an emptied envelope are each REJECTED
+  (controlled); at the shared validator, the honest envelope certifies while {} /
+  schema=false / invocations-short envelopes beside unchanged arguments are rejected.
+  DISCRIMINATION: with the completeness + consistency checks neutralized, exactly the
+  6 new controlled in-suite negatives and all 3 new acceptance checks FAIL (suite
+  1067/6, acceptance 130/3); with the fix all pass.
+
+COUNTS: gate_selfcheck 319 -> 328; suite 1064 -> 1073; win_acceptance 130 -> 133.
+
+VERIFICATION: local Blender 5.2.3 — headless suite 1073/0 (SUITE_DONE ok=yes), gate
+PASS; isolated build+install+acceptance 133/133, gate PASS; audit_declarations rc 0
+(NON-STRUCTURED=[] in both layers). Four-version Windows CI: run 48352347587, headSha
+32360de on the TEMPORARY branch r52-ci (code tree byte-identical to this candidate;
+differs only by its own push trigger and these CI-evidence doc lines; deleted after the
+run). All four jobs success; downloaded artifacts CONTENT-verified, not job status:
+4x SUITE_DONE version=<4.2.9|4.5.9|5.0.1|5.2.3> passed=1073 failed=0 total=1073
+expected=1073 consistent=yes ok=yes with the matching "Blender <ver> | 1073 passed, 0
+failed, 1073 total" summary; per version 9/9 R52 and 17/17 R51 checks PASS, 0 FAIL
+lines, 0 tracebacks; ACCEPT_DONE version=5.2.3 passed=133 failed=0 total=133
+expected=133 ok=yes, 3/3 R52 and 6/6 R51 checks PASS (the shared-validator check:
+honest envelope accepted, {} / schema=false / invocations-short each rejected), 0 FAIL,
+0 tracebacks; real-batch marker exactly once; install FINISHED; every log re-gated
+locally with this candidate's gate_check.py = GATE PASS. Artifact digests (GitHub):
+4.2.9 sha256:5dfe91dc5de5c26661e5ed07326fcb6d1fe698d8dbeec638166e413617abfec1; 4.5.9
+sha256:42cf1b5522092b0d92236422f7cb28f18b1ef3c56f3510362f6718fb5ef2b733; 5.0.1
+sha256:c01eabd5f0f4387da80f79570e9532eb52adf3c553cce68a0f484d9dd1e97111; 5.2.3
+sha256:318a7d1b8672dc28c2f23c74d510fb02782e478b4c52b190fd39e702fe61c881. Independent
+review required (closure 0/2 on this candidate). No merge, publication, or spending.
+
+
+================================================================================
 ROUND 51 — CLOSED SCHEMA KEY SETS (REPORT + EVIDENCE); INVISIBLE/UNICODE-SPACE RECORD OPENERS
 ================================================================================
 

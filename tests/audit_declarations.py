@@ -26,7 +26,8 @@ import sys
 
 HELPERS = {"_ctl": 2, "_ctl_cache": 1, "_ctl_report": 3, "_ctl_report_outcome": 2,
            "_ctl_diff_outcome": 2, "_report_cache_or_find_tamper": 3,
-           "_report_cache_block_tamper": 2, "_cache_contra_tamper": 2, "_ctl_core": 2}
+           "_report_cache_block_tamper": 2, "_cache_contra_tamper": 2, "_ctl_core": 2,
+           "_ctl_env": 2}
 STRUCTURED_CALLS = {"Mutation", "_cl", "_clr", "_cle", "_rcl", "_ccl", "expand"}
 # The deliberate R49-2 refusal tests pass this exact string set and expect TypeError.
 REFUSAL_PROBE = "{'report.overall'}"

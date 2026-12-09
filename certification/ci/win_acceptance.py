@@ -171,7 +171,11 @@ results = []  # (name, ok, detail)
 # each REJECTED for R51-1 through the controlled helper (five); (R51-2) a ZWSP/NBSP-
 # prefixed contradictory ACCEPT_DONE beside the genuine record is REJECTED as malformed
 # while the genuine record alone is accepted (one) -> 130.
-EXPECTED_ACCEPT_CHECKS = 130
+# R52 adds THREE checks — (R52-1) through the single-source adapter an envelope
+# missing its cache field and an emptied envelope are each REJECTED (controlled, two);
+# at the shared validator, honest envelope accepted while {} / schema=false /
+# invocations-short envelopes beside unchanged arguments are rejected (one) -> 133.
+EXPECTED_ACCEPT_CHECKS = 133
 
 # R22-1: the saved cloth fixture structurally guarantees these registered checks
 # EXECUTE (reach a non-N/A verdict), so a scan that ran fewer (e.g. engine.run_all
@@ -587,18 +591,17 @@ def main():
     # really ran and the intended fixture), and the evidence-envelope schema
     # (R47-6). R22..R28 / R47-6.
     def _certify(rc, decl, raw, out, inv, required_ids=None):
-        ids_, finds_, meta_, prov_, cache_, schema_ = _evidence(inv)
-        return gate_check.valid_cli_scan(
-            rc, raw, ids_, finds_, registry_ids, child_stderr=out,
+        # R52-1: ONE authoritative evidence source. The RAW envelope the child wrote
+        # (None if unreadable) is handed to the gate's single-source entry point,
+        # which takes every evidence field from it AND validates the envelope itself
+        # (closed key set R51-1, completeness + consistency R52-1) — the adapter no
+        # longer extracts fields separately, so they cannot diverge from the envelope.
+        return gate_check.valid_cli_scan_envelope(
+            rc, raw, inv, registry_ids, child_stderr=out,
             declared_code=decl, allowed_codes=(0, 1, 2), required_ids=required_ids,
-            report_meta=meta_, require_meta=True, provenance=prov_,
-            expected_blender=EXP_BLENDER, expected_file=blend,
+            require_meta=True, expected_blender=EXP_BLENDER, expected_file=blend,
             require_provenance=True, require_cache_verified=True,
-            cache_evidence=cache_, evidence_schema=schema_,
-            require_evidence_schema=True,
-            # R51-1: the RAW envelope as the child wrote it (None if unreadable), so
-            # the gate can reject a schema-foreign envelope key.
-            evidence_envelope=inv)
+            require_evidence_schema=True)
 
     rc_ok, decl_ok, raw_ok, out_ok, inv_ok = cli_json_child(instrumented_expr(),
                                                             open_blend=blend)
@@ -1892,6 +1895,54 @@ def main():
           "record is REJECTED (malformed), the genuine record alone is ACCEPTED",
           _r51_hon.ok and len(_r51_rej) == 2,
           "honest=%s rejected_prefixes=%r" % (_r51_hon.ok, _r51_rej))
+
+    # ===================== R52 on the REAL INSTALLED build =====================
+    # R52-1: the envelope is the ONE authoritative evidence record. Through the
+    # single-source adapter (_certify -> valid_cli_scan_envelope), an envelope missing a
+    # recorder field, or emptied entirely, is REJECTED as incomplete. Controlled.
+    _hon_env_cache = json.loads(json.dumps(inv_ok["cache"]))
+    _ctl_report(
+        "CLI child whose evidence envelope is MISSING its cache field is REJECTED for "
+        "R52-1 (incomplete envelope)",
+        lambda st: st["inv"].pop("cache"),
+        lambda st: st["inv"].__setitem__("cache", json.loads(json.dumps(_hon_env_cache))),
+        Mutation({P("inv", "cache"): GONE}), "R52-1")
+    _hon_env_all = json.loads(json.dumps(inv_ok))
+
+    def _r52_empty(st):
+        for _k in list(st["inv"]):
+            st["inv"].pop(_k)
+
+    def _r52_refill(st):
+        st["inv"].update(json.loads(json.dumps(_hon_env_all)))
+    _ctl_report(
+        "CLI child whose evidence envelope is EMPTIED ({}) is REJECTED for R52-1",
+        _r52_empty, _r52_refill,
+        Mutation({P("inv", _k): GONE for _k in _hon_env_all}), "R52-1")
+    # R52-1 at the SHARED validator, on THIS build's genuine pair: every evidence
+    # argument stays the honest one and ONLY evidence_envelope changes — {} / schema
+    # false beside evidence_schema=1 / invocations short by one — each REJECTED for
+    # R52-1, while the honest envelope certifies.
+    def _r52_direct(env):
+        _e = json.loads(json.dumps(inv_ok))
+        return gate_check.valid_cli_scan(
+            rc_ok, raw_ok, _e["invoked"], _e["findings"], registry_ids,
+            child_stderr=out_ok, declared_code=decl_ok, allowed_codes=(0, 1, 2),
+            required_ids=CLOTH_REQUIRED_IDS, report_meta=_e["meta"], require_meta=True,
+            provenance=_e["provenance"], expected_blender=EXP_BLENDER,
+            expected_file=blend, require_provenance=True, require_cache_verified=True,
+            cache_evidence=_e["cache"], evidence_schema=_e["schema"],
+            require_evidence_schema=True, evidence_envelope=env)
+    _r52_hon_v = _r52_direct(json.loads(json.dumps(inv_ok)))
+    _r52_cases = {"{}": {},
+                  "schema=false": dict(json.loads(json.dumps(inv_ok)), schema=False),
+                  "invoked short": dict(json.loads(json.dumps(inv_ok)),
+                                        invoked=list(inv_ok["invoked"])[:-1])}
+    _r52_res = {_n: _rej_ok(_r52_direct(_e), "R52-1") for _n, _e in _r52_cases.items()}
+    check("R52-1: shared validator, genuine pair — honest envelope ACCEPTED; envelope "
+          "{} / schema=false / invocations short (all other arguments unchanged) each "
+          "REJECTED for R52-1", _r52_hon_v.ok and all(_r52_res.values()),
+          "honest=%s rejected=%r" % (_r52_hon_v.ok, _r52_res))
 
     # R31-1 repro on the REAL INSTALLED build: the cache_inspect size helpers must
     # propagate a per-file measurement failure as unknown (None), never a silently

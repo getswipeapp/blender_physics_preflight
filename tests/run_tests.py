@@ -7581,21 +7581,120 @@ def gate_selfcheck_tests():
              Mutation({P("meta", K(1), "display_alt"): 123}))):
         res.append(("gate_check R51-1: %s (schema-foreign) is REJECTED for R51-1 (controlled)" % _lab,
                     _ctl(_mut, _rev, _decl, "R51-1"), "rejected", "rejected"))
-    # R51-1 (validator unit tests): the optional evidence ENVELOPE declaration. Exactly
-    # the recorder's six fields is accepted; an extra key, an explicit null and a
-    # non-object are each REJECTED for R51-1.
-    _r51_env = {"invoked": [], "findings": {}, "meta": {}, "provenance": {},
-                "cache": {}, "schema": 1}
+    # Shared FULL-certification baseline for the envelope tests (R51-1 / R52-1): an
+    # honest report (blender/file/cache included) and the recorder envelope that
+    # matches it exactly. ``_env_scan(state)`` passes EVERY evidence argument from
+    # state["args"] and the envelope from state["env"], so a test can change ONE of
+    # them while the other stays honest.
+    def _env_state():
+        r, e, m = _rep_full({1, 7, 8})
+        r["blender"], r["file"] = EXP_BL, good_file
+        r["cache_disk_usage"] = dict(_CACHE_OK)
+        args = {"invoked": list(full27), "findings": dict(e), "meta": dict(m),
+                "provenance": {"blender": EXP_BL, "file": good_file},
+                "cache": dict(_CACHE_OK), "schema": 1}
+        return {"report": r, "args": args, "env": _copy.deepcopy(args)}
 
-    def _r51_scan(env):
-        return gc.valid_cli_scan(2, _json.dumps(_r49r), full27, _r49e, full27,
-                                 allowed_codes=(0, 1, 2), evidence_envelope=env)
+    def _env_scan(s):
+        a = s["args"]
+        return gc.valid_cli_scan(
+            2, _json.dumps(s["report"]), a["invoked"], a["findings"], full27,
+            allowed_codes=(0, 1, 2), report_meta=a["meta"], require_meta=True,
+            provenance=a["provenance"], expected_blender=EXP_BL,
+            expected_file=good_file, require_provenance=True,
+            require_cache_verified=True, cache_evidence=a["cache"],
+            evidence_schema=a["schema"], require_evidence_schema=True,
+            evidence_envelope=s["env"])
+
+    _ENV_KW = dict(allowed_codes=(0, 1, 2), require_meta=True, expected_blender=EXP_BL,
+                   expected_file=good_file, require_provenance=True,
+                   require_cache_verified=True, require_evidence_schema=True)
+
+    # R51-1 (validator unit tests): the optional evidence ENVELOPE declaration. The
+    # recorder's six fields (matching the evidence arguments) are accepted; an extra
+    # key, an explicit null and a non-object are each REJECTED for R51-1.
+    _r51_s = _env_state()
     res.append(("gate_check R51-1: an evidence envelope with EXACTLY the recorder's six keys is ACCEPTED",
-                _r51_scan(dict(_r51_env)).ok is True, "accepted", "accepted"))
-    for _env, _why in ((dict(_r51_env, tampered=True), "an extra key tampered=true"),
+                _env_scan(_r51_s).ok is True, "accepted", "accepted"))
+    for _env, _why in ((dict(_r51_s["args"], tampered=True), "an extra key tampered=true"),
                        (None, "an explicit null"), ([], "a JSON array")):
+        _r51_x = _env_state()
+        _r51_x["env"] = _env
         res.append(("gate_check R51-1: an evidence envelope that is %s is REJECTED" % _why,
-                    _rej(_r51_scan(_env), "R51-1"), "rejected", "rejected"))
+                    _rej(_env_scan(_r51_x), "R51-1"), "rejected", "rejected"))
+
+    # ======================== R52 regressions ============================
+    # R52-1: a SUPPLIED evidence envelope must be COMPLETE and CONSISTENT with the
+    # evidence arguments the gate was given — R51-1 checked extra keys only, so an
+    # envelope of {} or one whose schema/invocations/provenance/meta disagreed with the
+    # separately supplied evidence still certified. Controlled like _ctl (baseline
+    # certifies; structured value-carrying declaration verified; rejected for the
+    # declared rule; exact reversion re-certifies), mutating ONLY the envelope — every
+    # other validator argument unchanged.
+    def _ctl_env(mutate, revert, decl, *subs):
+        st = _env_state()
+        _before = _copy.deepcopy(st)
+        base_ok = _env_scan(st).ok
+        mutate(st)
+        single_cause, _d = md.verify(_before, st, decl)
+        rejected = _rej(_env_scan(st), *subs)
+        revert(st)
+        reverts = _env_scan(st).ok and _diff_paths(_before, st) == set()
+        return bool(base_ok and single_cause and rejected and reverts)
+
+    _r52_keys = ("invoked", "findings", "meta", "provenance", "cache", "schema")
+
+    def _r52_restore(st):
+        st["env"] = _env_state()["env"]
+
+    res.append(("gate_check R52-1: the reviewer's case — the envelope replaced by {} (all other arguments unchanged) is REJECTED (controlled)",
+                _ctl_env(lambda st: st.__setitem__("env", {}), _r52_restore,
+                         Mutation({P("env", k): GONE for k in _r52_keys}), "R52-1"),
+                "rejected", "rejected"))
+    res.append(("gate_check R52-1: the reviewer's case — envelope schema=false beside evidence_schema=1 is REJECTED (controlled)",
+                _ctl_env(lambda st: st["env"].__setitem__("schema", False), _r52_restore,
+                         Mutation({P("env", "schema"): False}), "R52-1"),
+                "rejected", "rejected"))
+    res.append(("gate_check R52-1: an envelope missing ONE recorder field (cache) is REJECTED as incomplete (controlled)",
+                _ctl_env(lambda st: st["env"].pop("cache"), _r52_restore,
+                         Mutation({P("env", "cache"): GONE}), "R52-1"),
+                "rejected", "rejected"))
+    res.append(("gate_check R52-1: envelope invocations that drop the last id (arguments unchanged) are REJECTED (controlled)",
+                _ctl_env(lambda st: st["env"]["invoked"].pop(), _r52_restore,
+                         Mutation({P("env", "invoked", LEN): len(full27) - 1,
+                                   P("env", "invoked", I(len(full27) - 1)): GONE}),
+                         "R52-1"),
+                "rejected", "rejected"))
+    res.append(("gate_check R52-1: envelope provenance naming a different file is REJECTED (controlled)",
+                _ctl_env(lambda st: st["env"]["provenance"].__setitem__("file", evil_file),
+                         _r52_restore,
+                         Mutation({P("env", "provenance", "file"): evil_file}), "R52-1"),
+                "rejected", "rejected"))
+    _r52_m1 = _env_state()["env"]["meta"][1]
+    res.append(("gate_check R52-1: an envelope meta key retyped int 1 -> string '1' is REJECTED (type-exact keys, controlled)",
+                _ctl_env(lambda st: st["env"]["meta"].__setitem__("1", st["env"]["meta"].pop(1)),
+                         _r52_restore,
+                         Mutation({P("env", "meta", K(1)): GONE,
+                                   P("env", "meta", K("1")): _r52_m1}), "R52-1"),
+                "rejected", "rejected"))
+    # Validator unit tests for the single-source entry point.
+    _r52_s = _env_state()
+    res.append(("gate_check R52-1: valid_cli_scan_envelope takes every evidence field from ONE envelope — a complete consistent envelope is ACCEPTED (full certification mode)",
+                gc.valid_cli_scan_envelope(2, _json.dumps(_r52_s["report"]), _r52_s["env"],
+                                           full27, **_ENV_KW).ok is True,
+                "accepted", "accepted"))
+    try:
+        gc.valid_cli_scan_envelope(2, _json.dumps(_r52_s["report"]), _r52_s["env"],
+                                   full27, evidence_schema=1, **_ENV_KW)
+        _r52_te = "accepted"
+    except TypeError:
+        _r52_te = "refused"
+    res.append(("gate_check R52-1: valid_cli_scan_envelope REFUSES a second, separately passed evidence argument",
+                _r52_te == "refused", "refused", _r52_te))
+    res.append(("gate_check R52-1: valid_cli_scan_envelope with a null envelope is REJECTED (malformed, no evidence)",
+                _rej(gc.valid_cli_scan_envelope(2, _json.dumps(_r52_s["report"]), None,
+                                                full27, **_ENV_KW), "R51-1"),
+                "rejected", "rejected"))
     return res
 
 
@@ -7636,7 +7735,7 @@ EXPECTED_GROUP_COUNTS = {
     "hash_edge2_tests": 30,
     "hash_fluid_tests": 93,
     "hash_gn_tests": 75,
-    "gate_selfcheck_tests": 319,
+    "gate_selfcheck_tests": 328,
     "couldnt_verify_tests": 7,
 }  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 1047
 
