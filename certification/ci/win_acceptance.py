@@ -29,6 +29,9 @@ REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 if os.path.join(REPO, "tests") not in sys.path:
     sys.path.insert(0, os.path.join(REPO, "tests"))
 import gate_check
+# R53-2: the acceptance's stdout IS a certification log — explicit UTF-8, independent
+# of the OS locale (the gate reads it as strict UTF-8).
+gate_check.utf8_stdio()
 import mutation_decl as md  # R49-2: shared structured declarations
 from mutation_decl import P, K, I, LEN, GONE, Mutation  # noqa: E402
 
@@ -175,7 +178,11 @@ results = []  # (name, ok, detail)
 # missing its cache field and an emptied envelope are each REJECTED (controlled, two);
 # at the shared validator, honest envelope accepted while {} / schema=false /
 # invocations-short envelopes beside unchanged arguments are rejected (one) -> 133.
-EXPECTED_ACCEPT_CHECKS = 133
+# R53 adds THREE checks — (R53-1) the REAL gate CLI under a non-UTF-8 locale accepts an
+# honest acceptance log and rejects U+2028/NBSP/ZWSP-hidden contradictory ACCEPT_DONE
+# records (one) and an invalid-UTF-8 log (one); (R53-2) a Blender CLI child's stdout
+# is UTF-8 and is decoded strictly (one) -> 136.
+EXPECTED_ACCEPT_CHECKS = 136
 
 # R22-1: the saved cloth fixture structurally guarantees these registered checks
 # EXECUTE (reach a non-N/A verdict), so a scan that ran fewer (e.g. engine.run_all
@@ -276,7 +283,8 @@ def main():
     check("Save Baseline created the external sidecar", os.path.isfile(bpath), bpath)
     check("Save Baseline left the .blend byte-identical", before == after)
     try:
-        bdata = json.load(open(bpath))
+        with open(bpath, encoding="utf-8") as _bfh:   # R53-2: explicit UTF-8
+            bdata = json.load(_bfh)
         check("baseline JSON valid + schema recorded",
               bdata.get("kind") == "baseline" and "schema" in bdata, bdata.get("schema"))
     except Exception as e:
@@ -352,10 +360,19 @@ def main():
 
     # --- CLI exit codes via a REAL child process (Windows) ------------------
     binp = bpy.app.binary_path
+    # R53-2: every CLI child emits its stdio as explicit UTF-8, and the parent decodes
+    # the captured stdout/stderr as STRICT UTF-8 (text=True alone decoded with the OS
+    # locale codec). Invalid UTF-8 from a child raises — a crash, which fails closed.
+    _CHILD_UTF8 = ("import sys as _s8\n"
+                   "for _f8 in (_s8.stdout, _s8.stderr):\n"
+                   "    _f8.reconfigure(encoding='utf-8', errors='backslashreplace') "
+                   "if hasattr(_f8, 'reconfigure') else None\n")
+
     def cli_exit(args):
-        expr = ("import bl_ext.user_default.failsafe.cli as c; c.main()")
+        expr = _CHILD_UTF8 + "import bl_ext.user_default.failsafe.cli as c; c.main()"
         p = subprocess.run([binp, "-b", "--python-expr", expr, "--"] + args,
-                           capture_output=True, text=True, timeout=180)
+                           capture_output=True, encoding="utf-8", errors="strict",
+                           timeout=180)
         return p.returncode
     check("CLI --help -> exit 3 (Windows)", cli_exit(["--help"]) == 3)
     check("CLI bad arg -> exit 3 (Windows)", cli_exit(["--nope"]) == 3)
@@ -402,12 +419,13 @@ def main():
         cmd = [binp, "-b"]
         if open_blend:
             cmd.append(open_blend)  # Blender opens it before --python-expr runs
-        cmd += ["--python-expr", body_expr % jp]
+        cmd += ["--python-expr", _CHILD_UTF8 + body_expr % jp]   # R53-2
         # R21-1: capture subprocess.run's REAL result. The parent used to discard
         # it and trust only the child-written sidecar, so a child that wrote code=0
         # and then crashed (leaving a traceback on stderr, Blender still exiting 0)
         # was accepted. Return the real returncode and combined stdout+stderr too.
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+        p = subprocess.run(cmd, capture_output=True, encoding="utf-8",
+                           errors="strict", timeout=180)   # R53-2: strict UTF-8
         raw = ""
         if os.path.isfile(jp):
             with open(jp, encoding="utf-8") as fh:
@@ -510,7 +528,7 @@ def main():
             "open(jp + '.inv', 'w', encoding='utf-8').write("
             "json.dumps({'invoked': _inv, 'findings': _ret, 'meta': _meta, "
             "'provenance': _prov, 'cache': _cache_ev, 'schema': 1}))\n"
-            "open(jp + '.code', 'w').write(str(code))\n"
+            "open(jp + '.code', 'w', encoding='utf-8').write(str(code))\n"
             "sys.exit(code)\n")
 
     # A child run_all that INVOKES only {1,7,8,26}: the report still lists 27
@@ -1939,6 +1957,50 @@ def main():
                   "invoked short": dict(json.loads(json.dumps(inv_ok)),
                                         invoked=list(inv_ok["invoked"])[:-1])}
     _r52_res = {_n: _rej_ok(_r52_direct(_e), "R52-1") for _n, _e in _r52_cases.items()}
+    # ===================== R53 on the REAL INSTALLED build =====================
+    # R53-1/2: the gate CLI reads the log as STRICT UTF-8 regardless of the machine
+    # locale. Run the REAL CLI under a non-UTF-8 locale (cp1252 on the Windows runner,
+    # forced ISO-8859-1 elsewhere; tests/locale_cli.py) on an acceptance-form log.
+    import locale_cli as _lc
+    _r53_acc = ("progress — acceptance narration\n"
+                "Windows functional acceptance: 124 passed, 0 failed, 124 total\n"
+                "ACCEPT_DONE version=5.2.3 passed=124 failed=0 total=124 "
+                "expected=124 consistent=yes ok=yes\n")
+    _r53_bad = ("ACCEPT_DONE version=5.2.3 passed=123 failed=1 total=124 "
+                "expected=124 consistent=yes ok=no\n")
+    _r53_args = ["--exit-code", "0", "--sentinel", "ACCEPT_DONE", "--min-total", "25",
+                 "--version", "5.2.3"]
+    _r53_enc = _lc.child_locale_encoding()
+    _r53_hon = _lc.run_gate(_r53_acc.encode("utf-8"), *_r53_args)
+    _r53_hidden = {_n: _lc.run_gate((_r53_acc + _p + _r53_bad).encode("utf-8"),
+                                    *_r53_args)[0]
+                   for _n, _p in (("U+2028", "x "), ("NBSP", " "),
+                                  ("ZWSP", "​"))}
+    check("R53-1: gate CLI under a non-UTF-8 locale (%s) — honest acceptance log "
+          "ACCEPTED; U+2028/NBSP/ZWSP-hidden contradictory ACCEPT_DONE each REJECTED"
+          % _r53_enc,
+          _lc.locale_is_non_utf8() and _r53_hon[0] == 0
+          and all(_rc == 1 for _rc in _r53_hidden.values()),
+          "enc=%s honest=%s hidden=%r" % (_r53_enc, _r53_hon, _r53_hidden))
+    _r53_inv = _lc.run_gate(_r53_acc.encode("utf-8").replace(b"narration",
+                                                             b"narr\xe9tion"),
+                            *_r53_args)
+    check("R53-1: gate CLI REJECTS an acceptance log with an invalid UTF-8 byte "
+          "(never replaced)", _r53_inv[0] == 1 and "R53-1" in _r53_inv[1],
+          "rc=%s %s" % (_r53_inv[0], _r53_inv[1][:110]))
+    # R53-2: a REAL Blender CLI child emits UTF-8 (the _CHILD_UTF8 prefix) and the
+    # parent decodes it STRICTLY: a non-ASCII marker printed by the child round-trips.
+    _r53_child = subprocess.run(
+        [binp, "-b", "--python-expr",
+         _CHILD_UTF8 + "print('R53_CHILD_UTF8 \\u2014\\u00e9\\u200b END')"],
+        capture_output=True, encoding="utf-8", errors="strict", timeout=180)
+    check("R53-2: a Blender CLI child's stdout is UTF-8 and is decoded strictly "
+          "(non-ASCII marker round-trips)",
+          "R53_CHILD_UTF8 —é​ END" in (_r53_child.stdout or ""),
+          "rc=%s found=%s" % (_r53_child.returncode,
+                              "R53_CHILD_UTF8 —é​ END"
+                              in (_r53_child.stdout or "")))
+
     check("R52-1: shared validator, genuine pair — honest envelope ACCEPTED; envelope "
           "{} / schema=false / invocations short (all other arguments unchanged) each "
           "REJECTED for R52-1", _r52_hon_v.ok and all(_r52_res.values()),
@@ -2204,7 +2266,7 @@ def main():
     crash_expr = ("import sys; import bl_ext.user_default.failsafe.cli as c; "
                   "jp = r'%s'; code, out = c.run(['--json']); "
                   "open(jp, 'w', encoding='utf-8').write(out); "
-                  "open(jp + '.code', 'w').write('0'); "
+                  "open(jp + '.code', 'w', encoding='utf-8').write('0'); "
                   "raise RuntimeError('boom AFTER writing a valid report + code=0')")
     rc_cr, decl_cr, raw_cr, out_cr, _ = cli_json_child(crash_expr, open_blend=blend)
     v_cr = gate_check.valid_cli_report(rc_cr, raw_cr, child_stderr=out_cr,
@@ -2226,7 +2288,7 @@ def main():
                   "import bl_ext.user_default.failsafe.cli as c; "
                   "jp = r'%s'; code, out = c.run(['--json']); "
                   "open(jp, 'w', encoding='utf-8').write(out); "
-                  "open(jp + '.code', 'w').write(str(code)); "
+                  "open(jp + '.code', 'w', encoding='utf-8').write(str(code)); "
                   "sys.exit(code)")
     rc_em, decl_em, raw_em, out_em, _ = cli_json_child(empty_expr, open_blend=blend)
     v_em = gate_check.valid_cli_report(rc_em, raw_em, child_stderr=out_em,
@@ -2249,7 +2311,7 @@ def main():
                     "import bl_ext.user_default.failsafe.cli as c; "
                     "jp = r'%s'; code, out = c.run(['--json']); "
                     "open(jp, 'w', encoding='utf-8').write(out); "
-                    "open(jp + '.code', 'w').write(str(code)); "
+                    "open(jp + '.code', 'w', encoding='utf-8').write(str(code)); "
                     "sys.exit(code)")
     rc_pt, decl_pt, raw_pt, out_pt, _ = cli_json_child(partial_expr, open_blend=blend)
     v_pt = gate_check.valid_cli_report(rc_pt, raw_pt, child_stderr=out_pt,
@@ -2275,7 +2337,7 @@ def main():
                "import bl_ext.user_default.failsafe.cli as c; "
                "jp = r'%s'; code, out = c.run(['--json']); "
                "open(jp, 'w', encoding='utf-8').write(out); "
-               "open(jp + '.code', 'w').write(str(code)); "
+               "open(jp + '.code', 'w', encoding='utf-8').write(str(code)); "
                "sys.exit(code)")
     rc_ie, decl_ie, raw_ie, out_ie, _ = cli_json_child(ie_expr, open_blend=blend)
     v_ie = gate_check.valid_cli_report(rc_ie, raw_ie, child_stderr=out_ie,

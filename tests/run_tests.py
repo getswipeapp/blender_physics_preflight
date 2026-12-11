@@ -20,6 +20,11 @@ for p in (ROOT, HERE):
     if p not in sys.path:
         sys.path.insert(0, p)
 
+# R53-2: this suite's stdout IS the certification log — emit it as explicit UTF-8,
+# independent of the OS locale (the gate reads it as strict UTF-8).
+import gate_check as _gc_stdio  # noqa: E402
+_gc_stdio.utf8_stdio()
+
 import failsafe  # noqa: E402,F401
 from failsafe import engine  # noqa: E402
 from failsafe.engine import Status  # noqa: E402
@@ -7695,6 +7700,54 @@ def gate_selfcheck_tests():
                 _rej(gc.valid_cli_scan_envelope(2, _json.dumps(_r52_s["report"]), None,
                                                 full27, **_ENV_KW), "R51-1"),
                 "rejected", "rejected"))
+
+    # ======================== R53 regressions ============================
+    # R53-1/2: the gate CLI read logs in the LOCALE encoding with errors="replace". Under
+    # a non-UTF-8 locale (cp1252 / ISO-8859-1 — the Windows CI gate's Python) the UTF-8
+    # bytes of U+2028, NBSP and ZWSP decoded to mojibake, so a hidden contradictory
+    # SUITE_DONE certified (exit 0), and invalid bytes were silently replaced. These run
+    # the REAL CLI in a separate Python under a non-UTF-8 locale (tests/locale_cli.py).
+    import locale_cli as _lc
+    _R53_A = ["--exit-code", "0", "--min-total", "700", "--version", "5.2.3"]
+    _R53_H = ("note \u2014 honest narration with a non-ASCII dash\n" + _R49_H)
+    _R53_BAD = ("SUITE_DONE version=5.2.3 passed=953 failed=1 total=954 "
+                "expected=954 consistent=yes ok=no\n")
+    _R53_M = "REAL BATCH PROOF: ALL CHECKS PASSED"
+    _R53_MA = ["--exit-code", "0", "--marker", _R53_M,
+               "--allow-suffix", " (real subprocesses)",
+               "--forbid", "REAL BATCH PROOF: FAILED"]
+
+    def _r53(log_bytes, args, want_rc, want_text):
+        rc, out = _lc.run_gate(log_bytes, *args)
+        return rc == want_rc and want_text in out, "rc=%s %s" % (rc, out.strip()[:120])
+
+    _r53_enc = _lc.child_locale_encoding()
+    res.append(("gate_check R53 precondition: the CLI regressions run under a NON-UTF-8 locale encoding (child reports %s)" % _r53_enc,
+                _lc.locale_is_non_utf8(), "non-utf8", _r53_enc))
+    for _lab, _b, _args, _rc, _txt in (
+            ("an honest UTF-8 suite log (with non-ASCII narration) is ACCEPTED",
+             _R53_H.encode("utf-8"), _R53_A, 0, "GATE PASS"),
+            ("an honest CRLF suite log is ACCEPTED",
+             _R53_H.replace("\n", "\r\n").encode("utf-8"), _R53_A, 0, "GATE PASS"),
+            ("a contradictory SUITE_DONE hidden after U+2028 is REJECTED",
+             (_R53_H + "progress\u2028" + _R53_BAD).encode("utf-8"), _R53_A, 1,
+             "GATE FAIL"),
+            ("an NBSP-prefixed contradictory SUITE_DONE is REJECTED",
+             (_R53_H + "\u00a0" + _R53_BAD).encode("utf-8"), _R53_A, 1, "GATE FAIL"),
+            ("a ZWSP-prefixed contradictory SUITE_DONE is REJECTED",
+             (_R53_H + "\u200b" + _R53_BAD).encode("utf-8"), _R53_A, 1, "GATE FAIL"),
+            ("an honest suite log with ONE invalid UTF-8 byte is REJECTED (never replaced)",
+             _R53_H.encode("utf-8").replace(b"honest", b"hon\xffest"), _R53_A, 1,
+             "R53-1"),
+            ("an honest marker log (with non-ASCII narration) is ACCEPTED",
+             ("progress \u2014 ok\n%s (real subprocesses)\n" % _R53_M).encode("utf-8"),
+             _R53_MA, 0, "GATE PASS"),
+            ("a marker log with an invalid UTF-8 byte is REJECTED (never replaced)",
+             ("progress ok\n%s (real subprocesses)\n" % _R53_M).encode("utf-8")
+             .replace(b"progress", b"progr\xe9ss"), _R53_MA, 1, "R53-1")):
+        _ok, _det = _r53(_b, _args, _rc, _txt)
+        res.append(("gate_check R53-1: CLI under a non-UTF-8 locale — %s" % _lab,
+                    _ok, "ok", _det))
     return res
 
 
@@ -7735,7 +7788,7 @@ EXPECTED_GROUP_COUNTS = {
     "hash_edge2_tests": 30,
     "hash_fluid_tests": 93,
     "hash_gn_tests": 75,
-    "gate_selfcheck_tests": 328,
+    "gate_selfcheck_tests": 337,
     "couldnt_verify_tests": 7,
 }  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 1047
 

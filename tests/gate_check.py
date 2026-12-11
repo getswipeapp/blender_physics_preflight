@@ -1896,8 +1896,48 @@ def valid_cli_scan(returncode, text, invoked_ids, returned_findings, expected_id
     return Verdict(len(reasons) == 0, reasons, info)
 
 
+def read_log_strict(path):
+    """R53-1: read a certification log as STRICT UTF-8, independent of the machine
+    locale. Returns ``(text, None)`` or ``(None, reason)``.
+
+    The CLI used ``open(path, "r", errors="replace")``: the LOCALE encoding (cp1252 /
+    ISO-8859-1 on many machines, including the Windows CI gate's Python) with
+    undecodable bytes silently replaced. Under such a locale the UTF-8 bytes of U+2028,
+    NBSP and ZWSP decode to mojibake ("â€¨", "Â\xa0", "â€‹"), so the R49-1 line-boundary
+    rule and the R51-2 opener prefix never saw them and a hidden contradictory record
+    certified. The log is now read as BYTES and decoded as UTF-8 with
+    ``errors="strict"``: invalid UTF-8 is REJECTED (never replaced or dropped), and no
+    newline translation happens here (``_classify_records`` splits on every Python line
+    boundary itself, CRLF included). A leading UTF-8 BOM is not stripped: it is a
+    format character, which the openers already skip."""
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read()
+    except OSError as e:
+        return None, "cannot read log %r: %s (R53-1)" % (path, e)
+    try:
+        return data.decode("utf-8", errors="strict"), None
+    except UnicodeDecodeError as e:
+        return None, ("log is not valid UTF-8 (byte %d: %r); a certification log must "
+                      "be strict UTF-8 — invalid bytes are rejected, never replaced or "
+                      "discarded (R53-1)" % (e.start, data[e.start:e.start + 4]))
+
+
+def utf8_stdio():
+    """R53-2: make THIS process's stdout/stderr explicit UTF-8, independent of the OS
+    locale. Every certification-log PRODUCER (the suite, the acceptance, the real-batch
+    proof, the acceptance's CLI children) and the gate CLI itself call it first, so a
+    log is UTF-8 by construction and the gate's own verdict (which quotes non-ASCII
+    record text) can never crash on a narrow locale codec. ``backslashreplace`` keeps
+    output valid UTF-8 even for an unencodable lone surrogate."""
+    for s in (sys.stdout, sys.stderr):
+        if hasattr(s, "reconfigure"):
+            s.reconfigure(encoding="utf-8", errors="backslashreplace")
+
+
 def _main(argv):
     import argparse
+    utf8_stdio()   # R53-2
     ap = argparse.ArgumentParser(description="Certification gate verdict.")
     ap.add_argument("logfile")
     ap.add_argument("--exit-code", type=int, default=None)
@@ -1917,8 +1957,12 @@ def _main(argv):
                     help="an explicitly-permitted genuine suffix after the marker on "
                          "its line (repeatable); marker mode only (R46-1)")
     a = ap.parse_args(argv)
-    with open(a.logfile, "r", errors="replace") as fh:
-        text = fh.read()
+    # R53-1: strict UTF-8, locale-independent (see read_log_strict). An unreadable or
+    # non-UTF-8 log fails closed in BOTH modes, before any record is classified.
+    text, why = read_log_strict(a.logfile)
+    if text is None:
+        print("GATE FAIL%s: %s" % (" (marker)" if a.marker is not None else "", why))
+        return 1
 
     if a.marker is not None:
         v = require_marker(text, a.marker, forbidden=a.forbid,

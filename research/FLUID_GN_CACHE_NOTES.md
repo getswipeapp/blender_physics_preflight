@@ -1985,6 +1985,96 @@ restored. No merge, publication, or spending.
 
 
 ================================================================================
+ROUND 53 — CERTIFICATION LOGS ARE STRICT UTF-8, INDEPENDENT OF THE MACHINE LOCALE
+================================================================================
+
+R52 candidate faa49cc received an independent source-review PASS (1 of 2). Before
+review #2 the builder re-checked an item first reported against f68387b and not
+addressed in R51/R52, reproduced it at faa49cc, and on the owner's instruction fixes it
+here. faa49cc is SUPERSEDED; closure RESETS to 0/2 on the R53 candidate. No merge,
+publication, or spending.
+
+R53-1 — the gate CLI (tests/gate_check.py _main) read the log with
+  open(path, "r", errors="replace"): the LOCALE encoding, undecodable bytes silently
+  replaced. Under a non-UTF-8 locale (ISO-8859-1 / cp1252 — the Windows CI gate's
+  Python runs with the runner's ANSI code page) the UTF-8 bytes of U+2028, NBSP and
+  ZWSP decode to mojibake ("â€¨", "Â\xa0", "â€‹"): the R49-1 every-line-boundary rule
+  and the R51-2 invisible-prefix opener never saw them. REPRO (faa49cc gate_check.py, an
+  honest log + one contradictory SUITE_DONE … failed=1 … ok=no hidden after U+2028, or
+  NBSP/ZWSP-prefixed): exit 1 under en_US.UTF-8 and C, exit 0 (CERTIFIED) under
+  en_US.ISO8859-1. BUG-REPRODUCED. Invalid UTF-8 bytes were replaced, not rejected.
+  FIX: read_log_strict(path) reads BYTES and decodes UTF-8 with errors="strict"; no
+  newline translation (the classifier splits every line boundary, CRLF included); a
+  non-UTF-8 or unreadable log is GATE FAIL (exit 1) in BOTH sentinel and marker modes,
+  before any record is classified. The gate's own verdict output is explicit UTF-8
+  (utf8_stdio), so quoting non-ASCII record text can never crash it on a narrow codec.
+
+R53-2 — certification log PRODUCERS emit explicit UTF-8, and the remaining
+  certification read boundaries were audited:
+  * tests/run_tests.py, certification/ci/win_acceptance.py,
+    certification/render_proof/real_batch_proof.py call gate_check.utf8_stdio() first
+    (stdout/stderr reconfigured to UTF-8, backslashreplace for unencodable surrogates);
+  * windows-cert.yml: PowerShell decodes native output as UTF-8 ([Console]::
+    OutputEncoding/InputEncoding, $OutputEncoding), every Tee-Object writes
+    -Encoding utf8NoBOM, and the job sets PYTHONUTF8=1 (the gate decodes strictly
+    itself regardless);
+  * win_acceptance CLI children: every --python-expr child is prefixed with a UTF-8
+    stdio reconfigure, and the parent decodes captured stdout/stderr with
+    encoding="utf-8", errors="strict" (was text=True = locale codec); the baseline-
+    sidecar JSON is opened as UTF-8 (was locale); every ".code" sidecar is written as
+    UTF-8 (reader was already UTF-8). The report and .inv evidence were already read
+    as strict UTF-8; audit_declarations already read source as UTF-8.
+  * AUDITED, NOT CHANGED (product code, outside the certification gate's read path):
+    failsafe/batch.py subprocess_runner decodes a batch worker's stdout with text=True
+    (locale codec). It feeds the product's batch JSON, not any log the gate reads; a
+    product-side follow-up, recorded here so it is not lost.
+  The existing CI logs (R52 run 48352347587) were already valid UTF-8 without a BOM, so
+  making the producers explicit changes no honest log; it removes the locale dependence.
+
+REGRESSIONS — in-suite +9 (gate_selfcheck 328 -> 337), all CLI-level: the REAL gate CLI
+  run in a separate Python (sys.executable -I, so PYTHON* variables cannot enable UTF-8
+  mode) under a NON-UTF-8 locale via the new shared tests/locale_cli.py (POSIX: first
+  available ISO-8859-1 locale; Windows: the process ANSI code page). A precondition test
+  REQUIRES the child to report a non-UTF-8 encoding; then: honest UTF-8 log with
+  non-ASCII narration ACCEPTED; honest CRLF log ACCEPTED; U+2028-hidden, NBSP- and
+  ZWSP-prefixed contradictory SUITE_DONE each REJECTED; one invalid UTF-8 byte REJECTED
+  (R53-1); marker mode: honest log ACCEPTED, invalid UTF-8 REJECTED. win_acceptance +3
+  (133 -> 136): the same CLI under the runner's non-UTF-8 locale on an acceptance-form
+  log (honest ACCEPTED; U+2028/NBSP/ZWSP-hidden contradictory ACCEPT_DONE REJECTED), an
+  invalid-UTF-8 acceptance log REJECTED, and a REAL Blender CLI child whose non-ASCII
+  output round-trips through the strict UTF-8 decode.
+  DISCRIMINATION: with read_log_strict reverted to the pre-R53 locale/replace read (and
+  no utf8_stdio), exactly the 5 new in-suite negatives and both acceptance R53-1 checks
+  FAIL (suite 1077/5, acceptance 134/2); the honest-log controls and the precondition
+  still pass. (The R53-2 child round-trip is a positive end-to-end check; on a UTF-8
+  macOS host it cannot discriminate.)
+
+COUNTS: gate_selfcheck 328 -> 337; suite 1073 -> 1082; win_acceptance 133 -> 136.
+
+VERIFICATION: local Blender 5.2.3 — headless suite 1082/0 (SUITE_DONE ok=yes), gate
+PASS; isolated build+install+acceptance 136/136, gate PASS; real-batch proof marker gate
+PASS; audit_declarations rc 0. Four-version Windows CI: run 48801156233, headSha 9b6834a
+on the TEMPORARY branch r53-ci (tree byte-identical to this candidate — INCLUDING the
+R53 workflow UTF-8 changes, which are part of the candidate — except its own push
+trigger and these CI-evidence doc lines; deleted after the run). All four jobs success;
+downloaded artifacts CONTENT-verified, not job status: every log strict-UTF-8 valid, no
+BOM, no mojibake; 4x SUITE_DONE version=<4.2.9|4.5.9|5.0.1|5.2.3> passed=1082 failed=0
+total=1082 expected=1082 consistent=yes ok=yes with the matching "Blender <ver> | 1082
+passed, 0 failed, 1082 total" summary; per version 9/9 R53 (the precondition reporting
+the CLI child's locale encoding as cp1252 — i.e. the regressions ran under the exact
+encoding that exhibited the defect), 9/9 R52 and 17/17 R51 checks PASS, 0 FAIL lines, 0
+tracebacks; ACCEPT_DONE version=5.2.3 passed=136 failed=0 total=136 expected=136 ok=yes,
+3/3 R53 (enc=cp1252), 3/3 R52 and 6/6 R51 checks PASS, 0 FAIL, 0 tracebacks; real-batch
+marker exactly once; install FINISHED; every log re-gated locally with this candidate's
+gate_check.py = GATE PASS. Artifact digests (GitHub): 4.2.9
+sha256:f19a6cd801ce9826ca70f74fc75ddbf9a18441a5f235f67eaac8201b5316121d; 4.5.9
+sha256:f27d88d913d8a5f6027c78745fce4f027ae087f3624d12991ddad5070c60d8c5; 5.0.1
+sha256:38f9a62e0c81e971f6ce86143a0adcacaf2e890d7fa127fb890074c982ff1cb3; 5.2.3
+sha256:67ce6c485539ce752e104ea9185d0a30aa6cd9b9ae475fa482bfd52ace56f21c. Independent
+review required (closure 0/2 on this candidate). No merge, publication, or spending.
+
+
+================================================================================
 ROUND 52 — THE EVIDENCE ENVELOPE IS COMPLETE, CONSISTENT AND THE ONE AUTHORITATIVE SOURCE
 ================================================================================
 

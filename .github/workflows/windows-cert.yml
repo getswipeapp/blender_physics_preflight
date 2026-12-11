@@ -21,6 +21,10 @@ jobs:
     name: Blender ${{ matrix.version }}
     runs-on: windows-2025
     timeout-minutes: 60
+    # R53-2: every Python process on the runner (incl. the gate CLI) runs in UTF-8 mode.
+    # (The gate also decodes logs as strict UTF-8 itself, independent of this.)
+    env:
+      PYTHONUTF8: "1"
     strategy:
       fail-fast: false
       matrix:
@@ -53,7 +57,12 @@ jobs:
       - name: Headless test suite on Blender ${{ matrix.version }}
         shell: pwsh
         run: |
-          & "$env:BLENDER" -b --factory-startup -P tests/run_tests.py 2>&1 | Tee-Object -FilePath "run_win_${{ matrix.version }}.log"
+          # R53-2: the log producers' bytes are UTF-8 end to end: Blender's stdio is
+          # reconfigured to UTF-8 by each producer script, PowerShell decodes native
+          # output as UTF-8, and the log file is written as UTF-8 without a BOM.
+          $utf8 = [System.Text.UTF8Encoding]::new($false)
+          [Console]::OutputEncoding = $utf8; [Console]::InputEncoding = $utf8; $OutputEncoding = $utf8
+          & "$env:BLENDER" -b --factory-startup -P tests/run_tests.py 2>&1 | Tee-Object -FilePath "run_win_${{ matrix.version }}.log" -Encoding utf8NoBOM
           $code = $LASTEXITCODE
           Write-Host "Suite exit code: $code"
           # Do NOT trust the exit code: Blender exits 0 even after a Python
@@ -74,6 +83,11 @@ jobs:
         if: matrix.version == '5.2.3'
         shell: pwsh
         run: |
+          # R53-2: the log producers' bytes are UTF-8 end to end: Blender's stdio is
+          # reconfigured to UTF-8 by each producer script, PowerShell decodes native
+          # output as UTF-8, and the log file is written as UTF-8 without a BOM.
+          $utf8 = [System.Text.UTF8Encoding]::new($false)
+          [Console]::OutputEncoding = $utf8; [Console]::InputEncoding = $utf8; $OutputEncoding = $utf8
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           $src = (Resolve-Path failsafe).Path
           $out = (Resolve-Path dist).Path
@@ -82,8 +96,8 @@ jobs:
           if (-not $zip) { throw "extension build produced no zip" }
           Write-Host "Built: $($zip.FullName)"
           $fp = $zip.FullName
-          & "$env:BLENDER" -b --python-expr "import bpy; print('INSTALL', list(bpy.ops.extensions.package_install_files(filepath=r'$fp', repo='user_default', enable_on_install=True))); bpy.ops.wm.save_userpref()" 2>&1 | Tee-Object -FilePath "win_install_5.2.3.log"
-          & "$env:BLENDER" -b -P certification/ci/win_acceptance.py 2>&1 | Tee-Object -FilePath "win_acceptance_5.2.3.log"
+          & "$env:BLENDER" -b --python-expr "import bpy; print('INSTALL', list(bpy.ops.extensions.package_install_files(filepath=r'$fp', repo='user_default', enable_on_install=True))); bpy.ops.wm.save_userpref()" 2>&1 | Tee-Object -FilePath "win_install_5.2.3.log" -Encoding utf8NoBOM
+          & "$env:BLENDER" -b -P certification/ci/win_acceptance.py 2>&1 | Tee-Object -FilePath "win_acceptance_5.2.3.log" -Encoding utf8NoBOM
           $code = $LASTEXITCODE
           Write-Host "Acceptance exit code: $code"
           # Blender exits 0 even after a Python crash, and a bare ", 0 failed,"
@@ -100,7 +114,12 @@ jobs:
         if: matrix.version == '5.2.3'
         shell: pwsh
         run: |
-          & "$env:BLENDER" -b --factory-startup -P certification/render_proof/real_batch_proof.py 2>&1 | Tee-Object -FilePath "real_batch_win_5.2.3.log"
+          # R53-2: the log producers' bytes are UTF-8 end to end: Blender's stdio is
+          # reconfigured to UTF-8 by each producer script, PowerShell decodes native
+          # output as UTF-8, and the log file is written as UTF-8 without a BOM.
+          $utf8 = [System.Text.UTF8Encoding]::new($false)
+          [Console]::OutputEncoding = $utf8; [Console]::InputEncoding = $utf8; $OutputEncoding = $utf8
+          & "$env:BLENDER" -b --factory-startup -P certification/render_proof/real_batch_proof.py 2>&1 | Tee-Object -FilePath "real_batch_win_5.2.3.log" -Encoding utf8NoBOM
           $code = $LASTEXITCODE
           Write-Host "Real batch exit code: $code"
           # R18-3: the real-batch proof can crash (SystemError) before printing

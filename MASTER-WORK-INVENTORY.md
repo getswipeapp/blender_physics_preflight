@@ -3,7 +3,22 @@
 > **DRAFT for independent review. Nothing here authorizes a merge, publication, or
 > spend.** Planning/reconciliation document, not a release.
 >
-> **Certification status (rev 12, 2026-12-09):** independent review of the R51
+> **Certification status (rev 13, 2026-12-11):** the R52 candidate `faa49cc`
+> received one independent source-review PASS; before review #2 the builder reproduced a
+> pre-existing locale defect there (the gate CLI read logs in the machine's locale
+> encoding, so under cp1252/ISO-8859-1 a U+2028/NBSP/ZWSP-hidden contradictory sentinel
+> certified). Fixed in round **R53**: logs are read as STRICT UTF-8 independent of
+> locale (invalid UTF-8 rejected), producers and the CI pipeline emit explicit UTF-8,
+> other certification read boundaries audited. CLI-level discriminating regressions
+> under a non-UTF-8 locale in both layers. `faa49cc` is SUPERSEDED. The frozen candidate
+> is the single R53 commit on this branch (exact SHA in the review handoff). Suite
+> 1082/0, acceptance 136/136 (local 5.2.3 AND four-version Windows CI run `48801156233`,
+> log content verified, regressions ran under cp1252; tree byte-identical to the tree
+> CI ran except the temporary trigger).
+> **Certification closure RESET to 0/2 on the R53 candidate** — "hardened, not yet
+> closed."
+>
+> *(rev 12, 2026-12-09):* independent review of the R51
 > candidate `dd707e5` returned **FAIL** with one correction (its R51 fixes were judged
 > implemented as claimed): a supplied evidence envelope was checked for extra keys only.
 > Fixed in round **R52**: the envelope must be COMPLETE and CONSISTENT with every
@@ -108,7 +123,7 @@
 - **Effort** = rough **ideal engineering-days** (planning figure, not a quote); ranges
   show uncertainty.
 - **Completion %** is computed from the **weighted inventory (§8)**, NOT the test count,
-  and each workstream's % is rolled up from its own tasks (§8.1). The 1073-test suite
+  and each workstream's % is rolled up from its own tasks (§8.1). The 1082-test suite
   proves the *implemented* core is sound; it says nothing about *unbuilt* scope.
 
 **Verification discipline (do not weaken):** competitor **prices** were confirmed on
@@ -153,11 +168,11 @@ and under-weighted the expanded scope; this revision corrects both — see §8.)
 | ID | Capability | Status | Prio | Deps | Acceptance criteria | Evidence | Effort |
 |---|---|---|---|---|---|---|---|
 | CERT-01 | Fail-closed gate verdict (never trusts exit code; rejects crashed/short/inconsistent runs) | DONE | P0 | — | Gate rejects every crafted bad log, 4 versions | `gate_check.py`, `gate_selfcheck_tests` n=302 | — |
-| CERT-02 | CLI-child certification (report + same-child invocation/findings/provenance/cache evidence) | DONE | P0 | CERT-01 | Honest scan certifies; every tamper rejected for its rule | `win_acceptance.py` 133/133 | — |
+| CERT-02 | CLI-child certification (report + same-child invocation/findings/provenance/cache evidence) | DONE | P0 | CERT-01 | Honest scan certifies; every tamper rejected for its rule | `win_acceptance.py` 136/136 | — |
 | CERT-03 | Type/coercion, evidence-impersonation, cache-honesty, finding-schema, container-type, log-record (sentinel/summary/marker/version + record-type + malformed sentinel AND summary records, one classifier), duplicate-key, non-finite + overflow, structured path-diff, absent-vs-malformed optional declarations, marker records in the same classifier (R39–R50) | DONE | P0 | CERT-02 | Each closed + discriminating regression on real Blender | `FLUID_GN_CACHE_NOTES.md` R39–R50 | — |
-| CERT-04 | Controlled negative-test methodology (NONEMPTY EXACT-path single-cause, INDEPENDENTLY declared; genuine exact-restoration reversion; STRUCTURED, VALUE-CARRYING declarations end-to-end from ONE shared module) across BOTH test layers | DONE | P0 | CERT-02 | every report/evidence/cache TAMPER negative in both layers is controlled (`_ctl`/`_ctl_cache` in-suite, `_ctl_report`/`_ctl_diff_outcome`/cache helpers in win_acceptance); direct `_rej` remains only for validator unit tests (e.g. text-level duplicate keys, optional-declaration forms) and methodology self-tests; declared leaves stated independently of the override (R47-4); typed path tuples (R48-3), type-aware keys (R47-5); since R49-2 every declaration is a structured `Mutation` {path-tuple: independently stated value} from `tests/mutation_decl.py` (shared by both layers), string declarations refused, rendering diagnostics-only, and the value at every declared path — incl. the full content of an added/replaced container — is compared type-exactly; declarations are immutable deep-copied snapshots, never exposed by reference — not even through `verify` diagnostics (R50-2 + follow-up); a syntactic AST audit shows every helper call site in both layers was migrated (coverage only — runtime `verify` is the stronger guarantee); only genuine validator unit-tests + methodology self-tests remain `_rej` | R45–R52 notes; suite 1073/0 | — |
-| CERT-05 | Four-version Windows CI, log-content verified | DONE | P0 | CERT-01 | 4× SUITE_DONE ok=yes + ACCEPT_DONE verified in artifacts | CI run `48352347587` (R52; headSha `32360de` on temp branch `r52-ci`, code tree identical to the candidate: 4× 1073/1073, acceptance 133/133; prior 48349817747 R51) | — |
-| CERT-06 | **Finite cert-hardening completion criterion** (§2.2) | OUTSTANDING | P0 | CERT-04 | Criterion written, agreed, met on a **frozen candidate** (R52 candidate; 0/2 PASS — dd707e5 FAILED independent review) | — | 0.5 |
+| CERT-04 | Controlled negative-test methodology (NONEMPTY EXACT-path single-cause, INDEPENDENTLY declared; genuine exact-restoration reversion; STRUCTURED, VALUE-CARRYING declarations end-to-end from ONE shared module) across BOTH test layers | DONE | P0 | CERT-02 | every report/evidence/cache TAMPER negative in both layers is controlled (`_ctl`/`_ctl_cache` in-suite, `_ctl_report`/`_ctl_diff_outcome`/cache helpers in win_acceptance); direct `_rej` remains only for validator unit tests (e.g. text-level duplicate keys, optional-declaration forms) and methodology self-tests; declared leaves stated independently of the override (R47-4); typed path tuples (R48-3), type-aware keys (R47-5); since R49-2 every declaration is a structured `Mutation` {path-tuple: independently stated value} from `tests/mutation_decl.py` (shared by both layers), string declarations refused, rendering diagnostics-only, and the value at every declared path — incl. the full content of an added/replaced container — is compared type-exactly; declarations are immutable deep-copied snapshots, never exposed by reference — not even through `verify` diagnostics (R50-2 + follow-up); a syntactic AST audit shows every helper call site in both layers was migrated (coverage only — runtime `verify` is the stronger guarantee); only genuine validator unit-tests + methodology self-tests remain `_rej` | R45–R53 notes; suite 1082/0 | — |
+| CERT-05 | Four-version Windows CI, log-content verified | DONE | P0 | CERT-01 | 4× SUITE_DONE ok=yes + ACCEPT_DONE verified in artifacts | CI run `48801156233` (R53; headSha `9b6834a` on temp branch `r53-ci`, tree identical to the candidate except the temp trigger: 4× 1082/1082, acceptance 136/136, all logs strict UTF-8; prior 48352347587 R52) | — |
+| CERT-06 | **Finite cert-hardening completion criterion** (§2.2) | OUTSTANDING | P0 | CERT-04 | Criterion written, agreed, met on a **frozen candidate** (R53 candidate; 0/2 PASS — faa49cc superseded after 1 PASS) | — | 0.5 |
 | CERT-07 | **Bounded** threat-model matrix: each enumerated false-verdict class → a controlled **INVALID**-mutation regression; out-of-scope classes stated | PARTIAL | P1 | CERT-03 | A bounded matrix (enumerated in-scope classes + explicit out-of-scope) proving no single-field **invalid** mutation of an honest report certifies | per-round notes (§2.3) | 1 |
 
 ### 2.2 Finite certification-hardening completion criterion (revised, rev 3)
@@ -211,7 +226,10 @@ the unfixed code and passes on the fixed code, on real Blender. This list is the
    whitespace or invisible format character (NBSP, zero-width space, BOM, U+3000, word
    joiner …), one prefix class shared by the sentinel and summary openers, so such an
    indented contradictory or duplicate sentinel is malformed and fatal, never ignored —
-   R51-2.**
+   R51-2.** **The log itself is read as STRICT UTF-8 independent of the machine locale
+   (a non-UTF-8 locale used to turn U+2028/NBSP/ZWSP into mojibake the classifier never
+   saw); invalid UTF-8 is rejected, never replaced; every certification-log producer and
+   the CI pipeline emit explicit UTF-8 — R53-1/R53-2.**
 3. Summary-line vs sentinel disagreement, or a recorded failure in the summary — R45-1;
    both must be UNIQUELY-IDENTIFIED, line-anchored records (a narrated prefix such as
    "Expected result:" or an "INVALID_"-prefixed sentinel no longer matches) — R46-2;

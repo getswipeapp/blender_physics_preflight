@@ -19,6 +19,10 @@ import tempfile
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, REPO)
+# R53-2: this proof's stdout IS a certification log — explicit UTF-8, locale-independent.
+sys.path.insert(0, os.path.join(REPO, "tests"))
+import gate_check  # noqa: E402
+gate_check.utf8_stdio()
 
 import bpy
 from failsafe import batch
