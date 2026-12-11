@@ -54,15 +54,50 @@ jobs:
           Write-Host "Blender at: $($exe.FullName)"
           & $exe.FullName --version
 
+      - name: R54 capture-boundary regression (real PowerShell + real Blender ${{ matrix.version }})
+        shell: pwsh
+        run: |
+          # R54 end-to-end, through the ACTUAL capture boundaries on this runner. A real
+          # Blender child writes an otherwise honest completion log containing ONE invalid
+          # UTF-8 byte (0xFF) as raw bytes. (1) The pre-R54 pipeline (UTF8Encoding($false)
+          # + 2>&1 | Tee-Object -Encoding utf8NoBOM) is run and gated — RECORDED, to
+          # establish the runtime behaviour. (2) The R54 raw capture of the SAME output
+          # must be REJECTED by the gate (R53-1), and (3) the raw capture of the honest
+          # log without the bad byte must be ACCEPTED. (2)/(3) are asserted.
+          $L = "capture_regression_${{ matrix.version }}.log"
+          $hon = "Blender 9.9.9  |  954 passed, 0 failed, 954 total\nSUITE_DONE version=9.9.9 passed=954 failed=0 total=954 expected=954 consistent=yes ok=yes\n"
+          $exprBad = "import sys; o=sys.stdout.buffer; o.write(b'note \xff invalid byte\n" + $hon + "'); o.flush()"
+          $exprHon = "import sys; o=sys.stdout.buffer; o.write(b'note honest\n" + $hon + "'); o.flush()"
+          $gateArgs = @("--min-total", "1", "--version", "9.9.9")
+          $utf8 = [System.Text.UTF8Encoding]::new($false)
+          [Console]::OutputEncoding = $utf8; [Console]::InputEncoding = $utf8; $OutputEncoding = $utf8
+          & "$env:BLENDER" -b --factory-startup --python-expr $exprBad 2>&1 | Tee-Object -FilePath old_bad.log -Encoding utf8NoBOM | Out-Null
+          $oldOut = python tests/gate_check.py old_bad.log --exit-code 0 @gateArgs 2>&1 | Out-String
+          $old = $LASTEXITCODE
+          python tests/capture_raw.py --log new_bad.log -- "$env:BLENDER" -b --factory-startup --python-expr $exprBad | Out-Null
+          $c1 = $LASTEXITCODE
+          $badOut = python tests/gate_check.py new_bad.log --exit-code $c1 @gateArgs 2>&1 | Out-String
+          $newBad = $LASTEXITCODE
+          python tests/capture_raw.py --log new_hon.log -- "$env:BLENDER" -b --factory-startup --python-expr $exprHon | Out-Null
+          $c2 = $LASTEXITCODE
+          $honOut = python tests/gate_check.py new_hon.log --exit-code $c2 @gateArgs 2>&1 | Out-String
+          $newHon = $LASTEXITCODE
+          $oldHasFFFD = ([System.IO.File]::ReadAllText("old_bad.log", $utf8)).Contains([string][char]0xFFFD)
+          $newHasFF = ([System.IO.File]::ReadAllBytes("new_bad.log") -contains 0xFF)
+          $sum = "CAPTURE_REGRESSION version=${{ matrix.version }} old_pipeline_gate=$old old_log_has_U+FFFD=$oldHasFFFD new_capture_has_raw_0xFF=$newHasFF new_capture_invalid_gate=$newBad new_capture_honest_gate=$newHon"
+          @("old pipeline gate: $oldOut", "raw capture (invalid byte) gate: $badOut", "raw capture (honest) gate: $honOut", $sum) | Out-File -FilePath $L -Encoding utf8NoBOM
+          Get-Content $L
+          if ($newBad -ne 1 -or -not $badOut.Contains("R53-1") -or $newHon -ne 0 -or -not $newHasFF) {
+            Write-Host "R54 capture-boundary regression FAILED"; exit 1
+          }
+
       - name: Headless test suite on Blender ${{ matrix.version }}
         shell: pwsh
         run: |
-          # R53-2: the log producers' bytes are UTF-8 end to end: Blender's stdio is
-          # reconfigured to UTF-8 by each producer script, PowerShell decodes native
-          # output as UTF-8, and the log file is written as UTF-8 without a BOM.
-          $utf8 = [System.Text.UTF8Encoding]::new($false)
-          [Console]::OutputEncoding = $utf8; [Console]::InputEncoding = $utf8; $OutputEncoding = $utf8
-          & "$env:BLENDER" -b --factory-startup -P tests/run_tests.py 2>&1 | Tee-Object -FilePath "run_win_${{ matrix.version }}.log" -Encoding utf8NoBOM
+          # R54: the log is captured as RAW BYTES by tests/capture_raw.py — PowerShell
+          # never decodes or re-encodes it (its UTF-8 decoder replaced invalid bytes),
+          # so the gate's strict UTF-8 read judges exactly what the producer wrote.
+          python tests/capture_raw.py --log "run_win_${{ matrix.version }}.log" -- "$env:BLENDER" -b --factory-startup -P tests/run_tests.py
           $code = $LASTEXITCODE
           Write-Host "Suite exit code: $code"
           # Do NOT trust the exit code: Blender exits 0 even after a Python
@@ -83,11 +118,9 @@ jobs:
         if: matrix.version == '5.2.3'
         shell: pwsh
         run: |
-          # R53-2: the log producers' bytes are UTF-8 end to end: Blender's stdio is
-          # reconfigured to UTF-8 by each producer script, PowerShell decodes native
-          # output as UTF-8, and the log file is written as UTF-8 without a BOM.
-          $utf8 = [System.Text.UTF8Encoding]::new($false)
-          [Console]::OutputEncoding = $utf8; [Console]::InputEncoding = $utf8; $OutputEncoding = $utf8
+          # R54: the log is captured as RAW BYTES by tests/capture_raw.py — PowerShell
+          # never decodes or re-encodes it (its UTF-8 decoder replaced invalid bytes),
+          # so the gate's strict UTF-8 read judges exactly what the producer wrote.
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           $src = (Resolve-Path failsafe).Path
           $out = (Resolve-Path dist).Path
@@ -96,8 +129,8 @@ jobs:
           if (-not $zip) { throw "extension build produced no zip" }
           Write-Host "Built: $($zip.FullName)"
           $fp = $zip.FullName
-          & "$env:BLENDER" -b --python-expr "import bpy; print('INSTALL', list(bpy.ops.extensions.package_install_files(filepath=r'$fp', repo='user_default', enable_on_install=True))); bpy.ops.wm.save_userpref()" 2>&1 | Tee-Object -FilePath "win_install_5.2.3.log" -Encoding utf8NoBOM
-          & "$env:BLENDER" -b -P certification/ci/win_acceptance.py 2>&1 | Tee-Object -FilePath "win_acceptance_5.2.3.log" -Encoding utf8NoBOM
+          python tests/capture_raw.py --log "win_install_5.2.3.log" -- "$env:BLENDER" -b --python-expr "import bpy; print('INSTALL', list(bpy.ops.extensions.package_install_files(filepath=r'$fp', repo='user_default', enable_on_install=True))); bpy.ops.wm.save_userpref()"
+          python tests/capture_raw.py --log "win_acceptance_5.2.3.log" -- "$env:BLENDER" -b -P certification/ci/win_acceptance.py
           $code = $LASTEXITCODE
           Write-Host "Acceptance exit code: $code"
           # Blender exits 0 even after a Python crash, and a bare ", 0 failed,"
@@ -114,12 +147,10 @@ jobs:
         if: matrix.version == '5.2.3'
         shell: pwsh
         run: |
-          # R53-2: the log producers' bytes are UTF-8 end to end: Blender's stdio is
-          # reconfigured to UTF-8 by each producer script, PowerShell decodes native
-          # output as UTF-8, and the log file is written as UTF-8 without a BOM.
-          $utf8 = [System.Text.UTF8Encoding]::new($false)
-          [Console]::OutputEncoding = $utf8; [Console]::InputEncoding = $utf8; $OutputEncoding = $utf8
-          & "$env:BLENDER" -b --factory-startup -P certification/render_proof/real_batch_proof.py 2>&1 | Tee-Object -FilePath "real_batch_win_5.2.3.log" -Encoding utf8NoBOM
+          # R54: the log is captured as RAW BYTES by tests/capture_raw.py — PowerShell
+          # never decodes or re-encodes it (its UTF-8 decoder replaced invalid bytes),
+          # so the gate's strict UTF-8 read judges exactly what the producer wrote.
+          python tests/capture_raw.py --log "real_batch_win_5.2.3.log" -- "$env:BLENDER" -b --factory-startup -P certification/render_proof/real_batch_proof.py
           $code = $LASTEXITCODE
           Write-Host "Real batch exit code: $code"
           # R18-3: the real-batch proof can crash (SystemError) before printing
@@ -141,4 +172,5 @@ jobs:
             win_install_5.2.3.log
             win_acceptance_5.2.3.log
             real_batch_win_5.2.3.log
+            capture_regression_${{ matrix.version }}.log
           if-no-files-found: ignore

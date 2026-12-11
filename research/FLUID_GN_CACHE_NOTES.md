@@ -1985,6 +1985,83 @@ restored. No merge, publication, or spending.
 
 
 ================================================================================
+ROUND 54 — CERTIFICATION LOGS CAPTURED AS RAW BYTES AT THE FIRST BOUNDARY
+================================================================================
+
+Independent source review of frozen candidate 0ed6521 (R53) = FAIL. R53-1 (locale-
+independent strict gate read + CLI regressions) PASS by source inspection; R53-2 left a
+workflow boundary weakness. Closure stays 0/2 and restarts on the R54 candidate. No
+product-scope expansion, no gate redesign. No merge, publication, or spending.
+
+R54-1 — windows-cert.yml captured every producer with
+  `& blender … 2>&1 | Tee-Object -FilePath LOG -Encoding utf8NoBOM` after setting
+  [Console]::OutputEncoding = UTF8Encoding($false). PowerShell DECODES native output
+  and that encoding's decoder uses REPLACEMENT fallback (invalid bytes -> U+FFFD, no
+  exception); Tee-Object RE-ENCODES. So the gate's strict UTF-8 read (R53-1) validated
+  PowerShell's re-encoding, not the producer's bytes: an otherwise honest log containing
+  an invalid UTF-8 byte would be laundered into valid UTF-8 and certify. (Established
+  from source by the reviewer; runtime behaviour confirmed — see VERIFICATION.)
+  FIX: new tests/capture_raw.py captures the producer with stdout+stderr merged into ONE
+  pipe and writes every byte UNCHANGED to the log (echoing the same bytes to the
+  console), exiting with the producer's own exit code (POSIX -N -> 128+N; start/write
+  failure -> nonzero, so --exit-code fails closed). All four workflow capture sites
+  (suite, install, acceptance, real-batch proof) use it; PowerShell never decodes a
+  certification log. The R53 [Console]/$OutputEncoding settings on those steps are
+  removed (nothing decodes there any more); producers still emit explicit UTF-8 (R53-2)
+  and the gate still decodes strictly (R53-1). Gate unchanged.
+
+REGRESSIONS (end-to-end, discriminating):
+  * In-suite +5 (gate_selfcheck 337 -> 342): a real producer process -> the REAL
+    capture wrapper -> the REAL gate CLI under a non-UTF-8 locale (tests/locale_cli.py
+    capture()/py_emitter()): bytes kept exactly (0xFF, CRLF, NUL, merged stderr) with the
+    exit code passed through; honest log ACCEPTED; the reviewer's case (honest log + one
+    invalid byte) REJECTED for R53-1; an invalid byte on STDERR REJECTED; and a threat-
+    model check that the SAME bytes after a replacing decode + re-encode certify.
+  * win_acceptance +2 (136 -> 138): a REAL Blender producer through the wrapper —
+    honest acceptance log ACCEPTED / one invalid byte REJECTED; bytes kept exactly and
+    the Blender exit code passed through.
+  * Windows CI step "R54 capture-boundary regression" on EVERY matrix version, through
+    the ACTUAL PowerShell + real Blender: the pre-R54 pipeline (UTF8Encoding($false) +
+    2>&1 | Tee-Object) is run and gated and its result RECORDED; the raw capture of the
+    same output MUST be rejected (R53-1, raw 0xFF present) and the honest raw capture
+    MUST be accepted (asserted; job fails otherwise). Summary line CAPTURE_REGRESSION in
+    the uploaded capture_regression_<ver>.log.
+  DISCRIMINATION (local): with capture_raw neutralized to the pre-R54 replacing
+  decode/re-encode, exactly the 3 new in-suite negatives and both new acceptance checks
+  FAIL (suite 1084/3, acceptance 136/2); the honest-log and threat-model checks pass.
+
+COUNTS: gate_selfcheck 337 -> 342; suite 1082 -> 1087; win_acceptance 136 -> 138.
+
+VERIFICATION: local Blender 5.2.3, every producer captured through tests/capture_raw.py
+— suite 1087/0 gate PASS; isolated build+install+acceptance 138/138 gate PASS;
+real-batch marker gate PASS; audit_declarations rc 0. Four-version Windows CI: run
+48808318737, headSha 75a0ef7 on the TEMPORARY branch r54-ci (tree byte-identical to
+this candidate — including the R54 workflow — except its own push trigger and these
+CI-evidence doc lines; deleted after the run). All four jobs success; downloaded
+artifacts CONTENT-verified, not job status:
+  * R54 capture-boundary regression, real PowerShell + real Blender, EVERY version:
+    "CAPTURE_REGRESSION old_pipeline_gate=0 old_log_has_U+FFFD=True
+    new_capture_has_raw_0xFF=True new_capture_invalid_gate=1 new_capture_honest_gate=0"
+    — the reviewer's source finding CONFIRMED AT RUNTIME (the pre-R54 PowerShell
+    pipeline laundered the invalid byte into U+FFFD and the gate CERTIFIED it), and the
+    R54 raw capture of the same output REJECTED for R53-1 while the honest raw capture
+    was accepted;
+  * every log strict-UTF-8 valid, no BOM; 4x SUITE_DONE version=<4.2.9|4.5.9|5.0.1|
+    5.2.3> passed=1087 failed=0 total=1087 expected=1087 consistent=yes ok=yes with the
+    matching summary; per version 5/5 R54, 9/9 R53 (child locale cp1252), 9/9 R52, 17/17
+    R51 PASS, 0 FAIL lines, 0 tracebacks; ACCEPT_DONE version=5.2.3 passed=138 failed=0
+    total=138 expected=138 ok=yes, 2/2 R54, 3/3 R53, 3/3 R52, 6/6 R51 PASS, 0 FAIL, 0
+    tracebacks; real-batch marker exactly once; install FINISHED; every log re-gated
+    locally with this candidate's gate_check.py = GATE PASS.
+Artifact digests (GitHub): 4.2.9
+sha256:5ac913d0ccbcb6a7e090eab94a52b0a57c65530a2989bcec9d1a899d29a26db5; 4.5.9
+sha256:ada0d64db3a817b4709b256175ee9026b6d1db3e5330a18bbce19d56850c5def; 5.0.1
+sha256:a4156c42eaf0acc5704566b827b36dee976386ae4a034a502606e36e9c1baf87; 5.2.3
+sha256:6729ea8604d9c6b4ffdb47309eefa4a9ae284df547b2cfa8af6269e24fd26188. Independent
+review required (closure 0/2 on this candidate). No merge, publication, or spending.
+
+
+================================================================================
 ROUND 53 — CERTIFICATION LOGS ARE STRICT UTF-8, INDEPENDENT OF THE MACHINE LOCALE
 ================================================================================
 

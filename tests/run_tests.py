@@ -7748,6 +7748,44 @@ def gate_selfcheck_tests():
         _ok, _det = _r53(_b, _args, _rc, _txt)
         res.append(("gate_check R53-1: CLI under a non-UTF-8 locale — %s" % _lab,
                     _ok, "ok", _det))
+
+    # ======================== R54 regressions ============================
+    # R54: the CI pipeline captured producers with "2>&1 | Tee-Object": PowerShell
+    # DECODED native output with UTF8Encoding($false) — whose decoder REPLACES invalid
+    # bytes — and re-encoded it, so the gate's strict read (R53-1) judged PowerShell's
+    # re-encoding, not the producer's bytes: an invalid byte became a valid U+FFFD and
+    # an otherwise honest log certified. Logs are now captured as RAW BYTES by
+    # tests/capture_raw.py. End-to-end here: a real producer process -> the REAL
+    # capture wrapper -> the REAL gate CLI under a non-UTF-8 locale.
+    _R54_H = ("note \u2014 honest narration\n" + _R49_H).encode("utf-8")
+    _r54_rc, _r54_b = _lc.capture(_lc.py_emitter(b"a\xff\r\n\x00b\n", b"e\xfe\n", 3))
+    res.append(("gate_check R54: the raw capture keeps every byte EXACTLY (invalid UTF-8, CRLF, NUL, merged stderr) and passes the producer's exit code through",
+                _r54_rc == 3 and _r54_b == b"a\xff\r\n\x00b\ne\xfe\n",
+                "exact", "rc=%s bytes=%r" % (_r54_rc, _r54_b[:40])))
+    _r54_hc = _lc.capture(_lc.py_emitter(_R54_H))
+    _r54_h = _lc.run_gate(_r54_hc[1], *_R53_A)
+    res.append(("gate_check R54: an honest UTF-8 log captured raw is ACCEPTED by the gate CLI",
+                _r54_hc[0] == 0 and _r54_h[0] == 0 and "GATE PASS" in _r54_h[1],
+                "accepted", "cap=%s gate=%s" % (_r54_hc[0], _r54_h)))
+    _r54_bad = _R54_H.replace(b"honest", b"hon\xffest")
+    _r54_bc = _lc.capture(_lc.py_emitter(_r54_bad))
+    _r54_bg = _lc.run_gate(_r54_bc[1], *_R53_A)
+    res.append(("gate_check R54: the reviewer's case — an otherwise honest log with ONE invalid UTF-8 byte, captured raw, is REJECTED (R53-1)",
+                _r54_bc[1] == _r54_bad and _r54_bg[0] == 1 and "R53-1" in _r54_bg[1],
+                "rejected", "gate=%s" % (_r54_bg,)))
+    _r54_ec = _lc.capture(_lc.py_emitter(_R54_H, b"warn \xfe\n"))
+    _r54_eg = _lc.run_gate(_r54_ec[1], *_R53_A)
+    res.append(("gate_check R54: an invalid UTF-8 byte on the producer's STDERR (merged stream) is captured raw and REJECTED",
+                _r54_eg[0] == 1 and "R53-1" in _r54_eg[1], "rejected", "gate=%s" % (_r54_eg,)))
+    # The threat, modelled: the pre-R54 pipeline's replacing decode + UTF-8 re-encode of
+    # the SAME captured bytes yields a VALID log (U+FFFD) that the gate ACCEPTS — the
+    # laundering the raw capture removes. (The real PowerShell pipeline is exercised in
+    # the Windows CI "R54 capture-boundary regression" step.)
+    _r54_laundered = _r54_bc[1].decode("utf-8", "replace").encode("utf-8")
+    _r54_lg = _lc.run_gate(_r54_laundered, *_R53_A)
+    res.append(("gate_check R54: (threat model) the same bytes after a REPLACING decode + re-encode certify — why the capture must be raw",
+                _r54_lg[0] == 0 and "\ufffd".encode("utf-8") in _r54_laundered,
+                "laundered", "gate=%s" % (_r54_lg,)))
     return res
 
 
@@ -7788,7 +7826,7 @@ EXPECTED_GROUP_COUNTS = {
     "hash_edge2_tests": 30,
     "hash_fluid_tests": 93,
     "hash_gn_tests": 75,
-    "gate_selfcheck_tests": 337,
+    "gate_selfcheck_tests": 342,
     "couldnt_verify_tests": 7,
 }  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 1047
 

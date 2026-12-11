@@ -182,7 +182,11 @@ results = []  # (name, ok, detail)
 # honest acceptance log and rejects U+2028/NBSP/ZWSP-hidden contradictory ACCEPT_DONE
 # records (one) and an invalid-UTF-8 log (one); (R53-2) a Blender CLI child's stdout
 # is UTF-8 and is decoded strictly (one) -> 136.
-EXPECTED_ACCEPT_CHECKS = 136
+# R54 adds TWO checks — a REAL Blender producer captured as raw bytes by
+# tests/capture_raw.py: honest log accepted / one invalid UTF-8 byte rejected (one); the
+# raw capture keeps the child's bytes exactly and passes its exit code through (one)
+# -> 138.
+EXPECTED_ACCEPT_CHECKS = 138
 
 # R22-1: the saved cloth fixture structurally guarantees these registered checks
 # EXECUTE (reach a non-N/A verdict), so a scan that ran fewer (e.g. engine.run_all
@@ -2000,6 +2004,34 @@ def main():
           "rc=%s found=%s" % (_r53_child.returncode,
                               "R53_CHILD_UTF8 —é​ END"
                               in (_r53_child.stdout or "")))
+
+    # ===================== R54 on the REAL INSTALLED build =====================
+    # R54: certification logs are captured as RAW BYTES (tests/capture_raw.py) — never
+    # decoded/re-encoded by a shell pipeline that could replace invalid bytes. A REAL
+    # Blender child is the producer here: it writes an acceptance-form completion log as
+    # raw bytes through the real wrapper, and the real gate CLI (non-UTF-8 locale)
+    # judges the captured file.
+    _r54_hon = ("Windows functional acceptance: 124 passed, 0 failed, 124 total\n"
+                "ACCEPT_DONE version=5.2.3 passed=124 failed=0 total=124 "
+                "expected=124 consistent=yes ok=yes\n").encode("utf-8")
+
+    def _r54_blender(payload, rc=0):
+        return [binp, "-b", "--factory-startup", "--python-expr",
+                "import sys; o=sys.stdout.buffer; o.write(%r); o.flush(); "
+                "sys.exit(%d)" % (payload, rc)]
+    _r54_hc = _lc.capture(_r54_blender(b"note honest\n" + _r54_hon))
+    _r54_hg = _lc.run_gate(_r54_hc[1], *_r53_args)
+    _r54_bc = _lc.capture(_r54_blender(b"note \xff invalid\n" + _r54_hon))
+    _r54_bg = _lc.run_gate(_r54_bc[1], *_r53_args)
+    check("R54: a REAL Blender producer captured raw — honest acceptance log ACCEPTED; "
+          "the same log with ONE invalid UTF-8 byte REJECTED (R53-1)",
+          _r54_hg[0] == 0 and _r54_bg[0] == 1 and "R53-1" in _r54_bg[1],
+          "honest=%s invalid=%s" % (_r54_hg[0], _r54_bg[0]))
+    _r54_xc = _lc.capture(_r54_blender(b"x\xff\r\n\x00y\n", rc=5))
+    check("R54: the raw capture of a REAL Blender child keeps its bytes exactly "
+          "(0xFF, CRLF, NUL) and passes its exit code through",
+          _r54_xc[0] == 5 and b"x\xff\r\n\x00y\n" in _r54_xc[1],
+          "rc=%s found=%s" % (_r54_xc[0], b"x\xff\r\n\x00y\n" in _r54_xc[1]))
 
     check("R52-1: shared validator, genuine pair — honest envelope ACCEPTED; envelope "
           "{} / schema=false / invocations short (all other arguments unchanged) each "

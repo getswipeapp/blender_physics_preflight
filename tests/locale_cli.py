@@ -85,3 +85,31 @@ def run_gate(log_bytes, *args):
             os.remove(path)
         except OSError:
             pass
+
+
+CAPTURE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "capture_raw.py")
+
+
+def capture(cmd):
+    """R54: run ``cmd`` through the REAL raw-byte capture wrapper (tests/capture_raw.py,
+    the same boundary the CI workflow uses). Returns (wrapper_returncode, log_bytes)."""
+    fd, path = tempfile.mkstemp(prefix="r54_", suffix=".log")
+    os.close(fd)
+    try:
+        p = subprocess.run([sys.executable, "-I", CAPTURE, "--log", path, "--"]
+                           + list(cmd), capture_output=True, timeout=300)
+        with open(path, "rb") as fh:
+            return p.returncode, fh.read()
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def py_emitter(out=b"", err=b"", rc=0):
+    """A Python producer command that writes ``out`` to stdout then ``err`` to stderr
+    as RAW BYTES and exits ``rc``."""
+    code = ("import sys; o=sys.stdout.buffer; o.write(%r); o.flush(); "
+            "e=sys.stderr.buffer; e.write(%r); e.flush(); sys.exit(%d)" % (out, err, rc))
+    return [sys.executable, "-I", "-c", code]
