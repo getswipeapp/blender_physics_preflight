@@ -1985,6 +1985,49 @@ restored. No merge, publication, or spending.
 
 
 ================================================================================
+CERTIFICATION CLOSURE (documentation only, after R54). 2026-12-11.
+================================================================================
+The certified code SHA is d23234548e336ddc06bbaaab7f4ab4bf2caeb44a (d232345, R54).
+
+REVIEWS on d232345, both returning PASS with zero blockers:
+  #1  Independent source review. Not verified by this reviewer: Windows/Blender
+      execution, the CI artifact contents, or the CI-to-candidate tree.
+  #2  A separate reviewer session, given a non-anchoring handoff. It verified by
+      execution:
+        - the tree diff 75a0ef7..d232345: only the temporary trigger differs, over
+          87 files;
+        - all 4 artifact SHA-256 digests;
+        - gate re-runs of the extracted CI logs: 4x 1087/1087, acceptance 138/138,
+          and the batch marker;
+        - audit_declarations;
+        - 984 single-field mutation probes: 981 invalid ones rejected, 3 no-ops
+          accepted;
+        - 11 targeted tests.
+      It did not start a Blender run itself.
+
+INDEPENDENCE LIMIT: both reviews came from the same reviewing system.
+
+DECISION: the owner approved §2.2 and recorded closure.
+
+CERT-07: the bounded matrix is now standalone, in
+  certification/CERT07_THREAT_MODEL_MATRIX.md. It maps the 16 §2.3 classes to their
+  mechanisms and named regressions, taken from the CI 48808318737 PASS labels; the
+  gate self-check labels are identical on all four versions. It lists the evidence
+  level per class:
+    D1  a recorded reverse-run: R49-1/3, R51, R52, R53-1, and R54 (also confirmed
+        at runtime in CI);
+    D2  a builder-recorded pre-fix reproduction only: most earlier rounds.
+  It also gives the explicit out-of-scope list and the known limits.
+
+THIS COMMIT changes only documentation: the inventory, these notes and the matrix.
+No executable code changed, and the certified code SHA stays d232345. The reopen rule
+(§2.2.6) applies to any later certification-relevant code change.
+
+PRODUCT FOLLOW-UP still outstanding: AUTO-05. failsafe/batch.py:106 decodes worker
+stdout in the locale encoding (text=True). This is outside the certification gate
+and unchanged.
+
+================================================================================
 ROUND 54 — CERTIFICATION LOGS CAPTURED AS RAW BYTES AT THE FIRST BOUNDARY
 ================================================================================
 

@@ -3,7 +3,19 @@
 > **DRAFT for independent review. Nothing here authorizes a merge, publication, or
 > spend.** Planning/reconciliation document, not a release.
 >
-> **Certification status (rev 14, 2026-12-11):** independent review of the R53
+> **Certification status (rev 15, 2026-12-11): CERTIFICATION HARDENING CLOSED.** The
+> owner approved the §2.2 criterion and recorded closure. The **certified code SHA is
+> `d23234548e336ddc06bbaaab7f4ab4bf2caeb44a`** (`d232345`, R54).
+> - **Two independent PASS on that same SHA**, zero blockers carried:
+>   - **Review #1:** a source review, PASS.
+>   - **Review #2:** a separate chat given a non-anchoring handoff, PASS. It verified by execution the CI-to-candidate tree equivalence, the four artifact digests, gate re-runs of the CI logs, the declaration audit, and 984 single-field mutation probes.
+>   - **Independence limits, recorded:** both reviews came from the same reviewing system. No reviewer started a Blender run themselves.
+> - **CERT-07:** the bounded matrix is published as `certification/CERT07_THREAT_MODEL_MATRIX.md`. It states per class which discrimination evidence is a recorded reverse-run and which is only a builder-recorded pre-fix reproduction.
+> - **What this revision changed:** it is a documentation-only commit on top of `d232345` and changes no executable code.
+> - **Reopen rule (§2.2.6):** any later certification-relevant code change reopens certification.
+> - **Outstanding product follow-up:** AUTO-05.
+>
+> *(rev 14, 2026-12-11):* independent review of the R53
 > candidate `0ed6521` returned **FAIL** (R53-1 judged sound): the CI workflow captured
 > producer output through PowerShell, whose UTF-8 decoder REPLACES invalid bytes, so the
 > strict gate validated a re-encoding, not the producer's bytes. Fixed in round **R54**:
@@ -179,13 +191,13 @@ and under-weighted the expanded scope; this revision corrects both — see §8.)
 
 | ID | Capability | Status | Prio | Deps | Acceptance criteria | Evidence | Effort |
 |---|---|---|---|---|---|---|---|
-| CERT-01 | Fail-closed gate verdict (never trusts exit code; rejects crashed/short/inconsistent runs) | DONE | P0 | — | Gate rejects every crafted bad log, 4 versions | `gate_check.py`, `gate_selfcheck_tests` n=302 | — |
+| CERT-01 | Fail-closed gate verdict (never trusts exit code; rejects crashed/short/inconsistent runs) | DONE | P0 | — | Gate rejects every crafted bad log, 4 versions | `gate_check.py`, `gate_selfcheck_tests` n=342 | — |
 | CERT-02 | CLI-child certification (report + same-child invocation/findings/provenance/cache evidence) | DONE | P0 | CERT-01 | Honest scan certifies; every tamper rejected for its rule | `win_acceptance.py` 138/138 | — |
 | CERT-03 | Type/coercion, evidence-impersonation, cache-honesty, finding-schema, container-type, log-record (sentinel/summary/marker/version + record-type + malformed sentinel AND summary records, one classifier), duplicate-key, non-finite + overflow, structured path-diff, absent-vs-malformed optional declarations, marker records in the same classifier (R39–R50) | DONE | P0 | CERT-02 | Each closed + discriminating regression on real Blender | `FLUID_GN_CACHE_NOTES.md` R39–R50 | — |
 | CERT-04 | Controlled negative-test methodology (NONEMPTY EXACT-path single-cause, INDEPENDENTLY declared; genuine exact-restoration reversion; STRUCTURED, VALUE-CARRYING declarations end-to-end from ONE shared module) across BOTH test layers | DONE | P0 | CERT-02 | every report/evidence/cache TAMPER negative in both layers is controlled (`_ctl`/`_ctl_cache` in-suite, `_ctl_report`/`_ctl_diff_outcome`/cache helpers in win_acceptance); direct `_rej` remains only for validator unit tests (e.g. text-level duplicate keys, optional-declaration forms) and methodology self-tests; declared leaves stated independently of the override (R47-4); typed path tuples (R48-3), type-aware keys (R47-5); since R49-2 every declaration is a structured `Mutation` {path-tuple: independently stated value} from `tests/mutation_decl.py` (shared by both layers), string declarations refused, rendering diagnostics-only, and the value at every declared path — incl. the full content of an added/replaced container — is compared type-exactly; declarations are immutable deep-copied snapshots, never exposed by reference — not even through `verify` diagnostics (R50-2 + follow-up); a syntactic AST audit shows every helper call site in both layers was migrated (coverage only — runtime `verify` is the stronger guarantee); only genuine validator unit-tests + methodology self-tests remain `_rej` | R45–R54 notes; suite 1087/0 | — |
 | CERT-05 | Four-version Windows CI, log-content verified | DONE | P0 | CERT-01 | 4× SUITE_DONE ok=yes + ACCEPT_DONE verified in artifacts | CI run `48808318737` (R54; headSha `75a0ef7` on temp branch `r54-ci`, tree identical to the candidate except the temp trigger: 4× 1087/1087, acceptance 138/138, raw-captured logs strict UTF-8, PowerShell capture regression asserted; prior 48801156233 R53) | — |
-| CERT-06 | **Finite cert-hardening completion criterion** (§2.2) | OUTSTANDING | P0 | CERT-04 | Criterion written, agreed, met on a **frozen candidate** (R54 candidate; 0/2 PASS — 0ed6521 FAILED independent review) | — | 0.5 |
-| CERT-07 | **Bounded** threat-model matrix: each enumerated false-verdict class → a controlled **INVALID**-mutation regression; out-of-scope classes stated | PARTIAL | P1 | CERT-03 | A bounded matrix (enumerated in-scope classes + explicit out-of-scope) proving no single-field **invalid** mutation of an honest report certifies | per-round notes (§2.3) | 1 |
+| CERT-06 | **Finite cert-hardening completion criterion** (§2.2) | DONE (2026-12-11) | P0 | CERT-04 | Criterion written, agreed, met on a **frozen candidate** | The owner approved the criterion and the closure. 2/2 independent PASS on `d232345` (R54); see §2.2 status and CERT-07 matrix §5–§6. The review ledger is kept outside the repo. | — |
+| CERT-07 | **Bounded** threat-model matrix: each enumerated false-verdict class → a controlled **INVALID**-mutation regression; out-of-scope classes stated | DONE (2026-12-11) | P1 | CERT-03 | A bounded matrix (enumerated in-scope classes + explicit out-of-scope) proving no single-field **invalid** mutation of an honest report certifies | `certification/CERT07_THREAT_MODEL_MATRIX.md`: 16 classes, named regressions taken from the CI `48808318737` logs, the evidence level per class, the out-of-scope list and the known limits. **Limit:** for most classes, "fails on unfixed code" is a builder-recorded pre-fix reproduction (D2), not a recorded reverse-run (D1); the matrix marks which. | — |
 
 ### 2.2 Finite certification-hardening completion criterion (revised, rev 3)
 
@@ -215,11 +227,15 @@ commit** (a specific SHA, not a moving branch):
 
 Until §2.2 is agreed and met, certification is "hardened, not yet closed."
 
+**Status (2026-12-11): AGREED and MET on `d232345`. Certification hardening is CLOSED.** The evidence for each condition is in `certification/CERT07_THREAT_MODEL_MATRIX.md` §5. The reopen rule (6) stays in force.
+
 ### 2.3 Bounded threat model (enumerated in-scope classes)
 
 Each class below has at least one controlled discriminating regression that fails on
 the unfixed code and passes on the fixed code, on real Blender. This list is the
-**bound** — classes outside it are explicitly out of scope (below).
+**bound** — classes outside it are explicitly out of scope (below). The standalone
+coverage matrix, with mechanisms, named regressions, the evidence level per class and
+known limits, is `certification/CERT07_THREAT_MODEL_MATRIX.md` (CERT-07).
 
 **In scope (closed, with regressions):**
 1. Exit-code trust (a child/suite that exits 0 after a crash) — R17/R20/R21;
@@ -452,12 +468,13 @@ proven rollback — including any EXTERNAL files touched.**
 | AUTO-02 | Opt-in "check before render" banner (non-blocking) | DONE | P1 | — | Synchronous, non-cancelling console warning | `handlers.py` | — |
 | AUTO-03 | Render-manager integration (Deadline/Flamenco/CLI hooks + docs) | OUTSTANDING | P2 | AUTO-01 | Documented integration + sample for ≥1 manager | — | 2–4 |
 | AUTO-04 | Config file / saved profiles / per-project settings | OUTSTANDING | P2 | RPF-10 | Persisted, versioned config | — | 2–3 |
+| AUTO-05 | **Batch worker output decoding** (product follow-up, found during the R53/R54 encoding audit). `failsafe/batch.py:106` reads worker stdout with `text=True`, i.e. in the locale encoding, so on a non-UTF-8 Windows locale a non-ASCII path or finding can be mis-decoded. | OUTSTANDING | P1 | AUTO-01 | Worker output is decoded as strict UTF-8, with the worker writing UTF-8 explicitly. Undecodable output becomes a per-file "Couldn't verify", never a silent replacement. Regression runs under a non-UTF-8 locale. | R53/R54 notes, CERT-07 matrix §3.8 | 0.5–1 |
 | ENG-01 | **Stale-scan invalidation** (results marked stale when the scene changes after a scan) | OUTSTANDING | P1 | — | Edit after scan → results flagged stale, not shown as current | — | 1–2 |
 | UI-01 | Viewport panel: scan, select, explain, export, save baseline | DONE | P1 | — | Operators registered + tested | `ui.py`, `operators.py` | — |
 | UI-02 | Usability testing (beginner users) + polish pass | PARTIAL | P1 | UI-01 | Findings from ≥3 users folded in | — | 2–4 |
 | UI-03 | Results grouping/filtering/severity sort | PARTIAL | P2 | UI-01 | Large-scene UX validated | `ui.py` | 1–2 |
 | UI-04 | **Cancellation** of long scans (responsive stop) | OUTSTANDING | P1 | UI-01 | A long scan is cancellable without a hang or partial-corrupt state | — | 1–2 |
-| QA-01 | Headless assertion suite (954 cases) + 4-version matrix | DONE | P0 | — | 954/0 on 4 versions via CI | `run_tests.py`, CI | — |
+| QA-01 | Headless assertion suite (1087 cases) + 4-version matrix | DONE | P0 | — | 1087/0 on 4 versions via CI (`48808318737`) | `run_tests.py`, CI | — |
 | QA-02 | GUI/operator automated coverage | PARTIAL | P1 | — | Operators exercised headlessly + a real GUI pass | `win_acceptance.py` | 2–3 |
 | QA-03 | **Cross-platform CI established EARLY, then run THROUGHOUT** (macOS + Linux CI alongside Windows, a foundation before expanded checks — not a late phase) | PARTIAL | **P0** | — | macOS+Linux CI stood up before RPF work; every feature then lands green on Win+mac+Linux as it ships | Windows CI only | 2–3 + ongoing |
 | QA-04 | Local four-version Mac matrix (4.2.9/4.5.9/5.0.1 builds absent) | OUTSTANDING | P2 | — | Builds installed; `run_all_versions.sh` green locally | README | 0.5 |
@@ -483,7 +500,7 @@ main lever; the math is explicit and each workstream's % is rolled up from its t
 | Workstream | Weight | Completion | Contribution |
 |---|--:|--:|--:|
 | Implemented physics+cache core (checks #1–27, cache_inspect/SHA/baseline) — **single, non-overlapping credit** | 20% | 92% | 18.40 |
-| Certification hardening | 7% | 86% | 6.02 |
+| Certification hardening | 7% | 100% | 7.00 |
 | Headless CLI / batch / pipeline core | 5% | 85% | 4.25 |
 | General render preflight (RPF-01..18, incl. new items) | 16% | 6% | 0.96 |
 | Optional repairs (REP-00..05, transactional) | 13% | 0% | 0.00 |
@@ -494,10 +511,12 @@ main lever; the math is explicit and each workstream's % is rolled up from its t
 | Competitive research (feature-level, COMP-04) | 3% | 62% | 1.86 |
 | QA — cross-platform / upgrade-uninstall / benchmarks | 4% | 53% | 2.12 |
 | Docs / packaging / pricing / commercial | 5% | 36% | 1.80 |
-| **Total** | **100%** | — | **≈42.5% (reviewer-verified 42.46%)** |
+| **Total** | **100%** | — | **≈43.4% (rev 15; was reviewer-verified 42.46% before certification closure)** |
 
-**Overall completion against the expanded, category-leading directive: ~42% (range
-40–45%, provisional; reviewer-verified point estimate 42.46%).** Against the *narrow*
+**Overall completion against the expanded, category-leading directive: ~43% (range
+40–45%, provisional; 43.44% after certification closure, rev 15). The earlier
+reviewer-verified point estimate was 42.46%. The only change is Certification moving
+86%→100% (+0.98).** Against the *narrow*
 physics/sim-cache product it remains ~90%. The difference is the expanded scope: general
 render preflight (RPF), transactional repairs (REP), deeper sim coverage, HTML/CSV +
 profiles + suppressions, render-manager integration, cross-platform QA, and commercial
@@ -520,13 +539,13 @@ higher within a workstream). This is the method behind §8's "Completion" column
 | Workstream | Tasks (DONE / PARTIAL / OUTSTANDING) | Derived % |
 |---|---|--:|
 | Implemented core | PHYS-01, CACHE-01/02/03 DONE (4/0/0); residual polish | 92% |
-| Certification | CERT-01/02/03/05 DONE, CERT-04/07 PARTIAL, CERT-06 OUT (4/2/1) | 86% |
+| Certification | CERT-01..07 all DONE (7/0/0), closed 2026-12-11 on `d232345` | 100% |
 | CLI / pipeline core | AUTO-01, OUT-01 DONE (2/0/0); minor hardening | 85% |
 | Render preflight | RPF-05 PARTIAL, RPF-01..04/06..18 OUT (0/1/17) | 6% |
 | Repairs | REP-00..05 all OUT (0/0/6) | 0% |
 | Deeper sim | PHYS-04/CACHE-06 PARTIAL, PHYS-02/03, CACHE-04/05/07 OUT (0/2/5) | 13% |
 | Reporting | OUT-01/04 DONE, OUT-02/03/05 OUT (2/0/3) | 32% |
-| Automation | AUTO-01/02 DONE, AUTO-03/04, ENG-01 OUT (2/0/3) | 18% |
+| Automation | AUTO-01/02 DONE, AUTO-03/04, ENG-01 OUT (2/0/3); AUTO-05 (a defect follow-up added in rev 15) is not scored, so the reviewed baseline is unchanged | 18% |
 | UI | UI-01 DONE, UI-02/03 PARTIAL, UI-04 OUT (1/2/1) | 48% |
 | Competitive research | COMP-01/02/03 DONE, COMP-05 PARTIAL, COMP-04 OUT (3/1/1) | 62% |
 | QA | QA-01 DONE, QA-02/03 PARTIAL, QA-04/05/06 OUT (1/2/3) | 53% |
@@ -560,6 +579,7 @@ is scheduled below.
 
 1. **Close certification (Phase A).** Agree + meet §2.2 on a frozen candidate
    (CERT-06), finish CERT-04, publish the bounded CERT-07 matrix. *Then stop the loop.*
+   **DONE 2026-12-11. Certified code SHA: `d232345`. The review loop is stopped; certification reopens only under §2.2.6.**
 2. **Verify the competition (Phase B, promoted).** COMP-04 — confirm every feature cell
    and superiority claim first-party, so build priorities and marketing rest on fact.
 3. **Foundations (Phase 0).** Stand up **macOS + Linux CI (QA-03)** and the
@@ -586,7 +606,7 @@ is scheduled below.
 
 | Milestone | Definition of done | Covers |
 |---|---|---|
-| **M1 — Certification closed** | §2.2 met on a frozen candidate (two independent PASS, zero carried blockers); CERT-04 100%; bounded CERT-07 matrix published | CERT-04/06/07 |
+| **M1 — Certification closed** — **MET 2026-12-11** (`d232345`) | §2.2 met on a frozen candidate (two independent PASS, zero carried blockers); CERT-04 100%; bounded CERT-07 matrix published | CERT-04/06/07 |
 | **M2 — Competition verified** | COMP-04 complete; no unverified ✖ or "we beat X" claim survives in any doc or listing | COMP-04/05 |
 | **M3 — Foundations ready** | macOS+Linux CI green; multi-scene/view-layer traversal in place and used by the check core | QA-03, PHYS-04 |
 | **M4 — Preflight parity** | RPF-01..06 + RPF-11..15 shipping, green on Win+mac+Linux | RPF table stakes |
@@ -611,5 +631,5 @@ is scheduled below.
 
 *Companion sources: `strategy/FEATURE_MATRIX.md`, `COMPETITOR_CENSUS.md`,
 `COMPETITOR_GAP_LIST.md`, `GAMEPLAN.md`, `README.md`,
-`research/FLUID_GN_CACHE_NOTES.md` (R17–R50). No merge, publication, or spending is
+`research/FLUID_GN_CACHE_NOTES.md` (R17–R54), `certification/CERT07_THREAT_MODEL_MATRIX.md`. No merge, publication, or spending is
 authorized by this document.*
