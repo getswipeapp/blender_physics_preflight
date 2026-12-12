@@ -7,7 +7,9 @@
 > AUTO-05, then COMP-04. AUTO-05 changes `failsafe/batch.py` and adds batch regressions plus a
 > third part to the real multi-process proof. Under §2.2.6 this reopens certification **for the
 > batch area only**; every other area keeps its `d232345` evidence. The AUTO-05 candidate goes to
-> a scoped independent review. COMP-04 is in progress (see §3).
+> a scoped independent review. **COMP-04 DONE** (`strategy/COMP04_COMPETITOR_VERIFICATION.md`): the every-frame wedge is
+> evidenced; headless exit codes, isolated batch and baseline diff are **withdrawn as unique** (Skava ships them);
+> 10 new roadmap items were added (§3).
 >
 > **Certification status (rev 15, 2026-12-11): CERTIFICATION HARDENING CLOSED.** The
 > owner approved the §2.2 criterion and recorded closure. The **certified code SHA is
@@ -362,38 +364,45 @@ claims and build priorities rest on verified facts, not assumptions).
 | COMP-01 | Superhive census of the preflight/cache niche | DONE (~80–85%) | P1 | — | Niche swept; disk-cache tier (3 tools) confirmed | `COMPETITOR_CENSUS.md` | — |
 | COMP-02 | First-party **price** verification, overlapping set | DONE | P1 | COMP-01 | Prices read on first-party listings, dated | `FEATURE_MATRIX.md` | — |
 | COMP-03 | Competitor-set currency re-check | DONE (2026-12-05) | P1 | COMP-01 | Set unchanged; no new disk-cache entrant | web refresh (this round) | — |
-| COMP-04 | **Per-feature, per-competitor** verification — EVERY matrix cell first-party-confirmed or `? n/v`; **every ✖ and every superiority claim evidenced** | OUTSTANDING | **P0** (before feature dev) | COMP-01 | No unverified definite-negative or "we beat X" claim survives | partial in FEATURE_MATRIX | 4–6 |
+| COMP-04 | **Per-feature, per-competitor** verification — EVERY matrix cell first-party-confirmed or `? n/v`; **every ✖ and every superiority claim evidenced** | **DONE 2026-12-12** (limits in §0/§8 of the doc) | **P0** (before feature dev) | COMP-01 | No unverified definite-negative or "we beat X" claim survives | `strategy/COMP04_COMPETITOR_VERIFICATION.md`: 30+ products, first-party URLs, claim ledger (§4). Builder re-read the 3 positioning-critical claims. | 4–6 |
 | COMP-05 | Living feature matrix kept current (prices move; new entrants) | PARTIAL | P2 | COMP-04 | A dated matrix re-confirmed before any public claim | FEATURE_MATRIX disclaimer | ongoing |
 
-**Consolidated competitor matrix (verification-labelled; expanded per review).** Prices
-are first-party advertised list prices on the dates shown and **must be re-confirmed
-live before any public use.** Feature cells are **provisional pending COMP-04**;
-superiority claims and ✖ cells are flagged where not yet first-party-verified.
+**Consolidated competitor matrix (COMP-04, verified 2026-12-11/12).** The full per-cell matrix, sources and claim ledger are in `strategy/COMP04_COMPETITOR_VERIFICATION.md`. Labels: YES = the vendor claims it on its own page; NO = the vendor disclaims it; n/s = not stated (never "absent"). Prices are first-party list prices on those dates; **re-confirm live before any public use.**
 
-| Product | List price (dated) | Reads cache **files on disk** | Every frame vs sampled | Physics **setup** | Honest "Couldn't verify" | Read-only | Headless/pipeline | Repairs |
+| Product | Price | Cache files on disk | Every frame | Physics setup | Per-check "Couldn't verify" | Read-only | Headless CLI / isolated batch | Repairs |
 |---|---|:--:|:--:|:--:|:--:|:--:|:--:|:--:|
-| **Failsafe** (this) | undecided | ✅ (own code) | **every frame** (own code) | ✅ 16 | ✅ | ✅ (opt-in writes only) | ✅ CLI/batch/exit | ✖ today (expanding) |
-| Cache Guardian | $14 (11-13) | ✅ (listing) | **sampled** (own page) | ? n/v | ? n/v | default yes; 1-click re-bake | ? n/v | re-bake |
-| Cache Commander | $9.99 (11-14) | ✅ (listing) | ? n/v | ? n/v | ? n/v | scan yes; delete/move | background folder batch + pipeline cmd | delete/move |
-| MotionLab | $39 (11-13) | Rigid Body only, Win-only (listing) | ? n/v | ? n/v | ? n/v | preflight part yes | ? n/v | ? n/v |
-| **Preflight (Skava)** | $9.99 (11-13) | ? n/v (census: "never baked" flag only; **renders a test frame**) | n/a | ? n/v | ? n/v | **? n/v (census: changes settings while probing)** | ? n/v | ? n/v |
-| **Render Ready** | **$19/49/99 UNVERIFIED** (gap-list only; not on a confirmed first-party listing) | ? n/v | n/a | ? n/v | ? n/v | ? n/v | ? n/v | ? n/v (claimed: profiles, material health, VRAM est.) |
-| SceneCheck | $3 (11-13) | ? n/v (census: bake-flag/state only) | n/a | ? n/v | ? n/v | checker + fixes | ? n/v | fixes |
-| RabbidRender Inspector | $2.99 | ? n/v (flag) | n/a | ? n/v | ? n/v | read-only | pre-job | ? n/v |
-| Triage / CG General | $7.49–9.99 | ? n/v (~98 general checks) | n/a | ? n/v | ? n/v | read-only | ? n/v | ? n/v |
-| Render Guard | $19.99 Pro | ? n/v (crash prevention) | n/a | ? n/v | ? n/v | optimizers destructive | ? n/v | optimizers |
+| **Failsafe** | undecided | YES | **YES** | YES (16) | YES | YES | YES / YES | none (REP-00 planned) |
+| Cache Guardian | $14 | YES | **NO: samples** (own docs) | n/s | n/s | scan yes | background run claimed; exit codes n/s / NO (planned) | Re-bake |
+| Cache Commander (Skava) | $9.99 | YES (size/owner) | n/s | n/s | per file (exit 2) | **NO** (delete/move) | **YES 0/1/2/3 / YES** | delete/move, byte-verified |
+| Proof Suite and PathProof/HandoffProof/SampleProof (Skava) | $12.99 / $9.99 | weight, stale, orphans | n/s | n/s | per file | varies (7 of 12 can repair) | **YES / YES** | some |
+| MotionLab | **$9** (was recorded as $39) | n/s | RB range only | n/s | n/s | preflight yes | n/s | none |
+| Zap Doctor | $9 | unbaked or range not covered (flag level) | n/s | n/s | n/s | Fix on press | n/s | **reversible (revert log)** |
+| Preflight (Skava) | $9.99 | unbaked flag | n/a | n/s | n/s | yes, plus a restored probe | n/s | none |
+| SceneCheck | $3 | bake flag | n/a | n/s | n/s | Fix on press | NO (roadmap) | pack, relativise |
+| Triage | $9.99 | bake flag | n/a | n/s | n/s | YES | n/s | none |
+| RabbidRender Inspector | $2.99 | "cache risks" | n/a | n/s | n/s | YES | n/s | NO |
+| Render Guard | $19.99 Pro | n/s | n/a | n/s | n/s | **NO** (destructive optimisers) | changelog mention only | destructive |
+| Render Ready (Gumroad) | $19/$49/$99 (**exists**) | farm preset only | n/s | n/s | n/s | n/s | n/s | "undo-safe" fixes |
+| FinalCheck · RenderForge · others | $1 · $20 · … | n/s | n/a | n/s | n/s | see doc | n/s | see doc |
 
-Legend: ✅ first-party-established · ✖ definite-no with evidence · `? n/v` not verified.
-**Note (rev 2+):** cells previously shown as ✖ for competitors (e.g. "SceneCheck ✖ disk
-cache") are downgraded to `? n/v` until COMP-04 confirms each against the live listing;
-"Render Ready" pricing/features are explicitly **UNVERIFIED** (carried from the stale
-gap list, not a confirmed first-party source). The only ✅/✖ retained are Failsafe's
-own code behaviour and claims a competitor states on its own page.
+**Defensible wedge (COMP-04, evidenced):** every required frame of every cache verified on disk, including Mantaflow sub-caches and GN disk bakes; 16 physics-setup diagnostics; a strictly read-only scan; per-frame byte-change detection; "Couldn't verify" per check. **Withdrawn as unique:** headless exit codes, isolated batch, honest unknown at file level and baseline diff, because Skava ships all of them. Never claim general render preflight, Dynamic Paint, hair, VDB, Alembic or USD until they are built. No vendor names in public copy.
 
-**Defensible wedge (pending COMP-04):** per-frame, required-range on-disk cache
-verification **+** 16 physics-setup diagnostics **+** honest "Couldn't verify," in one
-read-only tool with a headless path. **Do not** claim batch isolation is unique, and do
-not publish any "we beat X" line until COMP-04 confirms the comparison first-party.
+**New roadmap items from COMP-04 (rev 16):**
+
+| ID | Capability | Status | Prio | Deps | Acceptance criteria | Evidence | Effort |
+|---|---|---|---|---|---|---|---|
+| CACHE-08 | Cache portability: cloud-sync folder, cache directory shared between sims, non-ASCII cache path | OUTSTANDING | P1 | — | Each flagged with a fixture on 4 versions; read-only | COMP-04 §5 (Cache Guardian parity; Blender T74155) | 1–2 |
+| CACHE-09 | **Farm and job-copy verification:** the same check run on the render node against the job copy; per path "verified here", "missing here" or "couldn't verify" | OUTSTANDING | P1 | AUTO-01, AUTO-03 | Documented node-side invocation; a moved or partial job copy produces per-path verdicts | COMP-04 §6 need 1 (Flamenco 102699/104339/104310) | 2–4 |
+| CACHE-10 | **Dependency and upload manifest** for the chosen range: every cache directory and frame file, with size and SHA-256; optional verification of a folder or zip | OUTSTANDING | P1 | CACHE-02 | Manifest exact for the range; verify mode detects a missing or changed file | COMP-04 §6/§7 | 2–3 |
+| PHYS-05 | **Physics against render-settings cross-checks:** cache range vs render range per cache and sub-cache; Replay/viewport cache type; Disk Cache off; modifier render levels before a physics modifier; flow sources hidden from render; negative start frame | OUTSTANDING | P1 | PHYS-04 | A pass and a fail fixture per check, 4 versions | COMP-04 §6 needs 2–3 | 3–5 |
+| RPF-19 | Viewport vs render visibility and modifier mismatch (objects, collections, modifiers, particles), across all scenes and view layers | OUTSTANDING | P1 | PHYS-04 | Each mismatch type flagged with a fixture | COMP-04 §5 | 1–2 |
+| AUTO-06 | Opt-in **"confirm, then continue" render gate**: scan on F12 or animation render, the user continues or stops; off by default; never blocks headless or farm renders | OUTSTANDING | P2 | AUTO-02 | Off by default; a cancel leaves the scene untouched; headless unaffected | COMP-04 §5 (FinalCheck review request) | 1–2 |
+| AUTO-07 | Pyblish/AYON validator adapter over the CLI JSON ("Couldn't verify" maps to a soft-fail) | OUTSTANDING | P2 | AUTO-01, AUTO-03 | A sample plugin, documented and tested against the JSON contract | COMP-04 §6 need 5 | 1–2 |
+| OUT-06 | Baseline findings diff: new vs fixed, with a "worse" direction per metric | OUTSTANDING | P2 | OUT-01, CACHE-03 | A diff appears in the reports; no `.blend` write | Cache Commander parity | 1–2 |
+| OUT-07 | External sign-off record: a dated verdict in a sidecar or report, invalidated by file or cache change, **never written into the `.blend`** | OUTSTANDING | P2 | OUT-06 | Sign-off goes stale on change; read-only preserved | Cache Commander parity, done read-only | 1 |
+| QA-07 | Post-render frame audit: every output frame exists, non-zero size, not uniformly black (read-only) | OUTSTANDING | P2 | RPF-03 | Missing, zero-byte and black frames flagged on a fixture sequence | COMP-04 §6 need 3 | 1–2 |
+
+Re-prioritised by COMP-04: **RPF-09** (output/format safety) P2 → **P1**, its scope extended to alpha-in-format, video-container risk, render region, resolution below 100%, Simplify, time limit and Sequencer override. **Repairs** remain off by default, explicitly authorized, previewable and reliably reversible (REP-00). The bars to beat are Zap Doctor's revert log and Cache Commander's byte-verified move.
 
 ---
 
@@ -431,7 +440,7 @@ additions are **appended** as RPF-11..18 — no existing ID was reused for new w
 | RPF-06 | Unpacked external data warning | OUTSTANDING | P1 | — | Packed-vs-unpacked status surfaced | — | 1 |
 | RPF-07 | Add-on dependency detection (nodes from non-built-in add-ons) | OUTSTANDING | P2 | — | Scene depends on a non-shipped add-on → flagged | — | 2–3 |
 | RPF-08 | Material health (broken links, empty slots, colorspace) | OUTSTANDING | P2 | — | Broken/empty material + colorspace mismatches | — | 3–5 |
-| RPF-09 | Output/format/resolution safety | OUTSTANDING | P2 | — | Risky format/resolution/compositor-output combos | — | 2–3 |
+| RPF-09 | Output/format/resolution safety (scope extended by COMP-04: alpha-in-format, video container, render region, res < 100%, Simplify, time limit, Sequencer override) | OUTSTANDING | **P1** (was P2) | — | Risky format/resolution/compositor-output combos | — | 2–3 |
 | RPF-10 | Workflow profiles (Animation/Still/Game/ArchViz/3D-Print/Farm) | OUTSTANDING | P2 | RPF-01..09, RPF-11..18 | Named check-set presets gate differently | — | 3–4 |
 | RPF-11 | **Linked library dependencies** (missing/broken linked `.blend` libraries) *(new rev 2)* | OUTSTANDING | P1 | — | Every linked library resolvable; broken links flagged | — | 1–2 |
 | RPF-12 | **Image sequences / UDIM tiles / fonts** on disk (not just single images) *(new rev 2)* | OUTSTANDING | P1 | RPF-01 | Each frame of a sequence, each UDIM tile, each non-default font verified | — | 1–2 |
@@ -508,16 +517,16 @@ main lever; the math is explicit and each workstream's % is rolled up from its t
 | Implemented physics+cache core (checks #1–27, cache_inspect/SHA/baseline) — **single, non-overlapping credit** | 20% | 92% | 18.40 |
 | Certification hardening | 7% | 100% | 7.00 |
 | Headless CLI / batch / pipeline core | 5% | 85% | 4.25 |
-| General render preflight (RPF-01..18, incl. new items) | 16% | 6% | 0.96 |
+| General render preflight (RPF-01..19, incl. new items) | 16% | 5.7% | 0.91 |
 | Optional repairs (REP-00..05, transactional) | 13% | 0% | 0.00 |
-| Deeper sim coverage (Dyn Paint/hair/multi-scene/Alembic/USD/payload) | 9% | 13% | 1.17 |
-| Reporting (HTML/CSV/profiles/suppressions) | 6% | 32% | 1.92 |
-| Automation / render-manager / profiles / stale-scans | 6% | 18% | 1.08 |
+| Deeper sim coverage (Dyn Paint/hair/multi-scene/Alembic/USD/payload; CACHE-08/09/10, PHYS-05 from COMP-04) | 9% | 8.3% | 0.74 |
+| Reporting (HTML/CSV/profiles/suppressions; OUT-06/07) | 6% | 22.9% | 1.37 |
+| Automation / render-manager / profiles / stale-scans (AUTO-06/07) | 6% | 12.9% | 0.77 |
 | UI polish + usability + cancellation | 6% | 48% | 2.88 |
-| Competitive research (feature-level, COMP-04) | 3% | 62% | 1.86 |
-| QA — cross-platform / upgrade-uninstall / benchmarks | 4% | 53% | 2.12 |
+| Competitive research (feature-level, COMP-04) | 3% | 90% | 2.70 |
+| QA — cross-platform / upgrade-uninstall / benchmarks / post-render audit | 4% | 45.4% | 1.82 |
 | Docs / packaging / pricing / commercial | 5% | 36% | 1.80 |
-| **Total** | **100%** | — | **≈43.4% (rev 15; was reviewer-verified 42.46% before certification closure)** |
+| **Total** | **100%** | — | **≈42.6% (rev 16: 42.64%; rev 15 was 43.44%; reviewer-verified 42.46% before certification closure)** |
 
 **Overall completion against the expanded, category-leading directive: ~43% (range
 40–45%, provisional; 43.44% after certification closure, rev 15). The earlier
@@ -527,6 +536,8 @@ physics/sim-cache product it remains ~90%. The difference is the expanded scope:
 render preflight (RPF), transactional repairs (REP), deeper sim coverage, HTML/CSV +
 profiles + suppressions, render-manager integration, cross-platform QA, and commercial
 readiness.
+
+**Rev 16 recalibration.** COMP-04 DONE adds +0.84. Ten COMP-04 roadmap items were added to the scope. Workstreams that only gained OUTSTANDING tasks were re-scaled (old % × old task count / new task count), which subtracts 1.64. Net: **42.64%**, down from 43.44%. This is scope growth, not lost work. **Remaining P0–P2 effort is now ~88.5–146.5 ideal days**: the earlier 78.5–127.5, minus COMP-04 (4–6), plus the new items (14–25).
 
 **Remaining effort (corrected, reviewer-verified).** The **P0–P2** tasks sum to
 **~78.5–127.5 ideal engineering-days** (independently recomputed by the reviewer;
@@ -547,14 +558,14 @@ higher within a workstream). This is the method behind §8's "Completion" column
 | Implemented core | PHYS-01, CACHE-01/02/03 DONE (4/0/0); residual polish | 92% |
 | Certification | CERT-01..07 all DONE (7/0/0), closed 2026-12-11 on `d232345` | 100% |
 | CLI / pipeline core | AUTO-01, OUT-01 DONE (2/0/0); minor hardening | 85% |
-| Render preflight | RPF-05 PARTIAL, RPF-01..04/06..18 OUT (0/1/17) | 6% |
+| Render preflight | RPF-05 PARTIAL, RPF-01..04/06..19 OUT (0/1/18) | 5.7% |
 | Repairs | REP-00..05 all OUT (0/0/6) | 0% |
-| Deeper sim | PHYS-04/CACHE-06 PARTIAL, PHYS-02/03, CACHE-04/05/07 OUT (0/2/5) | 13% |
-| Reporting | OUT-01/04 DONE, OUT-02/03/05 OUT (2/0/3) | 32% |
-| Automation | AUTO-01/02 DONE, AUTO-03/04, ENG-01 OUT (2/0/3); AUTO-05 (a defect follow-up added in rev 15) is not scored, so the reviewed baseline is unchanged | 18% |
+| Deeper sim | PHYS-04/CACHE-06 PARTIAL, PHYS-02/03/05, CACHE-04/05/07/08/09/10 OUT (0/2/9) | 8.3% |
+| Reporting | OUT-01/04 DONE, OUT-02/03/05/06/07 OUT (2/0/5) | 22.9% |
+| Automation | AUTO-01/02 DONE, AUTO-03/04/06/07, ENG-01 OUT (2/0/5); AUTO-05 (a defect follow-up, implemented rev 16) is not scored | 12.9% |
 | UI | UI-01 DONE, UI-02/03 PARTIAL, UI-04 OUT (1/2/1) | 48% |
-| Competitive research | COMP-01/02/03 DONE, COMP-05 PARTIAL, COMP-04 OUT (3/1/1) | 62% |
-| QA | QA-01 DONE, QA-02/03 PARTIAL, QA-04/05/06 OUT (1/2/3) | 53% |
+| Competitive research | COMP-01/02/03/04 DONE, COMP-05 PARTIAL (4/1/0) | 90% |
+| QA | QA-01 DONE, QA-02/03 PARTIAL, QA-04/05/06/07 OUT (1/2/4) | 45.4% |
 | Docs / commercial | DOC-01 DONE, DOC-02/05 PARTIAL, DOC-03/04, COMMERCE-01 OUT (1/2/3) | 36% |
 
 ---
@@ -567,7 +578,7 @@ COMP-04 and only kept where a rival states the contrast on its own page.
 | ID | Innovation | Why it matters | Acceptance criterion | Prio |
 |---|---|---|---|---|
 | INNO-01 | Honest "Couldn't verify" as a first-class trust contract | Makes "never a false PASS" the product's own contract (whether rivals match it is a COMP-04 question, not asserted here) | Every check can emit UNKNOWN with reason+next-step; a published "no false PASS" claim backed by the gate | P0 (keep) |
-| INNO-02 | Per-frame, required-range cache verification (vs sampled) | A candidate wedge; the "vs sampled" contrast rests on Cache Guardian's own page and is **pending COMP-04** | A reproducible demo + test: a missing middle frame FAILs Failsafe and (shown) passes a sampled checker | P0 (keep) |
+| INNO-02 | Per-frame, required-range cache verification (vs sampled) | **Evidenced by COMP-04:** Cache Guardian's own docs say its disk check samples frames, and no other tool claims per-frame verification. Public copy uses no vendor names | A reproducible demo + test: a missing middle frame FAILs Failsafe and (shown) passes a sampled checker | P0 (keep) |
 | INNO-03 | Single-cause, type-sensitive certification harness | A credibility asset rare in add-ons | A written, published bounded threat-model doc + the controlled-negative harness open to inspection (CERT-07) | P1 |
 | INNO-04 | Baselined per-frame SHA-256 **change** detection across point/fluid-stage/GN bakes | Detects byte-level **change** since baseline (a change signal, **not** a corruption judgment; whether rivals attempt this is unverified → not claimed) | Byte-change detection test across all three cache families; **DONE for #27 on 5.2.3 locally + verified on the 4-version CI matrix** (coverage qualified by Blender version) | P1 (keep) |
 | INNO-05 | Repair with provable rollback (preview→authorize→pre-flight→backup→verify→undo, incl. external files + crash recovery) | Turns detect into safely-fix without betraying read-only trust | REP-00 acceptance met: rollback proven incl. external files + interrupted-repair recovery via fault injection | P1 |
@@ -588,6 +599,7 @@ is scheduled below.
    **DONE 2026-12-11. Certified code SHA: `d232345`. The review loop is stopped; certification reopens only under §2.2.6.**
 2. **Verify the competition (Phase B, promoted).** COMP-04 — confirm every feature cell
    and superiority claim first-party, so build priorities and marketing rest on fact.
+   **DONE 2026-12-12** (`strategy/COMP04_COMPETITOR_VERIFICATION.md`). New P1 items (CACHE-08/09/10, PHYS-05, RPF-19) join phases 3–4. Run them after PHYS-04, alongside the RPF table stakes.
 3. **Foundations (Phase 0).** Stand up **macOS + Linux CI (QA-03)** and the
    **multi-scene/view-layer scan architecture (PHYS-04)** *before* any expanded check,
    so every new check traverses all scenes and lands green cross-platform as it ships.

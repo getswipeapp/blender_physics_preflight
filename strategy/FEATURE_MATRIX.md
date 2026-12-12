@@ -1,3 +1,6 @@
+> **⚠️ Superseded for competitor facts (2026-12-12): see `strategy/COMP04_COMPETITOR_VERIFICATION.md`.**
+> COMP-04 found that Cache Commander documents a headless CLI with exit codes 0/1/2/3 and a baseline diff. MotionLab is $9, not $39. Render Ready exists ($19/$49/$99).
+
 # Failsafe — Feature Matrix & Competitor Notes (DRAFT)
 
 > **DRAFT — pending independent review. Not published.** This is an internal
