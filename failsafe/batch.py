@@ -98,17 +98,44 @@ def build_child_argv(blender_bin, blend_file, strict=False, source_root=None,
     return argv
 
 
+def decode_child_output(raw):
+    """Decode a worker's captured stdout/stderr bytes as UTF-8, independent of the
+    machine's locale (AUTO-05).
+
+    Blender writes UTF-8 (its paths and its embedded Python's UTF-8 mode) on every
+    platform. Decoding with the OS locale codec instead (``text=True``) turned a
+    worker's non-ASCII output into mojibake, or — for bytes the locale codec cannot
+    map (e.g. cp1252 0x81/0x8D/0x8F/0x90/0x9D, or any non-ASCII byte under a C/POSIX
+    locale) — raised UnicodeDecodeError, which recorded a CLEAN file as "could not
+    run Blender". Invalid UTF-8 is replaced (U+FFFD) here because banner/diagnostic
+    text is informational only; the RESULT payload is validated strictly by
+    ``_extract_json`` (ASCII-only), so a replacement can never certify a result."""
+    if raw is None:
+        return ""
+    if isinstance(raw, str):
+        return raw
+    return bytes(raw).decode("utf-8", errors="replace")
+
+
 def subprocess_runner(argv, timeout):
-    """Real runner: run the child, return ``(returncode, stdout, stderr)``.
+    """Real runner: run the child, return ``(returncode, stdout, stderr)`` as text
+    decoded as UTF-8 (never the locale codec — AUTO-05).
 
     Raises ``subprocess.TimeoutExpired`` (the process is killed) if it runs longer
     than ``timeout`` seconds."""
-    proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
-    return proc.returncode, proc.stdout, proc.stderr
+    proc = subprocess.run(argv, capture_output=True, timeout=timeout)
+    return (proc.returncode, decode_child_output(proc.stdout),
+            decode_child_output(proc.stderr))
 
 
 def _extract_json(stdout):
-    """Pull the marker-delimited JSON object out of a child's stdout, or None."""
+    """Pull the marker-delimited JSON object out of a child's stdout, or None.
+
+    The child serialises with ``json.dumps`` (``ensure_ascii`` default), so a
+    genuine payload is pure ASCII. Any non-ASCII character between the markers —
+    including a U+FFFD left by decoding invalid bytes — means the payload is not
+    what the child wrote, so it is rejected (None -> recorded as an error, never a
+    pass). A payload that is valid JSON but not an object is rejected too."""
     if not stdout:
         return None
     i = stdout.find(_MARK_START)
@@ -117,10 +144,14 @@ def _extract_json(stdout):
     j = stdout.find(_MARK_END, i + len(_MARK_START))
     if j == -1:
         return None
+    payload = stdout[i + len(_MARK_START):j]
+    if any(ord(ch) > 0x7F for ch in payload):
+        return None
     try:
-        return json.loads(stdout[i + len(_MARK_START):j])
+        data = json.loads(payload)
     except ValueError:
         return None
+    return data if isinstance(data, dict) else None
 
 
 def scan_file_isolated(blend_file, blender_bin, timeout=DEFAULT_TIMEOUT,

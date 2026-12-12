@@ -6,7 +6,9 @@ failsafe.batch.run_isolated_batch and proves, end to end:
   * a good .blend is scanned cleanly in its own process (exit 0),
   * a corrupt .blend is an ACTUAL failed worker, isolated as a per-file error,
   * partial recovery: the good file's result survives the bad one,
-  * a REAL timeout kills a genuinely hanging child process.
+  * a REAL timeout kills a genuinely hanging child process,
+  * (AUTO-05) a real worker with a non-ASCII file name that writes invalid UTF-8
+    bytes to stdout is still scanned clean (output decoded as UTF-8, never the locale).
 
 Usage:
   blender -b --factory-startup -P certification/render_proof/real_batch_proof.py
@@ -80,6 +82,45 @@ if "timed out" not in err:
 if agg2 != 3:
     fails.append("timeout overall exit should be 3, got %s" % agg2)
 print("real-timeout:", "OK" if "timed out" in err else "FAIL", "-", err)
+
+# ---- Part 3 (AUTO-05): REAL worker with non-ASCII + invalid UTF-8 output ----
+# The parent used to decode worker output with text=True (strict, interpreter
+# codec): an invalid byte in a worker's banner recorded a CLEAN file as "could not
+# run Blender". A real child Blender scans a .blend with a non-ASCII name and first
+# writes raw invalid bytes to stdout; the file must still come back clean.
+print("\n=== REAL AUTO-05: non-ASCII file name + invalid UTF-8 worker output ===")
+print("Parent Python utf8_mode =", sys.flags.utf8_mode)
+d3 = tempfile.mkdtemp(prefix="failsafe_realenc_")
+uname = "\u3041\u65e5\u672c_\u00e9.blend"
+shutil.copy(good, os.path.join(d3, uname))
+_orig3 = batch.build_child_argv
+
+
+def _noisy_argv(b, f, **k):
+    argv = _orig3(b, f, **k)
+    i = argv.index("--python-expr")
+    argv[i + 1] = ("import sys as _s3\n"
+                   "_s3.stdout.buffer.write(b'worker noise \\xff\\x81\\x9d before the report\\n')\n"
+                   "_s3.stdout.flush()\n" + argv[i + 1])
+    return argv
+
+
+try:
+    batch.build_child_argv = _noisy_argv
+    agg3, txt3 = batch.run_isolated_batch(
+        d3, {"format": "json"}, blender_bin=BIN, timeout=180, source_root=REPO)
+finally:
+    batch.build_child_argv = _orig3
+print(txt3)
+data3 = json.loads(txt3)
+f3 = data3["files"][0] if data3.get("files") else {}
+enc_ok = (agg3 == 0 and f3.get("exit") == 0 and "error" not in f3
+          and os.path.basename(f3.get("file", "")) == uname)
+if not enc_ok:
+    fails.append("AUTO-05: real worker with non-ASCII name + invalid output bytes "
+                 "not clean: agg=%s %s" % (agg3, f3))
+print("real-encoding:", "OK" if enc_ok else "FAIL",
+      "- non-ASCII name + invalid worker bytes scanned clean")
 
 print("\n" + "=" * 60)
 if fails:

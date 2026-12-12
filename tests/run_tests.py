@@ -1902,6 +1902,74 @@ def batch_isolation_tests():
                 == {"a": 1}, "parsed", {"a": 1}))
     out.append(("iso extract: no markers -> None",
                 batch._extract_json("just blender output") is None, "None", None))
+
+    # ======================== AUTO-05 regressions ========================
+    # batch.subprocess_runner decoded worker output with text=True (the interpreter's
+    # locale codec, strict). A worker's non-ASCII output became mojibake, and bytes
+    # the codec cannot map raised UnicodeDecodeError, so a CLEAN file was recorded
+    # as "could not run Blender". Output is now decoded as UTF-8 (invalid bytes
+    # replaced in diagnostics only) and the RESULT payload must be pure ASCII.
+    # These drive the REAL runner on REAL worker processes.
+    import locale_cli as _lc
+    _a5_ok = _json.dumps({"exit": 0, "overall": "PASS",
+                          "summary": {"FAIL": 0, "WARNING": 0, "UNKNOWN": 0},
+                          "checks": []}).encode("ascii")
+    _a5_name = "\u3041\u65e5\u672c_\u00e9"  # hiragana (UTF-8 has 0x81), CJK, e-acute
+    _a5_banner = ("Read blend: /shots/%s.blend\n" % _a5_name).encode("utf-8")
+    _a5_mark = lambda pl: S.encode("ascii") + pl + E.encode("ascii") + b"\n"
+
+    def _a5_scan(cmd):
+        try:
+            return batch.scan_file_isolated(
+                "x.blend", "blender", timeout=60,
+                runner=lambda a, t: batch.subprocess_runner(cmd, t))
+        except Exception as exc:  # the batch must never abort on one file
+            return {"exit": "raised", "error": "%s: %s" % (type(exc).__name__, exc)}
+
+    _a5_cmd = _lc.py_emitter(_a5_banner + _a5_mark(_a5_ok))
+    _rc5, _out5, _err5 = batch.subprocess_runner(_a5_cmd, 60)
+    out.append(("AUTO-05 runner decodes a worker's UTF-8 output exactly (no mojibake)",
+                _a5_name in _out5, _out5[:60], _a5_name))
+    _pf5 = _a5_scan(_a5_cmd)
+    out.append(("AUTO-05 clean worker with non-ASCII output -> clean (exit 0, no error)",
+                _pf5.get("exit") == 0 and "error" not in _pf5,
+                _pf5.get("error") or _pf5.get("exit"), 0))
+    _pf5 = _a5_scan(_lc.py_emitter(b"banner \xff\x81 bytes\n" + _a5_mark(_a5_ok),
+                                   b"warn \xfe\x9d\n"))
+    out.append(("AUTO-05 invalid UTF-8 in worker banner/stderr is tolerated -> clean, not a false error",
+                _pf5.get("exit") == 0 and "error" not in _pf5,
+                _pf5.get("error") or _pf5.get("exit"), 0))
+    _pf5 = _a5_scan(_lc.py_emitter(_a5_mark(_a5_ok.replace(b'"PASS"', b'"PA\xffSS"'))))
+    out.append(("AUTO-05 an invalid UTF-8 byte INSIDE the result payload -> error exit 3, never a pass",
+                _pf5.get("exit") == 3 and "error" in _pf5,
+                _pf5.get("error") or _pf5.get("exit"), 3))
+    _pf5 = _a5_scan(_lc.py_emitter(_a5_mark(_a5_ok.replace(b'"PASS"',
+                                                           '"P\u00c1SS"'.encode("utf-8")))))
+    out.append(("AUTO-05 non-ASCII inside the result payload (child emits ASCII-only JSON) -> error exit 3",
+                _pf5.get("exit") == 3 and "error" in _pf5,
+                _pf5.get("error") or _pf5.get("exit"), 3))
+    _pf5 = _a5_scan(_lc.py_emitter(_a5_mark(b"[0]")))
+    out.append(("AUTO-05 a non-object JSON payload -> recorded error exit 3 (no exception aborts the batch)",
+                _pf5.get("exit") == 3 and "error" in _pf5,
+                _pf5.get("error") or _pf5.get("exit"), 3))
+    _pf5 = _a5_scan(_lc.py_emitter(b"", b"fatal \xff in \xe3\x81\x81.blend\n", 4))
+    out.append(("AUTO-05 abnormal exit with invalid/non-ASCII stderr -> error exit 3 naming the decoded detail",
+                _pf5.get("exit") == 3 and "\u3041.blend" in (_pf5.get("error") or ""),
+                _pf5.get("error"), "rc=4 ... \u3041.blend"))
+    # Locale independence: the REAL batch.py in a plain Python whose locale codec is
+    # NOT UTF-8 (cp1252 on the Windows runners, ISO-8859-x elsewhere).
+    _a5_enc = _lc.child_locale_encoding()
+    out.append(("AUTO-05 precondition: the locale regressions run under a NON-UTF-8 locale encoding (child reports %s)" % _a5_enc,
+                _lc.locale_is_non_utf8(), "non-utf8", _a5_enc))
+    _lrc, _ld, _lerr = _lc.run_batch_runner(_a5_cmd)
+    _lpf = (_ld or {}).get("pf") or {}
+    _ltx = (_ld or {}).get("text") or {}
+    out.append(("AUTO-05 under a non-UTF-8 locale: clean worker with non-ASCII output -> clean (exit 0, no error)",
+                _lrc == 0 and _lpf.get("exit") == 0 and "error" not in _lpf,
+                _lpf.get("error") or _lpf.get("exit") or _lerr[-120:], 0))
+    out.append(("AUTO-05 under a non-UTF-8 locale: runner decodes the worker's UTF-8 exactly (no mojibake)",
+                _a5_name in (_ltx.get("out") or ""),
+                _ltx.get("raised") or (_ltx.get("out") or "")[:60], _a5_name))
     return out
 
 
@@ -7816,7 +7884,7 @@ EXPECTED_GROUP_COUNTS = {
     "new_feature_tests": 61,
     "baseline_tests": 25,
     "batch_adversarial_tests": 8,
-    "batch_isolation_tests": 25,
+    "batch_isolation_tests": 35,
     "review_blocker_tests": 18,
     "integrity_header_tests": 10,
     "cache_coverage_tests": 12,

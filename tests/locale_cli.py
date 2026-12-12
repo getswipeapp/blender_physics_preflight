@@ -113,3 +113,48 @@ def py_emitter(out=b"", err=b"", rc=0):
     code = ("import sys; o=sys.stdout.buffer; o.write(%r); o.flush(); "
             "e=sys.stderr.buffer; e.write(%r); e.flush(); sys.exit(%d)" % (out, err, rc))
     return [sys.executable, "-I", "-c", code]
+
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# AUTO-05: load the REAL failsafe/batch.py in a plain (non-Blender) Python under the
+# non-UTF-8 locale. batch.py's only package dependency is ``cli``'s exit-code
+# constants / aggregate_exit, stubbed here with the same values, so the module under
+# test is byte-for-byte the product file and runs with a locale-encoding interpreter
+# (Blender itself forces Python UTF-8 mode, which would hide a locale dependence).
+_BATCH_CHILD = r'''
+import importlib.util, json, os, sys, types
+repo, cmd = sys.argv[1], json.loads(sys.argv[2])
+pkg = types.ModuleType("failsafe"); pkg.__path__ = [os.path.join(repo, "failsafe")]
+sys.modules["failsafe"] = pkg
+cli = types.ModuleType("failsafe.cli")
+cli.EXIT_CLEAN, cli.EXIT_BLOCKING, cli.EXIT_UNVERIFIED, cli.EXIT_USAGE = 0, 1, 2, 3
+cli.aggregate_exit = lambda codes: max(codes) if codes else 0
+sys.modules["failsafe.cli"] = cli; pkg.cli = cli
+spec = importlib.util.spec_from_file_location(
+    "failsafe.batch", os.path.join(repo, "failsafe", "batch.py"))
+b = importlib.util.module_from_spec(spec); sys.modules["failsafe.batch"] = b
+spec.loader.exec_module(b)
+pf = b.scan_file_isolated("x.blend", "blender", timeout=60,
+                          runner=lambda a, t: b.subprocess_runner(cmd, t))
+try:
+    rc, out, err = b.subprocess_runner(cmd, 60)
+    text = {"rc": rc, "out": out, "err": err}
+except Exception as exc:
+    text = {"raised": "%s: %s" % (type(exc).__name__, exc)}
+print(json.dumps({"pf": pf, "text": text}))
+'''
+
+
+def run_batch_runner(cmd):
+    """AUTO-05: run the REAL ``failsafe.batch.subprocess_runner`` / ``scan_file_isolated``
+    on worker command ``cmd`` inside a Python whose locale encoding is NON-UTF-8.
+    Returns (returncode, result_dict_or_None, stderr_text)."""
+    import json
+    env, _enc = non_utf8_env()
+    p = subprocess.run([sys.executable, "-I", "-c", _BATCH_CHILD, REPO, json.dumps(cmd)],
+                       env=env, capture_output=True, timeout=180)
+    try:
+        data = json.loads(p.stdout.decode("ascii"))
+    except ValueError:
+        data = None
+    return p.returncode, data, p.stderr.decode("utf-8", "replace")

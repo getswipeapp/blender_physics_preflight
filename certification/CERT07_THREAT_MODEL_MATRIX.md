@@ -72,7 +72,7 @@ Seven untagged baseline gate self-checks (R17 era) also support classes 1, 2, 3 
 5. GPU or driver nondeterminism in real bakes.
 6. **Multi-field coordinated tampering.** The §2.2.4 guarantee covers single-field invalid mutations; a set of several consistent forged fields is not claimed rejected.
 7. **Legitimately different but internally consistent values.** These certify by design; the gate rejects inconsistency, not difference.
-8. **Product-side encoding.** `failsafe/batch.py` decodes worker stdout with the locale encoding (`text=True`). This is a product follow-up outside the certification gate, and it is unchanged.
+8. **Product-side encoding.** At closure, `failsafe/batch.py` decoded worker stdout with the interpreter codec (`text=True`). This was a product follow-up outside the certification gate. *Update (2026-12-12): fixed as AUTO-05; see §7.*
 9. **Product correctness of the 27 checks.** This is covered by the product regressions (R10–R16 and others), not by this matrix.
 
 ## 4. Known limits of the evidence in this matrix
@@ -97,6 +97,14 @@ Seven untagged baseline gate self-checks (R17 era) also support classes 1, 2, 3 
 - **Shared system:** both reviews came from the same reviewing system. They ran in separate sessions, and the second was not anchored on the first.
 
 ---
+
+## 7. Post-closure changes (§2.2.6 reopen scope)
+
+| Date | Change | Files | What it reopens | What it does not touch |
+|---|---|---|---|---|
+| 2026-12-12 | **AUTO-05:** batch worker output decoded as UTF-8; result payload validated ASCII-only and as a JSON object | `failsafe/batch.py`; tests in `tests/run_tests.py` (batch_isolation_tests +10) and `tests/locale_cli.py`; Part 3 of `certification/render_proof/real_batch_proof.py` | The isolated-batch area: its product code and the real multi-process proof that feeds the class-4 marker gate. A scoped independent review is required. | The gate (`tests/gate_check.py`), the capture wrapper, the workflow and acceptance are byte-identical to `d232345`. Classes 1–16 keep their recorded evidence; the class-4 marker logic is unchanged and only its input proof gained a part. |
+
+The rows of §2 above are a record of `d232345` and are not edited after closure.
 
 ## Appendix — every named regression, by class
 

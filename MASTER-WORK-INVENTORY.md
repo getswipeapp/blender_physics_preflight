@@ -3,6 +3,12 @@
 > **DRAFT for independent review. Nothing here authorizes a merge, publication, or
 > spend.** Planning/reconciliation document, not a release.
 >
+> **Rev 16 (2026-12-12): AUTO-05 implemented; product phase started.** The owner approved
+> AUTO-05, then COMP-04. AUTO-05 changes `failsafe/batch.py` and adds batch regressions plus a
+> third part to the real multi-process proof. Under §2.2.6 this reopens certification **for the
+> batch area only**; every other area keeps its `d232345` evidence. The AUTO-05 candidate goes to
+> a scoped independent review. COMP-04 is in progress (see §3).
+>
 > **Certification status (rev 15, 2026-12-11): CERTIFICATION HARDENING CLOSED.** The
 > owner approved the §2.2 criterion and recorded closure. The **certified code SHA is
 > `d23234548e336ddc06bbaaab7f4ab4bf2caeb44a`** (`d232345`, R54).
@@ -13,7 +19,7 @@
 > - **CERT-07:** the bounded matrix is published as `certification/CERT07_THREAT_MODEL_MATRIX.md`. It states per class which discrimination evidence is a recorded reverse-run and which is only a builder-recorded pre-fix reproduction.
 > - **What this revision changed:** it is a documentation-only commit on top of `d232345` and changes no executable code.
 > - **Reopen rule (§2.2.6):** any later certification-relevant code change reopens certification.
-> - **Outstanding product follow-up:** AUTO-05.
+> - **Outstanding product follow-up:** AUTO-05 (implemented in rev 16; scoped review pending).
 >
 > *(rev 14, 2026-12-11):* independent review of the R53
 > candidate `0ed6521` returned **FAIL** (R53-1 judged sound): the CI workflow captured
@@ -468,13 +474,13 @@ proven rollback — including any EXTERNAL files touched.**
 | AUTO-02 | Opt-in "check before render" banner (non-blocking) | DONE | P1 | — | Synchronous, non-cancelling console warning | `handlers.py` | — |
 | AUTO-03 | Render-manager integration (Deadline/Flamenco/CLI hooks + docs) | OUTSTANDING | P2 | AUTO-01 | Documented integration + sample for ≥1 manager | — | 2–4 |
 | AUTO-04 | Config file / saved profiles / per-project settings | OUTSTANDING | P2 | RPF-10 | Persisted, versioned config | — | 2–3 |
-| AUTO-05 | **Batch worker output decoding** (product follow-up, found during the R53/R54 encoding audit). `failsafe/batch.py:106` reads worker stdout with `text=True`, i.e. in the locale encoding, so on a non-UTF-8 Windows locale a non-ASCII path or finding can be mis-decoded. | OUTSTANDING | P1 | AUTO-01 | Worker output is decoded as strict UTF-8, with the worker writing UTF-8 explicitly. Undecodable output becomes a per-file "Couldn't verify", never a silent replacement. Regression runs under a non-UTF-8 locale. | R53/R54 notes, CERT-07 matrix §3.8 | 0.5–1 |
+| AUTO-05 | **Batch worker output decoding** (product follow-up, found during the R53/R54 encoding audit). `failsafe/batch.py` read worker stdout/stderr with `text=True` (the interpreter codec, strict): an invalid UTF-8 byte in a worker's banner — or, outside Python UTF-8 mode, a non-ASCII byte the locale codec cannot map — recorded a CLEAN file as "could not run Blender" (a false error, never a false pass); a non-object JSON payload aborted the whole batch. | **IMPLEMENTED 2026-12-12 — scoped independent review pending (§2.2.6: batch area only)** | P1 | AUTO-01 | *(revised rev 16; the rev 15 wording asked for strict decoding of all output — see the AUTO-05 notes for why)* Worker output is decoded as UTF-8, never the locale codec. The RESULT payload is validated strictly: invalid or non-ASCII bytes, or a non-object, make that file a per-file error (exit 3), never a pass and never a batch abort. Invalid bytes outside the payload (diagnostics only) are tolerated. Regressions run on real worker processes and under a non-UTF-8 locale; the real multi-process proof covers a non-ASCII file name plus invalid worker bytes. | `research/FLUID_GN_CACHE_NOTES.md` § AUTO-05; suite 1097/1097; reverse-run 5 discriminating failures; CI `48918247219` (temp `a05-ci`, code tree identical): 4×1097/1097, acceptance 138/138, real batch proof incl. Part 3 | 0.5–1 |
 | ENG-01 | **Stale-scan invalidation** (results marked stale when the scene changes after a scan) | OUTSTANDING | P1 | — | Edit after scan → results flagged stale, not shown as current | — | 1–2 |
 | UI-01 | Viewport panel: scan, select, explain, export, save baseline | DONE | P1 | — | Operators registered + tested | `ui.py`, `operators.py` | — |
 | UI-02 | Usability testing (beginner users) + polish pass | PARTIAL | P1 | UI-01 | Findings from ≥3 users folded in | — | 2–4 |
 | UI-03 | Results grouping/filtering/severity sort | PARTIAL | P2 | UI-01 | Large-scene UX validated | `ui.py` | 1–2 |
 | UI-04 | **Cancellation** of long scans (responsive stop) | OUTSTANDING | P1 | UI-01 | A long scan is cancellable without a hang or partial-corrupt state | — | 1–2 |
-| QA-01 | Headless assertion suite (1087 cases) + 4-version matrix | DONE | P0 | — | 1087/0 on 4 versions via CI (`48808318737`) | `run_tests.py`, CI | — |
+| QA-01 | Headless assertion suite (1097 cases since AUTO-05; 1087 at certification) + 4-version matrix | DONE | P0 | — | 1097/0 on 4 versions via CI (`48918247219`); 1087/0 at `d232345` (`48808318737`) | `run_tests.py`, CI | — |
 | QA-02 | GUI/operator automated coverage | PARTIAL | P1 | — | Operators exercised headlessly + a real GUI pass | `win_acceptance.py` | 2–3 |
 | QA-03 | **Cross-platform CI established EARLY, then run THROUGHOUT** (macOS + Linux CI alongside Windows, a foundation before expanded checks — not a late phase) | PARTIAL | **P0** | — | macOS+Linux CI stood up before RPF work; every feature then lands green on Win+mac+Linux as it ships | Windows CI only | 2–3 + ongoing |
 | QA-04 | Local four-version Mac matrix (4.2.9/4.5.9/5.0.1 builds absent) | OUTSTANDING | P2 | — | Builds installed; `run_all_versions.sh` green locally | README | 0.5 |

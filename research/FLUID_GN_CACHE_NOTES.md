@@ -1985,6 +1985,108 @@ restored. No merge, publication, or spending.
 
 
 ================================================================================
+AUTO-05 — BATCH WORKER OUTPUT DECODED AS UTF-8, NOT THE INTERPRETER CODEC. 2026-12-12.
+================================================================================
+Product fix, after certification closure on d232345. Owner-authorized ("fix the
+encoding defect, add regression coverage, rerun the required CI tests and submit
+the affected functionality for independent review"). Under §2.2.6 this reopens
+certification ONLY for the touched area: the isolated batch path (failsafe/batch.py)
+and its real multi-process proof. Every other certified area keeps its d232345
+evidence; the gate (tests/gate_check.py), the capture wrapper and the workflow are
+unchanged.
+
+DEFECT. failsafe/batch.py subprocess_runner captured each worker with
+subprocess.run(..., text=True): the parent decoded worker stdout/stderr with the
+interpreter's preferred codec, errors="strict".
+  * Inside Blender the parent runs in Python UTF-8 mode (Blender forces it; verified
+    locally: sys.flags.utf8_mode=1 and preferred encoding utf-8 under LC_ALL=C and
+    ISO8859-1 on 5.2.3 macOS; the Windows CI proof prints the parent's utf8_mode).
+    There the codec is strict UTF-8, so ANY invalid UTF-8 byte in a worker's output
+    (e.g. a non-UTF-8 file name byte echoed by Blender on Linux, or add-on noise)
+    raised UnicodeDecodeError, caught as "could not run Blender on this file":
+    a CLEAN file recorded as an error (exit 3). Fail-closed, but a false error.
+  * In an interpreter NOT in UTF-8 mode the codec is the locale's (cp1252 on Windows,
+    ISO-8859-x / ASCII elsewhere): non-ASCII worker output became mojibake, or raised
+    for bytes the codec cannot map (cp1252 0x81/0x8D/0x8F/0x90/0x9D — e.g. inside the
+    UTF-8 of U+3041), with the same false error.
+  * Found while fixing: a payload that is valid JSON but not an object (e.g. [0])
+    raised AttributeError out of scan_file_isolated and aborted the WHOLE batch
+    instead of recording one file's error.
+No path made a bad result certify: the result JSON is ASCII-only (json.dumps with
+ensure_ascii), so the defect was false errors and mis-decoded diagnostics, not a
+false pass.
+
+FIX (failsafe/batch.py only):
+  * subprocess_runner captures BYTES and decodes them with decode_child_output():
+    UTF-8, invalid bytes replaced (U+FFFD). Replacement is confined to banner and
+    diagnostic text, which never decides a verdict.
+  * _extract_json validates the RESULT payload strictly: any non-ASCII character
+    between the markers (including a U+FFFD left by an invalid byte) rejects it, and
+    a payload that is not a JSON object is rejected. Rejected -> "scan produced no
+    result" -> per-file error, exit 3. Never a pass, never a batch abort.
+  * The child command is unchanged.
+
+ACCEPTANCE CRITERION — DEVIATION, RECORDED FOR THE REVIEWER. Rev 15 wrote: "decoded
+as strict UTF-8 … undecodable output becomes a per-file Couldn't verify". As
+implemented, strictness applies to the RESULT payload (invalid or non-ASCII ->
+per-file error), while undecodable bytes OUTSIDE the payload are tolerated. Reason:
+strict decoding of Blender's own banner is exactly what produced the false error;
+the banner carries no verdict. The inventory criterion is revised to match; the
+reviewer is asked to challenge this choice.
+
+REGRESSIONS (tests/run_tests.py batch_isolation_tests, +10 -> group 35, suite
+1087 -> 1097). Each drives the REAL subprocess_runner on a REAL worker process
+(tests/locale_cli.py py_emitter):
+  1 UTF-8 worker output (hiragana, CJK, e-acute in a path) decoded exactly;
+  2 clean worker with that output -> exit 0, no error;
+  3 invalid UTF-8 in worker banner AND stderr -> still clean (not a false error);
+  4 invalid UTF-8 byte INSIDE the payload -> error exit 3;
+  5 non-ASCII inside the payload -> error exit 3;
+  6 non-object JSON payload -> recorded error exit 3, no exception;
+  7 abnormal exit with invalid/non-ASCII stderr -> error exit 3 naming the decoded
+    detail;
+  8 precondition: the locale child reports a NON-UTF-8 encoding;
+  9 the REAL batch.py loaded in a plain Python under that non-UTF-8 locale (cli's
+    exit constants stubbed with identical values; locale_cli.run_batch_runner):
+    clean worker with non-ASCII output -> clean;
+ 10 same, the runner's decoded text is exact (no mojibake).
+Real multi-process proof (certification/render_proof/real_batch_proof.py) Part 3:
+a REAL child Blender scans a .blend named with hiragana/CJK/e-acute and first writes
+raw invalid bytes (0xFF 0x81 0x9D) to stdout; the file must come back clean (exit 0)
+with its exact name. The proof's marker and gate step are unchanged.
+
+REVERSE-RUN (D1), local Blender 5.2.3 macOS, fix reverted to d232345's batch.py with
+the new tests in place:
+  * suite: 1092 passed / 5 FAILED (tests 3, 5, 6, 7, 10). Test 6 failed with the
+    AttributeError batch abort; tests 3/7 with "could not run Blender … can't decode".
+  * real proof: exit 1, "REAL BATCH PROOF: FAILED", the non-ASCII + invalid-byte file
+    recorded as exit 3.
+  Not discriminating on this host: test 9 (ISO-8859-1 maps every byte, so the
+  unfixed code mis-decodes without raising — test 10 catches that); on the Windows
+  runners the cp1252 child would raise on 0x81. Tests 1, 2, 4 pass on both (they
+  pin behaviour that must not regress).
+With the fix: suite 1097/1097 (SUITE_DONE … expected=1097, GATE PASS) and real proof
+"ALL CHECKS PASSED (real subprocesses)", GATE PASS (marker), captured raw by
+tests/capture_raw.py.
+
+CI: four-version Windows run 48918247219 on the temporary branch a05-ci (head
+37a6818; its code tree is byte-identical to this commit, only the workflow trigger
+differed; branch deleted after). Every job succeeded; log content verified by
+re-running the gate on the downloaded artifacts:
+  * 4.2.9 / 4.5.9 / 5.0.1 / 5.2.3: SUITE_DONE passed=1097 failed=0 expected=1097
+    ok=yes, GATE PASS; all 10 AUTO-05 lines PASS on each version, and the locale
+    child reports cp1252 (so tests 9/10 discriminate there: the unfixed code raises on
+    0x81).
+  * real_batch_win_5.2.3: "Parent Python utf8_mode = 1" (Blender forces UTF-8 mode on
+    Windows too), "real-encoding: OK", ALL CHECKS PASSED (real subprocesses), GATE PASS.
+  * acceptance 5.2.3: ACCEPT_DONE passed=138 expected=138 ok=yes (unchanged).
+  Artifact SHA-256 are listed in the review handoff.
+
+Not changed: gate_check.py, capture_raw.py, win_acceptance.py, the workflow. No merge,
+publication, or spending.
+
+
+================================================================================
 CERTIFICATION CLOSURE (documentation only, after R54). 2026-12-11.
 ================================================================================
 The certified code SHA is d23234548e336ddc06bbaaab7f4ab4bf2caeb44a (d232345, R54).
