@@ -756,3 +756,165 @@ def c36_disk_space(ctx, mk):
                         "a long render.")]
     return [mk(Status.PASS, "Fits even uncompressed: up to %.2f GB for %d frame(s), "
                "%.1f GB free." % (need / gib, n, free / gib))]
+
+
+# -------------------------------------------------------------------- 37 ----
+_NO_ALPHA_FORMATS = {"JPEG", "BMP", "CINEON", "DPX", "HDR", "JPEG2000"}
+_MOVIE_WARN_FRAMES = 100
+
+
+def _active_strips(scene):
+    ed = scene.sequence_editor
+    if ed is None:
+        return []
+    coll = ed.strips if hasattr(ed, "strips") else getattr(ed, "sequences", [])
+    return [s for s in coll if not getattr(s, "mute", False)]
+
+
+@check(37, "Output settings won't change the result", GROUP_RENDER,
+       name_warn="Output settings will change the result",
+       name_unknown="Output settings couldn't be checked")
+def c37_output_safety(ctx, mk):
+    """RPF-09 (COMP-04 scope). Settings that silently make the delivered frames
+    differ from the scene: a render region, resolution below 100%, Simplify, a
+    Cycles time limit, a transparent film written to a format without alpha, the
+    Video Sequencer replacing the 3D render (verified with a real render: an
+    enabled Sequencer with a strip outputs the strip, not the scene), and long
+    renders straight to a movie container (a crash loses the whole file)."""
+    if getattr(ctx, "role", "render") != "render":
+        return []
+    scene = ctx.scene
+    r = scene.render
+    out = []
+    if r.use_border:
+        out.append(mk(Status.WARNING, "A render region is set: only %s of the frame "
+                      "will be rendered." % ("a cropped part" if r.use_crop_to_border
+                                             else "part"),
+                      hint="Output Properties > Format: turn off Render Region."))
+    if r.resolution_percentage < 100:
+        out.append(mk(Status.WARNING, "Resolution scale is %d%%, so frames render at "
+                      "%dx%d instead of %dx%d." % (
+                          r.resolution_percentage,
+                          int(r.resolution_x * r.resolution_percentage / 100),
+                          int(r.resolution_y * r.resolution_percentage / 100),
+                          r.resolution_x, r.resolution_y),
+                      hint="Set the resolution % to 100 for the final render."))
+    if r.use_simplify:
+        out.append(mk(Status.WARNING, "Simplify is on: render subdivision, child "
+                      "particles and/or textures may be reduced in the final frames.",
+                      hint="Render Properties > Simplify: turn it off for the final "
+                           "render (or confirm its Render settings)."))
+    cy = getattr(scene, "cycles", None)
+    if r.engine == "CYCLES" and cy is not None and getattr(cy, "time_limit", 0) > 0:
+        out.append(mk(Status.WARNING, "Cycles time limit is %.1f s per frame: frames "
+                      "stop early and noise varies from frame to frame." % cy.time_limit,
+                      hint="Render Properties > Sampling: set Time Limit to 0."))
+    im = r.image_settings
+    if r.film_transparent:
+        fmt = getattr(im, "file_format", "")
+        if fmt in _NO_ALPHA_FORMATS or getattr(im, "color_mode", "RGBA") != "RGBA":
+            out.append(mk(Status.WARNING, "The film is transparent but the output (%s, "
+                          "%s) has no alpha channel, so the transparency is lost."
+                          % (fmt, getattr(im, "color_mode", "?")),
+                          hint="Use PNG/EXR with RGBA, or turn off Film > Transparent."))
+    strips = _active_strips(scene)
+    if r.use_sequencer and strips:
+        out.append(mk(Status.WARNING, "The Video Sequencer has %d strip(s) and is "
+                      "enabled for rendering, so the output is the sequencer edit, not "
+                      "the 3D scene." % len(strips),
+                      hint="Output Properties > Post Processing: turn off Sequencer to "
+                           "render the scene."))
+    n = len(range(scene.frame_start, scene.frame_end + 1, max(1, scene.frame_step)))
+    if getattr(r, "is_movie_format", False) and n > _MOVIE_WARN_FRAMES:
+        out.append(mk(Status.WARNING, "%d frames render straight into a movie file: a "
+                      "crash or stop loses the whole movie, and it can't be resumed."
+                      % n, hint="Render an image sequence, then encode the movie."))
+    if not out:
+        return [mk(Status.PASS, "Output settings deliver the full frame as set up.")]
+    return out
+
+
+# -------------------------------------------------------------------- 38 ----
+_POINTCACHE_SIMS = {"CLOTH", "SOFT_BODY"}
+
+
+# Modifiers that only move existing vertices (never add or remove any). A
+# viewport/render difference in one of these does NOT invalidate a point-cache bake
+# after it: the cache overwrites positions and the vertex count still matches
+# (proved with a real render in the suite).
+_DEFORM_ONLY = {"ARMATURE", "CAST", "CURVE", "DISPLACE", "HOOK", "LAPLACIANDEFORM",
+                "LATTICE", "MESH_DEFORM", "SHRINKWRAP", "SIMPLE_DEFORM", "SMOOTH",
+                "CORRECTIVE_SMOOTH", "LAPLACIANSMOOTH", "SURFACE_DEFORM", "WARP",
+                "WAVE", "MESH_CACHE", "NORMAL_EDIT", "WEIGHTED_NORMAL", "UV_PROJECT",
+                "UV_WARP", "VERTEX_WEIGHT_EDIT", "VERTEX_WEIGHT_MIX",
+                "VERTEX_WEIGHT_PROXIMITY", "DATA_TRANSFER", "COLLISION"}
+
+
+def _topology_differs(mod):
+    """'yes' if this modifier gives a different VERTEX COUNT in the render than in
+    the viewport, 'maybe' for Geometry Nodes (can't tell without evaluating), else
+    None."""
+    if mod.type in _DEFORM_ONLY:
+        return None
+    if mod.type in ("SUBSURF", "MULTIRES"):
+        if mod.show_viewport != mod.show_render:
+            return "yes"
+        vp = getattr(mod, "levels", None)
+        rd = getattr(mod, "render_levels", None)
+        return "yes" if (vp is not None and rd is not None and vp != rd) else None
+    if mod.show_viewport != mod.show_render:
+        return "maybe" if mod.type == "NODES" else "yes"
+    return None
+
+
+@check(38, "Physics sees the same input in the render", GROUP_RENDER,
+       name_bad="The render will ignore a simulation",
+       name_warn="A simulation helper will show in the render")
+def c38_physics_vs_render(ctx, mk):
+    """PHYS-05 (COMP-04). Verified with a real render: a Subdivision modifier BEFORE
+    Cloth with a different render level makes the render evaluate a different vertex
+    count from the bake, so the bake is silently ignored and the cloth renders at
+    rest (FAIL). Also: a fluid flow emitter that will render as a solid mesh."""
+    if getattr(ctx, "role", "render") != "render":
+        return []
+    out = []
+    checked = 0
+    for o in ctx.scene.objects:
+        mods = list(o.modifiers)
+        for i, m in enumerate(mods):
+            if m.type not in _POINTCACHE_SIMS:
+                continue
+            checked += 1
+            yes = [p.name for p in mods[:i] if _topology_differs(p) == "yes"]
+            maybe = [p.name for p in mods[:i] if _topology_differs(p) == "maybe"]
+            if yes:
+                out.append(mk(Status.FAIL, "Modifier(s) %s before %s give a different "
+                              "vertex count in the render than in the viewport, so the "
+                              "bake no longer fits and the render ignores it (the %s "
+                              "renders un-simulated)." % (
+                                  ", ".join("'%s'" % n for n in yes), m.name,
+                                  m.type.replace("_", " ").lower()),
+                              object_name=o.name,
+                              hint="Give them the same viewport and render settings "
+                                   "(levels, and enabled in both), or move them after "
+                                   "the simulation, then re-bake."))
+            elif maybe:
+                out.append(mk(Status.WARNING, "Geometry Nodes modifier(s) %s before %s "
+                              "are set differently for viewport and render; if they "
+                              "change the vertex count the render will ignore the bake."
+                              % (", ".join("'%s'" % n for n in maybe), m.name),
+                              object_name=o.name,
+                              hint="Enable them identically in viewport and render, or "
+                                   "move them after the simulation."))
+        for m in mods:
+            if m.type != "FLUID" or getattr(m, "fluid_type", "") != "FLOW":
+                continue
+            checked += 1
+            if not o.hide_render and o.type == "MESH":
+                out.append(mk(Status.WARNING, "Fluid flow emitter will render as a solid "
+                              "mesh.", object_name=o.name,
+                              hint="Disable it in renders (camera icon); it still emits."))
+    if not out and checked:
+        return [mk(Status.PASS, "Simulations see the same input in the render as when "
+                   "baked.")]
+    return out

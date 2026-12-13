@@ -4957,8 +4957,8 @@ def gate_selfcheck_tests():
     finally:
         gc.REGISTERED_CHECKS = real
     res.append(("gate_check: the declared complete-report count is restored to the "
-                "product's 36 after the 27-check self-test fixture",
-                gc.REGISTERED_CHECKS == 36 and real == 36, gc.REGISTERED_CHECKS, 36))
+                "product's 38 after the 27-check self-test fixture",
+                gc.REGISTERED_CHECKS == 38 and real == 38, gc.REGISTERED_CHECKS, 38))
     return res
 
 
@@ -8538,7 +8538,7 @@ def render_readiness_tests():
     sc = bpy.context.scene
     try:
         seq = sc.sequence_editor_create()
-        strips = getattr(seq, "strips", None) or seq.sequences
+        strips = seq.strips if hasattr(seq, "strips") else seq.sequences
         strips.new_sound("snd", os.path.join(tmp, "missing2.wav"), 1, 1)
     except Exception:
         snd.use_fake_user = False
@@ -8629,8 +8629,8 @@ def render_readiness_tests():
     sc = bpy.context.scene
     if os.name == "nt":
         import string
-        used = {d[0].upper() for d in os.popen("wmic logicaldisk get name").read().split() if d[1:2] == ":"}
-        free = next((L for L in reversed(string.ascii_uppercase) if L not in used and not os.path.exists(L + ":\\")), "Q")
+        free = next((L for L in reversed(string.ascii_uppercase)
+                     if not os.path.exists(L + ":\\")), None)
         sc.render.filepath = free + ":\\renders\\f_"
         add("#30 an unusable output location (missing drive on Windows / read-only "
             "folder on POSIX) is a FAIL", st(30) == Status.FAIL, st(30), Status.FAIL)
@@ -8700,9 +8700,9 @@ def render_readiness_tests():
     # ---------------- registry / docs -----------------------------------------
     from failsafe import help_text
     ids = [m.id for m in eng.CHECKS if m.group == eng.GROUP_RENDER]
-    add("the Render Readiness group is #28-#36, each with a 'why' line",
-        ids == list(range(28, 37)) and all(i in help_text.HELP for i in ids), ids,
-        list(range(28, 37)))
+    add("the Render Readiness group is #28-#38, each with a 'why' line",
+        ids == list(range(28, 39)) and all(i in help_text.HELP for i in ids), ids,
+        list(range(28, 39)))
     return out
 
 
@@ -8733,6 +8733,12 @@ def render_basics_tests():
         scene.render.resolution_percentage = 100
 
     def comp_tree(scene):
+        # The 5.x compositor defaults to the GPU; rendering it on a GPU-less machine
+        # (the Windows CI runner) CRASHES Blender (bisected: RE_engine_render ->
+        # DRW_render_context_enable -> WM_init_gpu). The ground truth only needs the
+        # compositor's file behaviour, so run it on the CPU everywhere.
+        if hasattr(scene.render, "compositor_device"):
+            scene.render.compositor_device = "CPU"
         if hasattr(scene, "compositing_node_group"):
             t = bpy.data.node_groups.new("Comp", "CompositorNodeTree")
             scene.compositing_node_group = t
@@ -8979,6 +8985,175 @@ def render_basics_tests():
     return out
 
 
+def output_physics_render_tests():
+    """#37 output safety (RPF-09) and #38 physics vs render (PHYS-05), each rule that
+    depends on Blender behaviour proved with a REAL render on every CI version."""
+    from failsafe import engine as eng
+    out = []
+
+    def add(label, ok, got, want):
+        out.append(("COMP04 " + label, bool(ok), got, want))
+
+    def res_for(cid):
+        res = eng.run_all(bpy.context)
+        return worst_for_check(res, cid), [r.message for r in res if r.check_id == cid]
+
+    def tiny(scene):
+        scene.render.engine = "CYCLES"
+        try:
+            scene.cycles.samples = 1
+            scene.cycles.device = "CPU"
+        except Exception:
+            pass
+        scene.render.resolution_x = scene.render.resolution_y = 8
+        scene.render.resolution_percentage = 100
+        scene.view_settings.view_transform = "Standard"
+
+    tmp = tempfile.mkdtemp(prefix="failsafe_c04_")
+
+    # ---------------- #37 output safety -----------------------------------------
+    fixtures.reset()
+    st, m = res_for(37)
+    add("#37 default output settings pass", st == Status.PASS, (st, m[:1]), Status.PASS)
+    sc = bpy.context.scene
+    cases = (("render region", lambda: setattr(sc.render, "use_border", True), "render region"),
+             ("resolution below 100%", lambda: setattr(sc.render, "resolution_percentage", 50), "50%"),
+             ("Simplify", lambda: setattr(sc.render, "use_simplify", True), "Simplify"))
+    for label, fn, needle in cases:
+        fixtures.reset(); sc = bpy.context.scene; fn()
+        st, m = res_for(37)
+        add("#37 %s is a WARNING" % label, st == Status.WARNING and any(needle.lower() in x.lower() for x in m),
+            (st, m[:1]), "WARNING")
+    fixtures.reset(); sc = bpy.context.scene
+    sc.render.engine = "CYCLES"; sc.cycles.time_limit = 2.0
+    st, m = res_for(37)
+    add("#37 a Cycles time limit is a WARNING", st == Status.WARNING and any("time limit" in x.lower() for x in m),
+        (st, m[:1]), "WARNING")
+    fixtures.reset(); sc = bpy.context.scene
+    sc.render.film_transparent = True
+    sc.render.image_settings.file_format = "JPEG"
+    st, m = res_for(37)
+    add("#37 transparent film to JPEG (no alpha) is a WARNING", st == Status.WARNING
+        and any("alpha" in x for x in m), (st, m[:1]), "WARNING")
+    sc.render.image_settings.file_format = "PNG"; sc.render.image_settings.color_mode = "RGBA"
+    st, m = res_for(37)
+    add("#37 guard: transparent film to PNG RGBA passes", st == Status.PASS, (st, m[:1]), Status.PASS)
+    # Sequencer override: ground truth with a real render
+    fixtures.reset(); sc = bpy.context.scene; tiny(sc); sc.frame_start = sc.frame_end = 1
+    ed = sc.sequence_editor_create()
+    strips = ed.strips if hasattr(ed, "strips") else ed.sequences
+    stp = strips.new_effect("Red", "COLOR", channel=1, frame_start=1, length=5)
+    stp.color = (1.0, 0.0, 0.0)
+    sc.render.use_sequencer = True
+    sc.render.filepath = os.path.join(tmp, "vse.png")
+    bpy.ops.render.render(write_still=True)
+    r = bpy.data.images.load(sc.render.filepath); px = list(r.pixels[0:3]); bpy.data.images.remove(r)
+    st, m = res_for(37)
+    add("#37 ground truth: an enabled Sequencer with a strip replaces the 3D render, and "
+        "Failsafe warns", px[0] > 0.9 and px[1] < 0.1 and st == Status.WARNING
+        and any("Sequencer" in x for x in m), ([round(v, 2) for v in px], st), "red + WARNING")
+    sc.render.use_sequencer = False
+    st, m = res_for(37)
+    add("#37 guard: strips present but Sequencer off for render passes", st == Status.PASS,
+        (st, m[:1]), Status.PASS)
+    fixtures.reset(); sc = bpy.context.scene
+    _ims = sc.render.image_settings
+    if hasattr(_ims, "media_type"):
+        _ims.media_type = "VIDEO"
+    _ims.file_format = "FFMPEG"
+    sc.frame_start, sc.frame_end = 1, 250
+    st, m = res_for(37)
+    add("#37 a long render straight to a movie file is a WARNING", st == Status.WARNING
+        and any("movie" in x for x in m), (st, m[:1]), "WARNING")
+    sc.frame_end = 50
+    st, m = res_for(37)
+    add("#37 guard: a short movie render passes", st == Status.PASS, (st, m[:1]), Status.PASS)
+
+    # ---------------- #38 physics vs render (ground truth) ----------------------
+    def cloth_scene(render_levels, pre=None):
+        fixtures.reset()
+        sc = bpy.context.scene; tiny(sc); sc.frame_start, sc.frame_end = 1, 40
+        sc.world = bpy.data.worlds.new("W"); sc.world.use_nodes = True
+        sc.world.node_tree.nodes["Background"].inputs[0].default_value = (0, 0, 0, 1)
+        bpy.ops.mesh.primitive_plane_add(size=6, location=(0, 0, 0))
+        o = bpy.context.active_object
+        mat = bpy.data.materials.new("E"); mat.use_nodes = True; nt = mat.node_tree
+        for n in list(nt.nodes):
+            nt.nodes.remove(n)
+        em = nt.nodes.new("ShaderNodeEmission"); em.inputs[0].default_value = (1, 1, 1, 1)
+        mo = nt.nodes.new("ShaderNodeOutputMaterial"); nt.links.new(em.outputs[0], mo.inputs[0])
+        o.data.materials.append(mat)
+        if pre is None:
+            sub = o.modifiers.new("Sub", "SUBSURF"); sub.levels = 1; sub.render_levels = render_levels
+        else:
+            sub = o.modifiers.new("Sub", "SUBSURF"); sub.levels = sub.render_levels = 1
+            pm = o.modifiers.new("Pre", pre); pm.show_render = False
+        cl = o.modifiers.new("Cloth", "CLOTH"); pc = cl.point_cache
+        pc.frame_start, pc.frame_end = 1, 40
+        sc.camera.location = (0, 0, 4); sc.camera.rotation_euler = (0, 0, 0)
+        d = tempfile.mkdtemp(prefix="failsafe_c04c_")
+        bpy.ops.wm.save_as_mainfile(filepath=os.path.join(d, "c.blend"))
+        pc.use_disk_cache = True
+        with bpy.context.temp_override(point_cache=pc, scene=sc, active_object=o, object=o):
+            bpy.ops.ptcache.bake(bake=True)
+        bpy.ops.wm.save_mainfile()
+        sc.frame_set(40)
+        sc.render.filepath = os.path.join(d, "r40.png")
+        bpy.ops.render.render(write_still=True)
+        r = bpy.data.images.load(sc.render.filepath); px = r.pixels[:]; bpy.data.images.remove(r)
+        bright = sum(px[i] for i in range(0, len(px), 4)) / (len(px) / 4)
+        st, m = res_for(38)
+        return bright, st, m
+    b_ok, st_ok, m_ok = cloth_scene(1)
+    b_bad, st_bad, m_bad = cloth_scene(2)
+    add("#38 ground truth: Subdivision before Cloth with a DIFFERENT render level makes "
+        "the render ignore the bake (cloth renders at rest) and Failsafe FAILs it",
+        b_bad > 0.95 and b_ok < b_bad - 0.2 and st_bad == Status.FAIL,
+        (round(b_ok, 2), round(b_bad, 2), st_bad), "bright ~1.0 + FAIL")
+    add("#38 guard: matching viewport/render levels -> the bake renders and Failsafe passes",
+        st_ok == Status.PASS, (st_ok, m_ok[:1]), Status.PASS)
+    b_def, st_def, m_def = cloth_scene(1, pre="SIMPLE_DEFORM")
+    add("#38 ground truth: a DEFORM-only modifier off for render before Cloth keeps the "
+        "vertex count, the bake still renders, and Failsafe does NOT flag it",
+        b_def < b_bad - 0.2 and st_def == Status.PASS, (round(b_def, 2), st_def),
+        "bake renders + PASS")
+    fixtures.reset()
+    bpy.ops.mesh.primitive_plane_add(size=2)
+    o = bpy.context.active_object
+    ar = o.modifiers.new("Arr", "ARRAY"); ar.show_render = False
+    o.modifiers.new("Cloth", "CLOTH")
+    st, m = res_for(38)
+    add("#38 a topology-changing modifier (Array) before Cloth that is off for render is a FAIL",
+        st == Status.FAIL and any("'Arr'" in x for x in m), (st, m[:1]), Status.FAIL)
+    fixtures.reset()
+    bpy.ops.mesh.primitive_plane_add(size=2)
+    o = bpy.context.active_object
+    gn = o.modifiers.new("GN", "NODES"); gn.show_render = False
+    o.modifiers.new("Cloth", "CLOTH")
+    st, m = res_for(38)
+    add("#38 a Geometry Nodes modifier set differently before Cloth is a WARNING (can't tell "
+        "if it changes topology)", st == Status.WARNING, (st, m[:1]), Status.WARNING)
+    fixtures.reset()
+    bpy.ops.mesh.primitive_plane_add(size=2)
+    o = bpy.context.active_object
+    o.modifiers.new("Cloth", "CLOTH")
+    sub = o.modifiers.new("SubAfter", "SUBSURF"); sub.levels = 1; sub.render_levels = 3
+    st, m = res_for(38)
+    add("#38 guard: a render-only difference AFTER the simulation is fine", st == Status.PASS,
+        (st, m[:1]), Status.PASS)
+    fixtures.reset()
+    bpy.ops.mesh.primitive_cube_add(size=1)
+    fl = bpy.context.active_object
+    fm = fl.modifiers.new("Fluid", "FLUID"); fm.fluid_type = "FLOW"
+    st, m = res_for(38)
+    add("#38 a fluid flow emitter that renders is a WARNING", st == Status.WARNING
+        and any("emitter" in x for x in m), (st, m[:1]), Status.WARNING)
+    fl.hide_render = True
+    st, m = res_for(38)
+    add("#38 guard: a flow emitter hidden from render passes", st == Status.PASS, (st, m[:1]), Status.PASS)
+    return out
+
+
 EXPECTED_GROUP_COUNTS = {
     "verdict_unit_tests": 24,
     "gn_unit_tests": 45,
@@ -9010,6 +9185,7 @@ EXPECTED_GROUP_COUNTS = {
     "followup_tripwire_tests": 5,
     "render_readiness_tests": 26,
     "render_basics_tests": 23,
+    "output_physics_render_tests": 19,
 }  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 1178
 
 
@@ -9114,6 +9290,7 @@ def main():
         ("followup_tripwire_tests", followup_tripwire_tests),
         ("render_readiness_tests", render_readiness_tests),
         ("render_basics_tests", render_basics_tests),
+        ("output_physics_render_tests", output_physics_render_tests),
     ]
     unit_results = []
     group_counts = {}

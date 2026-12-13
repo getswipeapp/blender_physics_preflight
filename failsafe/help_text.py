@@ -127,4 +127,14 @@ HELP = {
     36: ("A long render can fill a disk partway through. This compares free space "
          "with an upper-bound estimate of the frames (uncompressed). Real files are "
          "usually smaller, so it warns rather than blocks."),
+    37: ("Some output settings quietly change the delivered frames: a render "
+         "region, a resolution below 100%, Simplify, a Cycles time limit, a "
+         "transparent film in a format without alpha, or the Video Sequencer "
+         "replacing the 3D render. A long render straight to a movie file can't be "
+         "resumed after a crash."),
+    38: ("A simulation is baked against the geometry it receives. If a modifier "
+         "before it, such as Subdivision, gives different geometry in the render, "
+         "the bake no longer fits and Blender silently ignores it, so the object "
+         "renders unsimulated. Flow emitters also render as solid meshes unless "
+         "hidden from render."),
 }
