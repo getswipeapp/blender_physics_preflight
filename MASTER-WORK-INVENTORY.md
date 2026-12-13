@@ -3,6 +3,8 @@
 > **DRAFT for independent review. Nothing here authorizes a merge, publication, or
 > spend.** Planning/reconciliation document, not a release.
 >
+> **Rev 17 (2026-12-13): foundations built — PHYS-04 and QA-03 DONE** (branch `foundations-qa03-phys04`, cut from `dd79be8`; AUTO-05 `0493082` stays frozen for its review and `failsafe/batch.py` is not touched). **PHYS-04:** every check now runs on every scene of the file and reads each object from a render view layer it is evaluated in; the render-time check covers background sets and compositor source scenes; findings name their scene; the JSON schema is unchanged. Reverse-run: the old engine missed a broken sim in a non-open scene (CLI exit 2 instead of 1; render check 0 fails instead of 2). **QA-03:** `crossplatform-ci.yml` runs the suite on macOS arm64 and Linux x64 for all four Blender builds, plus acceptance and the real batch proof on 5.2.3. Suite 1097 → 1122. Under §2.2.6 this reopens the scan/report path (not the gate, capture, Windows workflow or acceptance). Details and known limits: `research/FOUNDATIONS_PHYS04_QA03.md`. Total **43.36%** (rev 16: 42.64%).
+>
 > **Rev 16 (2026-12-12): AUTO-05 implemented; product phase started.** The owner approved
 > AUTO-05, then COMP-04. AUTO-05 changes `failsafe/batch.py` and adds batch regressions plus a
 > third part to the real multi-process proof. Under §2.2.6 this reopens certification **for the
@@ -416,7 +418,7 @@ Re-prioritised by COMP-04: **RPF-09** (output/format safety) P2 → **P1**, its 
 | CACHE-03 | Settings/FPS baseline staleness (#23/#26) via external sidecar | DONE | P1 | — | Change-since-baseline flagged; no `.blend` write | `baseline.py` | — |
 | PHYS-02 | **Dynamic Paint** coverage | EXCLUDED→OUTSTANDING | P2 | — | Setup + cache checks + fixtures, 4 versions | README | 3–5 |
 | PHYS-03 | **Hair dynamics** coverage (mixed particle/cloth cache) | EXCLUDED→OUTSTANDING | P2 | — | Setup + cache; mixed type-code caveat handled | README; `cache_inspect.py` | 3–5 |
-| PHYS-04 | **Multi-scene / multi-view-layer scan architecture** (checks run across every scene + render view layer, not just the active one) — a **foundation** for the expanded checks | PARTIAL | **P0** | — | Every scene/view-layer scanned; cross-scene ownership (already done for #25) generalized to a traversal all checks use; established **before** RPF checks | `cache_inspect.py` (ownership across scenes) | 2–3 |
+| PHYS-04 | **Multi-scene / multi-view-layer scan architecture** (checks run across every scene + render view layer, not just the active one) — a **foundation** for the expanded checks | **DONE 2026-12-13** (`multi_scene_tests` 25; 1122/1122 on Windows, macOS and Linux × 4 builds — CI `49072900535` + `49073095841`) | **P0** | — | Every scene/view-layer scanned; cross-scene ownership (already done for #25) generalized to a traversal all checks use; established **before** RPF checks | `engine.scan_targets` / `ScanContext.depsgraph_for` / `render_dependency_scenes`; `cache_inspect.enumerate_all_caches`. Known limits in `research/FOUNDATIONS_PHYS04_QA03.md` (batch-child cache inventory waits on AUTO-05; no structured JSON scene field; multi-scene CLI scans not yet certifiable — fail-closed) | 2–3 |
 | CACHE-04 | **Alembic (.abc)** cache verification | OUTSTANDING | P2 | — | MeshSequence/Transform cache presence/range | GAP_LIST A5 | 4–6 |
 | CACHE-05 | **USD** cache/payload coverage | OUTSTANDING | P3 | — | Scope defined; presence/path checks | — | 4–6 |
 | CACHE-06 | Live default-location cache-bind coverage (headless limitation) | PARTIAL | P2 | — | A shipped pre-baked fixture or GUI-session test | R43/R44 notes | 2–3 |
@@ -489,9 +491,9 @@ proven rollback — including any EXTERNAL files touched.**
 | UI-02 | Usability testing (beginner users) + polish pass | PARTIAL | P1 | UI-01 | Findings from ≥3 users folded in | — | 2–4 |
 | UI-03 | Results grouping/filtering/severity sort | PARTIAL | P2 | UI-01 | Large-scene UX validated | `ui.py` | 1–2 |
 | UI-04 | **Cancellation** of long scans (responsive stop) | OUTSTANDING | P1 | UI-01 | A long scan is cancellable without a hang or partial-corrupt state | — | 1–2 |
-| QA-01 | Headless assertion suite (1097 cases since AUTO-05; 1087 at certification) + 4-version matrix | DONE | P0 | — | 1097/0 on 4 versions via CI (`48918247219`); 1087/0 at `d232345` (`48808318737`) | `run_tests.py`, CI | — |
+| QA-01 | Headless assertion suite (1122 since PHYS-04; 1097 since AUTO-05; 1087 at certification) + 4-version matrix | DONE | P0 | — | 1097/0 on 4 versions via CI (`48918247219`); 1087/0 at `d232345` (`48808318737`) | `run_tests.py`, CI | — |
 | QA-02 | GUI/operator automated coverage | PARTIAL | P1 | — | Operators exercised headlessly + a real GUI pass | `win_acceptance.py` | 2–3 |
-| QA-03 | **Cross-platform CI established EARLY, then run THROUGHOUT** (macOS + Linux CI alongside Windows, a foundation before expanded checks — not a late phase) | PARTIAL | **P0** | — | macOS+Linux CI stood up before RPF work; every feature then lands green on Win+mac+Linux as it ships | Windows CI only | 2–3 + ongoing |
+| QA-03 | **Cross-platform CI established EARLY, then run THROUGHOUT** (macOS + Linux CI alongside Windows, a foundation before expanded checks — not a late phase) | **DONE 2026-12-13** (stood up; the run-on-every-feature obligation continues) | **P0** | — | macOS+Linux CI stood up before RPF work; every feature then lands green on Win+mac+Linux as it ships | `.github/workflows/crossplatform-ci.yml` (macOS arm64 + Linux x64, 4 builds; acceptance + real batch proof on 5.2.3) beside the unchanged `windows-cert.yml` | 2–3 + ongoing |
 | QA-04 | Local four-version Mac matrix (4.2.9/4.5.9/5.0.1 builds absent) | OUTSTANDING | P2 | — | Builds installed; `run_all_versions.sh` green locally | README | 0.5 |
 | QA-05 | **Large-scene performance benchmarks** (scan time/memory on heavy scenes) | OUTSTANDING | P2 | — | Benchmark suite; documented bounds; no pathological blowup | — | 1–2 |
 | QA-06 | **Upgrade / uninstall testing** (install over a prior version; clean uninstall; baseline/sidecar migration) | OUTSTANDING | P1 | — | Upgrade preserves settings/baselines; uninstall leaves no orphan state | — | 1–2 |
@@ -519,14 +521,14 @@ main lever; the math is explicit and each workstream's % is rolled up from its t
 | Headless CLI / batch / pipeline core | 5% | 85% | 4.25 |
 | General render preflight (RPF-01..19, incl. new items) | 16% | 5.7% | 0.91 |
 | Optional repairs (REP-00..05, transactional) | 13% | 0% | 0.00 |
-| Deeper sim coverage (Dyn Paint/hair/multi-scene/Alembic/USD/payload; CACHE-08/09/10, PHYS-05 from COMP-04) | 9% | 8.3% | 0.74 |
+| Deeper sim coverage (Dyn Paint/hair/multi-scene/Alembic/USD/payload; CACHE-08/09/10, PHYS-05 from COMP-04) | 9% | 13.2% | 1.19 |
 | Reporting (HTML/CSV/profiles/suppressions; OUT-06/07) | 6% | 22.9% | 1.37 |
 | Automation / render-manager / profiles / stale-scans (AUTO-06/07) | 6% | 12.9% | 0.77 |
 | UI polish + usability + cancellation | 6% | 48% | 2.88 |
 | Competitive research (feature-level, COMP-04) | 3% | 90% | 2.70 |
-| QA — cross-platform / upgrade-uninstall / benchmarks / post-render audit | 4% | 45.4% | 1.82 |
+| QA — cross-platform / upgrade-uninstall / benchmarks / post-render audit | 4% | 52.5% | 2.10 |
 | Docs / packaging / pricing / commercial | 5% | 36% | 1.80 |
-| **Total** | **100%** | — | **≈42.6% (rev 16: 42.64%; rev 15 was 43.44%; reviewer-verified 42.46% before certification closure)** |
+| **Total** | **100%** | — | **≈43.4% (rev 17: 43.36%; rev 16: 42.64%; rev 15 was 43.44%; reviewer-verified 42.46% before certification closure)** |
 
 **Overall completion against the expanded, category-leading directive: ~43% (range
 40–45%, provisional; 43.44% after certification closure, rev 15). The earlier
@@ -536,6 +538,8 @@ physics/sim-cache product it remains ~90%. The difference is the expanded scope:
 render preflight (RPF), transactional repairs (REP), deeper sim coverage, HTML/CSV +
 profiles + suppressions, render-manager integration, cross-platform QA, and commercial
 readiness.
+
+**Rev 17 recalibration.** PHYS-04 and QA-03 move PARTIAL → DONE. Each was scored as a ~46–50% partial; the move adds +4.94 points to Deeper sim (8.3% → 13.2%, +0.44 overall) and +7.14 to QA (45.4% → 52.5%, +0.28 overall). Total **43.36%**. Remaining P0–P2 effort ~**84.5–140.5 ideal days** (rev 16's 88.5–146.5 minus 4–6). Follow-ups recorded, not yet scored: batch-child cache inventory across scenes (after AUTO-05 closes), a structured JSON `scene` field (gate change), a scene-aware acceptance recorder, and the collider-excluded-from-render-layer hazard (folded into RPF-19/PHYS-05).
 
 **Rev 16 recalibration.** COMP-04 DONE adds +0.84. Ten COMP-04 roadmap items were added to the scope. Workstreams that only gained OUTSTANDING tasks were re-scaled (old % × old task count / new task count), which subtracts 1.64. Net: **42.64%**, down from 43.44%. This is scope growth, not lost work. **Remaining P0–P2 effort is now ~88.5–146.5 ideal days**: the earlier 78.5–127.5, minus COMP-04 (4–6), plus the new items (14–25).
 
@@ -560,12 +564,12 @@ higher within a workstream). This is the method behind §8's "Completion" column
 | CLI / pipeline core | AUTO-01, OUT-01 DONE (2/0/0); minor hardening | 85% |
 | Render preflight | RPF-05 PARTIAL, RPF-01..04/06..19 OUT (0/1/18) | 5.7% |
 | Repairs | REP-00..05 all OUT (0/0/6) | 0% |
-| Deeper sim | PHYS-04/CACHE-06 PARTIAL, PHYS-02/03/05, CACHE-04/05/07/08/09/10 OUT (0/2/9) | 8.3% |
+| Deeper sim | PHYS-04 DONE (rev 17), CACHE-06 PARTIAL, PHYS-02/03/05, CACHE-04/05/07/08/09/10 OUT (1/1/9) | 13.2% |
 | Reporting | OUT-01/04 DONE, OUT-02/03/05/06/07 OUT (2/0/5) | 22.9% |
 | Automation | AUTO-01/02 DONE, AUTO-03/04/06/07, ENG-01 OUT (2/0/5); AUTO-05 (a defect follow-up, implemented rev 16) is not scored | 12.9% |
 | UI | UI-01 DONE, UI-02/03 PARTIAL, UI-04 OUT (1/2/1) | 48% |
 | Competitive research | COMP-01/02/03/04 DONE, COMP-05 PARTIAL (4/1/0) | 90% |
-| QA | QA-01 DONE, QA-02/03 PARTIAL, QA-04/05/06/07 OUT (1/2/4) | 45.4% |
+| QA | QA-01/03 DONE (QA-03 rev 17), QA-02 PARTIAL, QA-04/05/06/07 OUT (2/1/4) | 52.5% |
 | Docs / commercial | DOC-01 DONE, DOC-02/05 PARTIAL, DOC-03/04, COMMERCE-01 OUT (1/2/3) | 36% |
 
 ---
@@ -603,6 +607,7 @@ is scheduled below.
 3. **Foundations (Phase 0).** Stand up **macOS + Linux CI (QA-03)** and the
    **multi-scene/view-layer scan architecture (PHYS-04)** *before* any expanded check,
    so every new check traverses all scenes and lands green cross-platform as it ships.
+   **DONE 2026-12-13** (rev 17). Next: step 4 (RPF table stakes) together with the COMP-04 P1 items, each landing green on Windows + macOS + Linux.
 4. **Render-preflight table stakes (Phase D core).** RPF-01/02/03/04/05/06 +
    RPF-11/12/13/14/15 — cheap, read-only, high-visibility parity; the biggest weighted
    gap, fastest to close.
