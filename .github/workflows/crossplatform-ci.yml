@@ -64,7 +64,7 @@ jobs:
         run: |
           set -euo pipefail
           echo "Downloading ${{ matrix.url }}"
-          curl -fsSL --retry 3 -o blender_pkg "${{ matrix.url }}"
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 15 -o blender_pkg "${{ matrix.url }}"
           mkdir -p blender_bin
           if [ "${{ matrix.kind }}" = "linux" ]; then
             tar -xJf blender_pkg -C blender_bin
