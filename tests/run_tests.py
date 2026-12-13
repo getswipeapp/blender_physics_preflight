@@ -8115,11 +8115,19 @@ def multi_scene_tests():
     path = os.path.join(tmpd, "two_scenes.blend")
     bpy.ops.wm.save_as_mainfile(filepath=path)
     bpy.ops.wm.open_mainfile(filepath=path)
-    before = bpy.data.is_dirty
+    # Some versions (4.2.9 / 5.0.1) already flag a just-opened file dirty, so the
+    # requirement is that the scan CHANGES nothing: dirty flag, open scene, frame,
+    # and the scene / object / mesh inventories are identical before and after.
+    def snap():
+        return (bpy.data.is_dirty, bpy.context.scene.name,
+                bpy.context.view_layer.name, bpy.context.scene.frame_current,
+                sorted(s.name for s in bpy.data.scenes),
+                sorted(o.name for o in bpy.data.objects), len(bpy.data.meshes))
+    before = snap()
     eng.run_all(bpy.context)
-    add("read-only: a whole-file scan leaves a freshly opened file clean",
-        before is False and bpy.data.is_dirty is False, (before, bpy.data.is_dirty),
-        (False, False))
+    after = snap()
+    add("read-only: a whole-file scan changes nothing (dirty flag, open scene, "
+        "frame, data inventories)", before == after, after, before)
 
     # ---- 25: the select helper names the object's scene --------------------
     from failsafe import operators as ops_mod
