@@ -2276,6 +2276,33 @@ def enumerate_caches(scene):
     return entries
 
 
+def enumerate_all_caches(scenes):
+    """PHYS-04: every simulation cache across ``scenes`` (the open scene first).
+    A cache an object carries into several scenes is listed ONCE (first scene wins,
+    so the open scene's frame range is the one inspected) — a shared cache folder
+    is never counted twice in the disk-usage total. Raises if any scene's
+    enumeration raises, so the caller reports usage as unknown, never a partial
+    figure presented as the whole."""
+    out = []
+    seen = set()
+    for scene in scenes:
+        for e in enumerate_caches(scene):
+            key = (e.obj_name, e.system, e.kind)
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(e)
+    return out
+
+
+def scan_scenes(context=None):
+    """The scenes a whole-file scan covers, the open scene first (PHYS-04)."""
+    if context is None:
+        context = bpy.context
+    active = context.scene
+    return [active] + [s for s in bpy.data.scenes if s != active]
+
+
 def scene_has_rigid_bodies(scene):
     for o in scene.objects:
         if getattr(o, "rigid_body", None) is not None:

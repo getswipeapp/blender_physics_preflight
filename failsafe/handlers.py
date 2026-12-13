@@ -80,6 +80,30 @@ def render_banner(f, w, u):
     return "Last render check: all clear"
 
 
+def render_check_results(scene, ctx):
+    """Results for a render of ``scene`` (PHYS-04). The rendered scene is checked
+    through ``ctx`` (the render's own depsgraph), and so is every OTHER scene the
+    render reads — its background-set chain and any scene a compositor Render
+    Layers node pulls from — because a broken sim there breaks this render too.
+    A render that reads only its own scene is checked exactly as before."""
+    deps = engine.render_dependency_scenes(scene)
+    primary = engine.run_scene_checks(ctx)
+    if len(deps) <= 1:
+        return primary
+    for r in primary:
+        r.scene = scene.name
+    per_scene = [(scene.name, primary)]
+    for other in deps[1:]:
+        vl = next((v for v in other.view_layers if getattr(v, "use", True)),
+                  other.view_layers[0] if len(other.view_layers) else None)
+        octx = engine.ScanContext(bpy.context, scene=other, view_layer=vl)
+        rs = engine.run_scene_checks(octx)
+        for r in rs:
+            r.scene = other.name
+        per_scene.append((other.name, rs))
+    return engine.merge_scene_results(per_scene, len(per_scene))
+
+
 def run_render_check(scene, depsgraph=None, include_warnings=True):
     """Run every check against ``scene`` and summarise it for a pre-render warning.
 
@@ -93,7 +117,7 @@ def run_render_check(scene, depsgraph=None, include_warnings=True):
         except Exception:
             depsgraph = None
     ctx = _HandlerCtx(scene, depsgraph)
-    results = engine.run_all(ctx)
+    results = render_check_results(scene, ctx)
     counts = engine.summary_counts(results)
     f = counts[engine.Status.FAIL]
     w = counts[engine.Status.WARNING]

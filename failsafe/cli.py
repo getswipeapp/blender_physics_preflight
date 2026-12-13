@@ -203,12 +203,12 @@ def verify_floor(report, requested):
 
 
 def _scan_current(context, opts):
-    """Scan the open scene. Returns (exit_code, output_string)."""
+    """Scan the open file — every scene (PHYS-04). Returns (exit_code, output_string)."""
     hr = _hash_report(opts)
     results = engine.run_all(context, hash_verify=hr)
     from . import cache_inspect as ci
     try:
-        entries = ci.enumerate_caches(context.scene)
+        entries = ci.enumerate_all_caches(ci.scan_scenes(context))
         cache_ok = True
     except Exception:
         entries = []
@@ -267,7 +267,7 @@ def run_batch(folder, opts):
             hr = _hash_report(opts)
             results = engine.run_all(bpy.context, hash_verify=hr)
             try:
-                entries = ci.enumerate_caches(bpy.context.scene)
+                entries = ci.enumerate_all_caches(ci.scan_scenes())
                 cache_ok = True
             except Exception:
                 entries = []

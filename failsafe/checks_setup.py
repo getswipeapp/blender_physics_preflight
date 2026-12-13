@@ -16,7 +16,12 @@ from .engine import check, Status, GROUP_SETUP
 from . import util
 
 
-def _dg(ctx):
+def _dg(ctx, obj=None):
+    """The evaluated depsgraph to read ``obj`` from. PHYS-04: an object is read
+    from a render view layer it is actually evaluated in (``depsgraph_for``);
+    a stand-in context without that method keeps its single depsgraph."""
+    if obj is not None and hasattr(ctx, "depsgraph_for"):
+        return ctx.depsgraph_for(obj)
     return ctx.evaluated_depsgraph_get()
 
 
@@ -99,7 +104,6 @@ def c02_mass_sanity(ctx, mk):
        name_bad="Objects overlap at the start",
        name_unknown="Start overlap couldn't be checked")
 def c03_initial_intersections(ctx, mk):
-    dg = _dg(ctx)
     scene = ctx.scene
     bodies = util.active_rigid_bodies(scene)
     others = util.all_rigid_bodies(scene)
@@ -120,7 +124,7 @@ def c03_initial_intersections(ctx, mk):
 
     def bvh(o):
         if o.name not in bvh_cache:
-            bvh_cache[o.name] = util.bvh_from_object(o, dg)
+            bvh_cache[o.name] = util.bvh_from_object(o, _dg(ctx, o))
         return bvh_cache[o.name]
 
     reported = set()
@@ -181,7 +185,6 @@ def c03_initial_intersections(ctx, mk):
        name_bad="Collision shape doesn't fit",
        name_unknown="Collision shape couldn't be checked")
 def c04_shape_mismatch(ctx, mk):
-    dg = _dg(ctx)
     out = []
     any_checked = False
     for o in util.all_rigid_bodies(ctx.scene):
@@ -191,7 +194,7 @@ def c04_shape_mismatch(ctx, mk):
         if rb.collision_shape != "CONVEX_HULL":
             continue
         any_checked = True
-        concave = util.is_concave(o, dg)
+        concave = util.is_concave(o, _dg(ctx, o))
         if concave is None:
             out.append(mk(Status.UNKNOWN,
                           "Uses Convex Hull, but the mesh is too dense to test "
@@ -216,7 +219,6 @@ def c04_shape_mismatch(ctx, mk):
        name_bad="Collider is heavy or messy",
        name_unknown="Collider couldn't be fully checked")
 def c05_collider_geometry(ctx, mk):
-    dg = _dg(ctx)
     scene = ctx.scene
     out = []
     targets = set()
@@ -230,14 +232,14 @@ def c05_collider_geometry(ctx, mk):
         o = scene.objects.get(name)
         if o is None:
             continue
-        faces = util.eval_face_count(o, dg)
+        faces = util.eval_face_count(o, _dg(ctx, o))
         if faces > 100000:
             out.append(mk(Status.WARNING,
                           "Collider has %d faces. High-poly colliders make sims "
                           "slow and unstable." % faces,
                           object_name=o.name,
                           hint="Use a low-poly proxy collider."))
-        nm = util.non_manifold_edge_count(o, dg)
+        nm = util.non_manifold_edge_count(o, _dg(ctx, o))
         if nm is None:
             out.append(mk(Status.UNKNOWN,
                           "Collider is too dense to test for non-manifold edges.",

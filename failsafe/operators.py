@@ -42,7 +42,7 @@ def _store_results(wm, results):
 class FAILSAFE_OT_scan(Operator):
     bl_idname = "failsafe.scan"
     bl_label = "Scan Scene"
-    bl_description = ("Run all Failsafe checks on the current scene "
+    bl_description = ("Run all Failsafe checks on every scene in this file "
                       "(read-only)")
     bl_options = {"REGISTER"}
 
@@ -58,6 +58,19 @@ class FAILSAFE_OT_scan(Operator):
         return {"FINISHED"}
 
 
+def _not_in_scene_msg(context, name):
+    """PHYS-04: a finding can come from a scene other than the open one. Say where
+    the object lives instead of a bare 'not found' (nothing is switched for the
+    user — changing the open scene is their call)."""
+    ob = bpy.data.objects.get(name)
+    if ob is not None:
+        others = [s.name for s in ob.users_scene if s != context.scene]
+        if others:
+            return ("'%s' is in scene %s, not the open scene. Switch to that scene "
+                    "to select it." % (name, ", ".join("'%s'" % n for n in others)))
+    return "Object '%s' not found" % name
+
+
 class FAILSAFE_OT_select_object(Operator):
     bl_idname = "failsafe.select_object"
     bl_label = "Select Affected Object"
@@ -69,7 +82,7 @@ class FAILSAFE_OT_select_object(Operator):
     def execute(self, context):
         obj = context.scene.objects.get(self.object_name)
         if obj is None:
-            self.report({"WARNING"}, "Object '%s' not found" % self.object_name)
+            self.report({"WARNING"}, _not_in_scene_msg(context, self.object_name))
             return {"CANCELLED"}
         # Remember the current selection so a failure doesn't leave the user
         # with everything deselected.
@@ -111,6 +124,11 @@ class FAILSAFE_OT_show_physics(Operator):
         #    restore-on-failure logic as the Select button).
         if self.object_name:
             obj = context.scene.objects.get(self.object_name)
+            if obj is None:
+                # PHYS-04: the finding's object is in another scene — say so
+                # instead of claiming it was selected.
+                self.report({"WARNING"}, _not_in_scene_msg(context, self.object_name))
+                return {"CANCELLED"}
             if obj is not None:
                 prev_selected = list(context.selected_objects)
                 prev_active = context.view_layer.objects.active

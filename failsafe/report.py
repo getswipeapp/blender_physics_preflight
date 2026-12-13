@@ -66,7 +66,8 @@ def _enumerate_caches(scene=None):
     try:
         from . import cache_inspect as ci
         if scene is None:
-            scene = bpy.context.scene
+            # PHYS-04: the whole file — every scene, the open one first.
+            return list(ci.enumerate_all_caches(ci.scan_scenes())), True
         return list(ci.enumerate_caches(scene)), True
     except Exception:
         return [], False
@@ -160,12 +161,34 @@ def _cache_size_rows(entries):
     return rows
 
 
+def scan_scope_line():
+    """PHYS-04: one line naming what a whole-file scan covered — every scene, with
+    the render view layers in each — or None for a single-scene, single-layer file
+    (whose report is unchanged)."""
+    try:
+        from .engine import scan_targets
+        targets = scan_targets(bpy.context)
+    except Exception:
+        return None
+    if len(targets) <= 1 and all(len(t.layers) <= 1 for t in targets):
+        return None
+    parts = []
+    for t in targets:
+        layers = ", ".join(vl.name for vl in t.layers)
+        parts.append("%s%s [%s]" % (t.scene.name, " (open)" if t.active else "",
+                                    layers))
+    return "Scanned %d scene(s): %s" % (len(targets), "; ".join(parts))
+
+
 def build_text_report(results, entries=None):
     lines = []
     lines.append("Failsafe report")
     lines.append("Blender %s" % bpy.app.version_string)
     fp = bpy.data.filepath or "(unsaved file)"
     lines.append("File: %s" % fp)
+    scope = scan_scope_line()
+    if scope:
+        lines.append(scope)
     lines.append("=" * 68)
 
     counts = summary_counts(results)
@@ -323,6 +346,9 @@ def build_html_report(results, entries=None):
     out.append('<div class="verdict v-%s">%s</div>' % (oslug, e(headline)))
     out.append('<p class="meta">Blender %s &middot; File: %s</p>'
                % (e(bpy.app.version_string), e(bpy.data.filepath or "(unsaved file)")))
+    scope = scan_scope_line()
+    if scope:
+        out.append('<p class="meta">%s</p>' % e(scope))
     out.append('<p class="summary"><b>%d</b> Fail &middot; <b>%d</b> Warning &middot; '
                '<b>%d</b> Couldn’t verify &middot; <b>%d</b> Pass &middot; '
                '<b>%d</b> N/A</p>'

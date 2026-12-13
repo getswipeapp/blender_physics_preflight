@@ -58,10 +58,14 @@ class Result:
     """One finding. ``object_name`` is optional (scene-wide findings omit it)."""
 
     __slots__ = ("check_id", "check_name", "group", "status", "message",
-                 "object_name", "hint")
+                 "object_name", "hint", "scene")
 
     def __init__(self, check_id, check_name, group, status, message,
                  object_name=None, hint=""):
+        # The scene the finding came from (PHYS-04). Set by run_all; NOT part of
+        # the JSON finding schema (that stays {status, object, message, hint}) —
+        # a multi-scene finding names its scene in ``message`` instead.
+        self.scene = None
         self.check_id = check_id
         self.check_name = check_name
         self.group = group
@@ -163,18 +167,35 @@ def _mk(meta):
 
 
 class ScanContext:
-    """Lightweight, stable wrapper over a Blender context for one scan.
+    """Lightweight, stable wrapper over ONE scene for one scan (PHYS-04).
 
     bpy.context does not accept arbitrary attributes, so the per-scan cache
-    stash lives here. The evaluated depsgraph is captured once and reused by
-    every check.
+    stash lives here. Checks read ``scene`` and ask for evaluated data through
+    ``evaluated_depsgraph_get()`` (the scene's primary view layer) or
+    ``depsgraph_for(obj)`` (a render view layer in which ``obj`` is actually
+    evaluated). Depsgraphs are built LAZILY and only for what a check asks for,
+    so a scene no check needs evaluated costs nothing.
+
+    Constructed with a Blender context (the original signature), it targets that
+    context's scene and view layer and reuses the context's evaluated depsgraph —
+    byte-for-byte the pre-PHYS-04 behaviour. ``scene=`` / ``view_layer=`` target
+    another scene without changing what the user has open.
     """
 
-    __slots__ = ("scene", "_dg", "_failsafe_caches", "hash_verify")
+    __slots__ = ("scene", "view_layer", "_context", "_dg", "_layer_dgs",
+                 "_failsafe_caches", "hash_verify")
 
-    def __init__(self, context, hash_verify=None):
-        self.scene = context.scene
-        self._dg = context.evaluated_depsgraph_get()
+    def __init__(self, context, hash_verify=None, scene=None, view_layer=None):
+        self._context = context
+        if scene is None:
+            self.scene = context.scene
+            self.view_layer = getattr(context, "view_layer", None)
+            self._dg = context.evaluated_depsgraph_get()
+        else:
+            self.scene = scene
+            self.view_layer = view_layer
+            self._dg = None          # built on first use (see evaluated_depsgraph_get)
+        self._layer_dgs = {}
         self._failsafe_caches = None
         # Precomputed cache-hash verification (cachehash.HashReport) for #27, or
         # None when the caller didn't run the (expensive, on-demand) hashing. #27
@@ -182,7 +203,138 @@ class ScanContext:
         self.hash_verify = hash_verify
 
     def evaluated_depsgraph_get(self):
+        if self._dg is None:
+            self._dg = _layer_depsgraph(self._context, self.scene, self.view_layer)
         return self._dg
+
+    def depsgraph_for(self, obj):
+        """The evaluated depsgraph to read ``obj``'s evaluated data from: the primary
+        view layer's if ``obj`` is evaluated there, else the first render-enabled
+        view layer of this scene that contains it (an object in a collection
+        excluded from the primary layer is NOT evaluated there, so reading it from
+        that depsgraph would silently see un-modified geometry). Falls back to the
+        primary depsgraph."""
+        layers = scene_render_layers(self.scene, self.view_layer)
+        for vl in layers:
+            try:
+                present = obj.name in vl.objects
+            except Exception:
+                present = False
+            if not present:
+                continue
+            if vl is self.view_layer or (self.view_layer is not None
+                                         and vl.name == self.view_layer.name):
+                return self.evaluated_depsgraph_get()
+            dg = self._layer_dgs.get(vl.name)
+            if dg is None:
+                dg = _layer_depsgraph(self._context, self.scene, vl)
+                self._layer_dgs[vl.name] = dg
+            return dg
+        return self.evaluated_depsgraph_get()
+
+
+def _layer_depsgraph(context, scene, view_layer):
+    """An evaluated depsgraph for (scene, view_layer) WITHOUT changing the scene or
+    view layer the user has open: a temporary context override asks Blender to
+    build and evaluate that pair's depsgraph (runtime data only — the .blend is not
+    modified and is not marked dirty)."""
+    import bpy
+    if view_layer is None:
+        view_layer = scene.view_layers[0]
+    base = context if hasattr(context, "temp_override") else bpy.context
+    with base.temp_override(scene=scene, view_layer=view_layer):
+        return bpy.context.evaluated_depsgraph_get()
+
+
+def scene_render_layers(scene, primary=None):
+    """The view layers of ``scene`` to treat as rendered, primary first: every
+    layer with "Use for Rendering" on. A scene with none enabled still has its
+    primary (or first) layer scanned — nothing is ever skipped silently."""
+    layers = []
+    if primary is not None:
+        layers.append(primary)
+    for vl in scene.view_layers:
+        if getattr(vl, "use", True) and all(vl.name != x.name for x in layers):
+            layers.append(vl)
+    if not layers and len(scene.view_layers):
+        layers.append(scene.view_layers[0])
+    return layers
+
+
+class ScanTarget:
+    """One scene of a scan and the view layers covered in it (PHYS-04)."""
+
+    __slots__ = ("scene", "view_layer", "layers", "active")
+
+    def __init__(self, scene, view_layer, layers, active):
+        self.scene = scene
+        self.view_layer = view_layer        # primary layer (depsgraph default)
+        self.layers = layers                # every view layer covered, primary first
+        self.active = active                # the scene the user has open
+
+
+def scan_targets(context, scenes=None):
+    """The scan scope: EVERY scene of the file (or ``scenes``), the open scene first,
+    each with its render view layers. A file's other scenes — a separate sim scene,
+    a background set, a compositor source — hold physics and caches a render
+    depends on, so a scan that looked only at the open scene could call a broken
+    file clean."""
+    import bpy
+    active = context.scene
+    active_vl = getattr(context, "view_layer", None)
+    if scenes is None:
+        try:
+            scenes = list(bpy.data.scenes)
+        except Exception:
+            scenes = [active]
+    ordered = [active] + [s for s in scenes if s != active]
+    out = []
+    for sc in ordered:
+        if sc == active:
+            vl = active_vl if active_vl is not None else (
+                sc.view_layers[0] if len(sc.view_layers) else None)
+        else:
+            vl = next((v for v in sc.view_layers if getattr(v, "use", True)),
+                      sc.view_layers[0] if len(sc.view_layers) else None)
+        out.append(ScanTarget(sc, vl, scene_render_layers(sc, vl), sc == active))
+    return out
+
+
+def render_dependency_scenes(scene):
+    """The scenes a render of ``scene`` actually reads: ``scene`` itself, its
+    background-set chain, and every scene a compositor Render Layers node pulls
+    from. Used by the render-time check, which must cover what is rendered, not
+    only the scene the render was started from."""
+    seen = []
+
+    def add(s):
+        if s is not None and all(s != x for x in seen):
+            seen.append(s)
+            return True
+        return False
+
+    add(scene)
+    s = getattr(scene, "background_set", None)
+    while s is not None and add(s):
+        s = getattr(s, "background_set", None)
+    tree = None
+    try:
+        tree = getattr(scene, "compositing_node_group", None)   # Blender 5.x
+    except Exception:
+        tree = None
+    if tree is None:
+        try:
+            tree = scene.node_tree if getattr(scene, "use_nodes", False) else None
+        except Exception:
+            tree = None
+    if tree is not None:
+        try:
+            for node in tree.nodes:
+                if node.bl_idname == "CompositorNodeRLayers":
+                    add(getattr(node, "scene", None))
+        except Exception:
+            pass
+    return seen
 
 
 # Stable message emitted for a check that RAISES (see run_all). The certification
@@ -195,17 +347,9 @@ CHECK_INTERNAL_ERROR_MSG = ("This check could not run (internal error). "
                             "Please report it.")
 
 
-def run_all(context, hash_verify=None):
-    """Run every registered check. Returns a flat list[Result].
-
-    A check that raises is reported as a single UNKNOWN result rather than
-    aborting the whole scan — one broken check must never hide the others.
-
-    ``hash_verify`` is an optional precomputed ``cachehash.HashReport`` for the
-    on-demand cache-hash check (#27); the normal quick scan passes None, so #27
-    reports that hashing hasn't been run rather than freezing on gigabytes."""
+def run_scene_checks(ctx):
+    """Run every registered check on ONE ScanContext (one scene)."""
     import traceback
-    ctx = ScanContext(context, hash_verify=hash_verify)
     results = []
     for meta in CHECKS:
         mk = _mk(meta)
@@ -217,6 +361,76 @@ def run_all(context, hash_verify=None):
         if out:
             results.extend(out)
     return results
+
+
+def scene_label(names):
+    """The prefix that attributes a finding to the scene(s) it came from."""
+    if len(names) == 1:
+        return "Scene '%s': " % names[0]
+    return "Scenes %s: " % ", ".join("'%s'" % n for n in names)
+
+
+def merge_scene_results(per_scene, n_scenes):
+    """Combine per-scene results into one list (PHYS-04).
+
+    ``per_scene`` is ``[(scene_name, [Result, ...]), ...]`` in scan order. A finding
+    that is identical in several scenes (an object linked into two scenes, a
+    file-wide cache folder) is reported ONCE, attributed to every scene it came
+    from; a finding present in every scanned scene is file-wide and carries no
+    scene prefix. With one scene, results pass through untouched, so a
+    single-scene file reports exactly what it did before PHYS-04."""
+    if n_scenes <= 1:
+        return [r for _n, rs in per_scene for r in rs]
+    order = []
+    where = {}
+    for name, rs in per_scene:
+        for r in rs:
+            key = (r.check_id, r.status, r.object_name, r.message, r.hint)
+            if key not in where:
+                where[key] = []
+                order.append((key, r))
+            if name not in where[key]:
+                where[key].append(name)
+    merged = []
+    for key, r in order:
+        names = where[key]
+        if len(names) < n_scenes:
+            r.message = scene_label(names) + r.message
+        r.scene = names[0]
+        merged.append(r)
+    return merged
+
+
+def run_all(context, hash_verify=None, scenes=None):
+    """Run every registered check on EVERY scene of the file. Returns a flat
+    list[Result].
+
+    A check that raises is reported as a single UNKNOWN result rather than
+    aborting the whole scan — one broken check must never hide the others.
+
+    ``hash_verify`` is an optional precomputed ``cachehash.HashReport`` for the
+    on-demand cache-hash check (#27); the normal quick scan passes None, so #27
+    reports that hashing hasn't been run rather than freezing on gigabytes.
+
+    ``scenes`` restricts the scan to those scenes (the render-time check passes the
+    scenes a render depends on); by default every scene in the file is scanned,
+    the open one first (PHYS-04). ``context`` may also be a minimal stand-in
+    exposing ``scene`` + ``evaluated_depsgraph_get()``: it is then scanned alone."""
+    if not hasattr(context, "view_layer") and scenes is None:
+        return run_scene_checks(ScanContext(context, hash_verify=hash_verify))
+    targets = scan_targets(context, scenes)
+    per_scene = []
+    for t in targets:
+        if t.active:
+            ctx = ScanContext(context, hash_verify=hash_verify)
+        else:
+            ctx = ScanContext(context, hash_verify=hash_verify, scene=t.scene,
+                              view_layer=t.view_layer)
+        rs = run_scene_checks(ctx)
+        for r in rs:
+            r.scene = t.scene.name
+        per_scene.append((t.scene.name, rs))
+    return merge_scene_results(per_scene, len(targets))
 
 
 def check_status(results, meta):

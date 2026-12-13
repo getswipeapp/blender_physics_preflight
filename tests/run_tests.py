@@ -7870,6 +7870,265 @@ def gate_selfcheck_tests():
 # ---------------------------------------------------------------------------
 EXPECTED_CASES = 82
 EXPECTED_CACHE_REGRESSION = 8
+def multi_scene_tests():
+    """PHYS-04: the scan covers EVERY scene of the file and every render view layer,
+    not only the scene the user has open. Each regression below fails on the
+    pre-PHYS-04 engine (which scanned only ``context.scene`` through the open view
+    layer's depsgraph) unless marked as a guard that must hold on both."""
+    import json
+    from failsafe import engine as eng, cli, report, util, handlers
+    from failsafe import cache_inspect as ci
+    out = []
+
+    def add(label, ok, got, want):
+        out.append(("PHYS-04 " + label, bool(ok), got, want))
+
+    def rb_scene(name):
+        """A second scene holding a rigid body whose Rigid Body World is DISABLED
+        (check #6 FAIL) and a cloth plane with a negative scale component (#8)."""
+        sb = bpy.data.scenes.new(name)
+        me = bpy.data.meshes.new(name + "_m")
+        bm = bmesh.new(); bmesh.ops.create_cube(bm, size=1.0); bm.to_mesh(me); bm.free()
+        box = bpy.data.objects.new(name + "_Box", me)
+        sb.collection.objects.link(box)
+        with bpy.context.temp_override(scene=sb, view_layer=sb.view_layers[0],
+                                       active_object=box, object=box,
+                                       selected_objects=[box]):
+            bpy.ops.rigidbody.object_add()
+        sb.rigidbody_world.enabled = False
+        cm = bpy.data.meshes.new(name + "_cm")
+        bm = bmesh.new(); bmesh.ops.create_grid(bm, x_segments=2, y_segments=2, size=1.0)
+        bm.to_mesh(cm); bm.free()
+        cl = bpy.data.objects.new(name + "_Cloth", cm)
+        cl.scale = (-1.0, 1.0, 1.0)
+        cl.modifiers.new("Cloth", "CLOTH")
+        sb.collection.objects.link(cl)
+        return sb, box, cl
+
+    import bmesh
+
+    # ---- 1-4: a problem that exists ONLY in a non-open scene is found --------
+    fixtures.reset()
+    sa = bpy.context.scene
+    sb, box, cl = rb_scene("SimScene")
+    res = eng.run_all(bpy.context)
+    st6 = worst_for_check(res, 6)
+    add("a disabled Rigid Body World in a NON-open scene is a FAIL (#6)",
+        st6 == Status.FAIL, st6, Status.FAIL)
+    st8 = worst_for_check(res, 8)
+    add("a negative-scale cloth in a NON-open scene is flagged (#8)",
+        st8 in (Status.FAIL, Status.WARNING), st8, "FAIL/WARNING")
+    r6 = [r for r in res if r.check_id == 6 and r.status == Status.FAIL]
+    add("the finding is attributed to its scene (message prefix + .scene)",
+        r6 and all(r.message.startswith("Scene 'SimScene': ")
+                   and r.scene == "SimScene" for r in r6),
+        [(r.scene, r.message[:30]) for r in r6], "Scene 'SimScene': ...")
+    add("the open scene is unchanged by the scan (read-only)",
+        bpy.context.scene == sa and bpy.context.window_manager is not None,
+        bpy.context.scene.name, sa.name)
+
+    # ---- 5: CLI exit code reflects the non-open scene -----------------------
+    code, txt = cli.run(["--json"])
+    data = json.loads(txt)
+    c6 = next(c for c in data["checks"] if c["id"] == 6)
+    add("CLI --json: exit 1 (blocking) from a FAIL in a non-open scene",
+        code == cli.EXIT_BLOCKING and c6["status"] == "FAIL", (code, c6["status"]),
+        (1, "FAIL"))
+    # ---- 6: the certified JSON schema is unchanged (guard) ------------------
+    keys_ok = (set(data) == {"tool", "schema", "blender", "file", "summary",
+                             "overall", "checks", "cache_disk_usage"}
+               and all(set(c) == {"id", "name", "group", "status", "display",
+                                  "findings"} for c in data["checks"])
+               and all(set(f) == {"status", "object", "message", "hint"}
+                       for c in data["checks"] for f in c["findings"]))
+    add("guard: JSON report keys stay the certified closed schema", keys_ok,
+        keys_ok, True)
+    # ---- 7: text report names the scan scope -------------------------------
+    code_t, txt_t = cli.run(["--text"])
+    add("text report states every scanned scene + layers",
+        "Scanned 2 scene(s): Scene (open) [ViewLayer]; SimScene [ViewLayer]" in txt_t,
+        [l for l in txt_t.splitlines() if l.startswith("Scanned")], "Scanned 2 scene(s)…")
+
+    # ---- 8: an empty extra scene adds no findings (guard) -------------------
+    fixtures.reset()
+    fixtures.build_17_fail()
+    one = [(r.check_id, r.status, r.message) for r in eng.run_all(bpy.context)]
+    bpy.data.scenes.new("EmptyExtra")
+    pre = "Scene '%s': " % bpy.context.scene.name
+    two = [(r.check_id, r.status,
+            r.message[len(pre):] if r.message.startswith(pre) else r.message)
+           for r in eng.run_all(bpy.context)]
+    add("guard: an empty extra scene adds/changes no finding (open-scene findings "
+        "are only attributed)", one == two and one, len(two), len(one))
+    # ---- 9: a single-scene file is reported exactly as before (guard) -------
+    fixtures.reset()
+    fixtures.build_17_fail()
+    single = eng.run_all(bpy.context)
+    add("guard: single-scene messages carry no scene prefix",
+        single and not any(r.message.startswith("Scene") for r in single),
+        [r.message[:20] for r in single][:3], "unprefixed")
+
+    # ---- 10-11: an object linked into two scenes is reported ONCE ----------
+    fixtures.reset()
+    sa = bpy.context.scene
+    me = bpy.data.meshes.new("pm")
+    bm = bmesh.new(); bmesh.ops.create_grid(bm, x_segments=2, y_segments=2, size=1.0)
+    bm.to_mesh(me); bm.free()
+    shared = bpy.data.objects.new("SharedCloth", me)
+    shared.scale = (2.0, 2.0, 2.0)                     # #1 WARNING (scale not 1)
+    shared.modifiers.new("Cloth", "CLOTH")
+    sa.collection.objects.link(shared)
+    sb2 = bpy.data.scenes.new("Second")
+    sb2.collection.objects.link(shared)
+    res = eng.run_all(bpy.context)
+    w1 = [r for r in res if r.check_id == 1 and r.object_name == "SharedCloth"
+          and r.status == Status.WARNING]
+    add("an object shared by two scenes yields ONE #1 finding, not two",
+        len(w1) == 1, len(w1), 1)
+    add("a finding present in EVERY scene is file-wide (no scene prefix)",
+        w1 and not w1[0].message.startswith("Scene"),
+        [r.message[:24] for r in w1], "unprefixed")
+
+    # ---- 12-14: view layers — read each object where it is evaluated ---------
+    fixtures.reset()
+    sa = bpy.context.scene
+    vl1 = bpy.context.view_layer
+    coll = bpy.data.collections.new("OnlyInLayer2")
+    sa.collection.children.link(coll)
+    me = bpy.data.meshes.new("col")
+    bm = bmesh.new(); bmesh.ops.create_cube(bm, size=1.0); bm.to_mesh(me); bm.free()
+    col = bpy.data.objects.new("Collider", me)
+    col.modifiers.new("sub", "SUBSURF").levels = 2         # 6 -> 96 faces evaluated
+    col.modifiers.new("Collision", "COLLISION")
+    coll.objects.link(col)
+    vl2 = sa.view_layers.new("Layer2")
+    vl1.layer_collection.children["OnlyInLayer2"].exclude = True
+    vl2.layer_collection.children["OnlyInLayer2"].exclude = False
+    ctx = eng.ScanContext(bpy.context)
+    n_primary = util.eval_face_count(col, ctx.evaluated_depsgraph_get())
+    n_for = util.eval_face_count(col, ctx.depsgraph_for(col))
+    add("precondition: excluded from the open layer, the collider is NOT evaluated "
+        "there (base mesh, 6 faces)", n_primary == 6, n_primary, 6)
+    add("depsgraph_for() reads the collider from the render layer that has it "
+        "(96 evaluated faces)", n_for == 96, n_for, 96)
+    tg = eng.scan_targets(bpy.context)
+    add("scan scope lists every render-enabled view layer",
+        [vl.name for vl in tg[0].layers] == ["ViewLayer", "Layer2"],
+        [vl.name for vl in tg[0].layers], ["ViewLayer", "Layer2"])
+
+    # ---- 15: a scene with no render-enabled layer is still scanned ---------
+    fixtures.reset()
+    sb, box, cl = rb_scene("NoRenderLayer")
+    for v in sb.view_layers:
+        v.use = False
+    tg = eng.scan_targets(bpy.context)
+    res = eng.run_all(bpy.context)
+    add("a scene with every layer's 'Use for Rendering' off is still scanned",
+        len(tg) == 2 and len(tg[1].layers) == 1
+        and worst_for_check(res, 6) == Status.FAIL,
+        (len(tg), worst_for_check(res, 6)), (2, Status.FAIL))
+
+    # ---- 16-18: render check covers the scenes the render READS -------------
+    fixtures.reset()
+    sa = bpy.context.scene
+    sb, box, cl = rb_scene("BGSet")
+    sa.background_set = sb
+    deps = eng.render_dependency_scenes(sa)
+    add("render dependencies include the background set",
+        [s.name for s in deps] == [sa.name, "BGSet"], [s.name for s in deps],
+        [sa.name, "BGSet"])
+    info = handlers.run_render_check(sa)
+    add("render check FAILs on a broken sim in the background-set scene",
+        info["fail"] >= 1 and any("BGSet" in l for l in info["fail_lines"]),
+        (info["fail"], info["fail_lines"][:1]), ">=1 naming BGSet")
+    sa.background_set = None
+    info2 = handlers.run_render_check(sa)
+    add("guard: without the dependency the render check is clean of #6",
+        info2["fail"] == 0, info2["fail"], 0)
+
+    # ---- 19: compositor Render Layers source scene is a dependency ---------
+    fixtures.reset()
+    sa = bpy.context.scene
+    sc = bpy.data.scenes.new("CompSource")
+    tree = None
+    try:
+        if hasattr(sa, "compositing_node_group"):
+            tree = bpy.data.node_groups.new("Comp", "CompositorNodeTree")
+            sa.compositing_node_group = tree
+        else:
+            sa.use_nodes = True
+            tree = sa.node_tree
+        node = tree.nodes.new("CompositorNodeRLayers")
+        node.scene = sc
+        deps = [s.name for s in eng.render_dependency_scenes(sa)]
+    except Exception as exc:
+        deps = "error: %s" % exc
+    add("render dependencies include a compositor Render Layers source scene",
+        deps == [sa.name, "CompSource"], deps, [sa.name, "CompSource"])
+
+    # ---- 20: internal error in a non-open scene stays detectable ----------
+    fixtures.reset()
+    sb, box, cl = rb_scene("Boom")
+    meta6 = next(m for m in eng.CHECKS if m.id == 6)
+    orig = meta6.func
+
+    def boom(ctx, mk):
+        if ctx.scene.name == "Boom":
+            raise RuntimeError("synthetic")
+        return orig(ctx, mk)
+    meta6.func = boom
+    try:
+        res = eng.run_all(bpy.context)
+    finally:
+        meta6.func = orig
+    ie = [r for r in res if r.check_id == 6 and eng.CHECK_INTERNAL_ERROR_MSG in r.message]
+    add("a check raising in a non-open scene is UNKNOWN with the internal-error "
+        "marker (gate-detectable)",
+        len(ie) == 1 and ie[0].status == Status.UNKNOWN
+        and ie[0].message.startswith("Scene 'Boom': "),
+        [(r.status, r.message[:40]) for r in ie], "UNKNOWN 'Scene 'Boom': This check…'")
+
+    # ---- 21-22: cache inventory covers every scene, shared caches once ------
+    fixtures.reset()
+    sa = bpy.context.scene
+    sb, box, cl = rb_scene("CacheScene")
+    entries = ci.enumerate_all_caches(ci.scan_scenes())
+    names = sorted((e.obj_name, e.system) for e in entries)
+    add("cache inventory includes a non-open scene's cloth cache",
+        ("CacheScene_Cloth", "Cloth") in names, names, "contains CacheScene_Cloth")
+    sa.collection.objects.link(cl)
+    entries = ci.enumerate_all_caches(ci.scan_scenes())
+    nc = sum(1 for e in entries if e.obj_name == "CacheScene_Cloth")
+    add("a cache shared by two scenes is inventoried once (no double-counted bytes)",
+        nc == 1, nc, 1)
+
+    # ---- 23: report cache_usage_evidence matches the report's own block -----
+    blk = json.loads(report.build_json_report(eng.run_all(bpy.context)))["cache_disk_usage"]
+    ev = report.cache_usage_evidence()
+    add("guard: report cache_disk_usage equals the independent evidence (R36-1)",
+        blk == ev, (len(blk.get("items", [])), len(ev.get("items", []))), "equal")
+
+    # ---- 24: scanning another scene does not dirty the file -----------------
+    tmpd = tempfile.mkdtemp(prefix="failsafe_phys04_")
+    fixtures.reset()
+    sb, box, cl = rb_scene("Saved")
+    path = os.path.join(tmpd, "two_scenes.blend")
+    bpy.ops.wm.save_as_mainfile(filepath=path)
+    bpy.ops.wm.open_mainfile(filepath=path)
+    before = bpy.data.is_dirty
+    eng.run_all(bpy.context)
+    add("read-only: a whole-file scan leaves a freshly opened file clean",
+        before is False and bpy.data.is_dirty is False, (before, bpy.data.is_dirty),
+        (False, False))
+
+    # ---- 25: the select helper names the object's scene --------------------
+    from failsafe import operators as ops_mod
+    msg = ops_mod._not_in_scene_msg(bpy.context, "Saved_Box")
+    add("selecting an object from another scene names that scene",
+        "'Saved'" in msg and "not the open scene" in msg, msg, "names 'Saved'")
+    return out
+
+
 EXPECTED_GROUP_COUNTS = {
     "verdict_unit_tests": 24,
     "gn_unit_tests": 45,
@@ -7896,7 +8155,8 @@ EXPECTED_GROUP_COUNTS = {
     "hash_gn_tests": 75,
     "gate_selfcheck_tests": 342,
     "couldnt_verify_tests": 7,
-}  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 1047
+    "multi_scene_tests": 25,
+}  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 1122
 
 
 def main():
@@ -7995,6 +8255,7 @@ def main():
         ("hash_gn_tests", hash_gn_tests),
         ("gate_selfcheck_tests", gate_selfcheck_tests),
         ("couldnt_verify_tests", couldnt_verify_tests),
+        ("multi_scene_tests", multi_scene_tests),
     ]
     unit_results = []
     group_counts = {}

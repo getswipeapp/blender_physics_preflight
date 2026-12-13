@@ -1,0 +1,145 @@
+name: Cross-platform CI (macOS + Linux)
+
+# QA-03: the same certification run the Windows workflow does, on macOS (Apple
+# Silicon) and Linux (x64), for all four supported Blender builds. Same test suite,
+# same raw-byte capture (tests/capture_raw.py), same certification gate
+# (tests/gate_check.py) — the verdict never comes from Blender's exit code.
+#
+# The Windows workflow (windows-cert.yml) is the certified Windows authority and is
+# deliberately left unchanged; this workflow adds the other two platforms beside it.
+# It runs on push to foundation/feature branches and on demand.
+on:
+  push:
+    branches: ["foundations-**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  posix-cert:
+    name: ${{ matrix.os_label }} · Blender ${{ matrix.version }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env:
+      PYTHONUTF8: "1"
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os_label: Linux, runner: ubuntu-24.04, kind: linux, version: "4.2.9",
+              url: "https://download.blender.org/release/Blender4.2/blender-4.2.9-linux-x64.tar.xz" }
+          - { os_label: Linux, runner: ubuntu-24.04, kind: linux, version: "4.5.9",
+              url: "https://download.blender.org/release/Blender4.5/blender-4.5.9-linux-x64.tar.xz" }
+          - { os_label: Linux, runner: ubuntu-24.04, kind: linux, version: "5.0.1",
+              url: "https://download.blender.org/release/Blender5.0/blender-5.0.1-linux-x64.tar.xz" }
+          - { os_label: Linux, runner: ubuntu-24.04, kind: linux, version: "5.2.3",
+              url: "https://download.blender.org/release/Blender5.2/blender-5.2.3-linux-x64.tar.xz" }
+          - { os_label: macOS, runner: macos-15, kind: macos, version: "4.2.9",
+              url: "https://download.blender.org/release/Blender4.2/blender-4.2.9-macos-arm64.dmg" }
+          - { os_label: macOS, runner: macos-15, kind: macos, version: "4.5.9",
+              url: "https://download.blender.org/release/Blender4.5/blender-4.5.9-macos-arm64.dmg" }
+          - { os_label: macOS, runner: macos-15, kind: macos, version: "5.0.1",
+              url: "https://download.blender.org/release/Blender5.0/blender-5.0.1-macos-arm64.dmg" }
+          - { os_label: macOS, runner: macos-15, kind: macos, version: "5.2.3",
+              url: "https://download.blender.org/release/Blender5.2/blender-5.2.3-macos-arm64.dmg" }
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Linux runtime libraries + a non-UTF-8 locale for the locale regressions
+        if: matrix.kind == 'linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq locales libgl1 libegl1 libxi6 libxkbcommon0 \
+            libxkbcommon-x11-0 libsm6 libice6 libxrender1 libxfixes3 libxxf86vm1 \
+            libxrandr2 libxinerama1 libxcursor1 libx11-6 libxext6 \
+            libwayland-client0 libwayland-cursor0 libwayland-egl1
+          # tests/locale_cli.py REQUIRES a child Python whose locale encoding is not
+          # UTF-8 (a precondition test fails otherwise); generate ISO-8859-1.
+          sudo locale-gen en_US en_US.ISO-8859-1 || sudo locale-gen en_US
+          locale -a | grep -i "iso" || { echo "no ISO-8859 locale generated"; exit 1; }
+
+      - name: Download & extract Blender ${{ matrix.version }} (official ${{ matrix.os_label }})
+        run: |
+          set -euo pipefail
+          echo "Downloading ${{ matrix.url }}"
+          curl -fsSL --retry 3 -o blender_pkg "${{ matrix.url }}"
+          mkdir -p blender_bin
+          if [ "${{ matrix.kind }}" = "linux" ]; then
+            tar -xJf blender_pkg -C blender_bin
+            exe="$(find blender_bin -maxdepth 2 -type f -name blender | head -n1)"
+          else
+            mnt="$(mktemp -d)"
+            hdiutil attach -nobrowse -readonly -mountpoint "$mnt" blender_pkg
+            cp -R "$mnt/Blender.app" blender_bin/
+            hdiutil detach "$mnt"
+            exe="$PWD/blender_bin/Blender.app/Contents/MacOS/Blender"
+          fi
+          [ -x "$exe" ] || { echo "Blender executable not found"; exit 1; }
+          exe="$(cd "$(dirname "$exe")" && pwd)/$(basename "$exe")"
+          echo "BLENDER=$exe" >> "$GITHUB_ENV"
+          "$exe" --version
+
+      - name: Headless test suite on Blender ${{ matrix.version }}
+        run: |
+          # Raw-byte capture (R54) and the certification gate, exactly as on Windows:
+          # SUITE_DONE sentinel, zero failures, the declared inventory, the right
+          # Blender version and no crash signature — never the exit code alone.
+          set +e
+          python3 tests/capture_raw.py --log "run_${{ matrix.kind }}_${{ matrix.version }}.log" -- \
+            "$BLENDER" -b --factory-startup -P tests/run_tests.py > /dev/null
+          code=$?
+          set -e
+          echo "Suite exit code: $code"
+          tail -n 5 "run_${{ matrix.kind }}_${{ matrix.version }}.log"
+          python3 tests/gate_check.py "run_${{ matrix.kind }}_${{ matrix.version }}.log" \
+            --exit-code "$code" --min-total 700 --version "${{ matrix.version }}"
+
+      - name: Build + install extension, functional acceptance (5.2.3)
+        if: matrix.version == '5.2.3'
+        run: |
+          # The acceptance script's labels say "Windows" (it was written for the
+          # Windows runner); its checks are platform-neutral and run unchanged here.
+          set -euo pipefail
+          mkdir -p dist
+          "$BLENDER" --command extension build --source-dir "$PWD/failsafe" --output-dir "$PWD/dist"
+          zip="$(ls dist/failsafe-*.zip | head -n1)"
+          echo "Built: $zip"
+          python3 tests/capture_raw.py --log "install_${{ matrix.kind }}_5.2.3.log" -- "$BLENDER" -b \
+            --python-expr "import bpy; print('INSTALL', list(bpy.ops.extensions.package_install_files(filepath=r'$PWD/$zip', repo='user_default', enable_on_install=True))); bpy.ops.wm.save_userpref()" > /dev/null
+          set +e
+          python3 tests/capture_raw.py --log "acceptance_${{ matrix.kind }}_5.2.3.log" -- \
+            "$BLENDER" -b -P certification/ci/win_acceptance.py > /dev/null
+          code=$?
+          set -e
+          echo "Acceptance exit code: $code"
+          tail -n 3 "acceptance_${{ matrix.kind }}_5.2.3.log"
+          python3 tests/gate_check.py "acceptance_${{ matrix.kind }}_5.2.3.log" --exit-code "$code" \
+            --sentinel ACCEPT_DONE --min-total 25 --version "${{ matrix.version }}"
+
+      - name: REAL multi-process batch proof (5.2.3)
+        if: matrix.version == '5.2.3'
+        run: |
+          set +e
+          python3 tests/capture_raw.py --log "real_batch_${{ matrix.kind }}_5.2.3.log" -- \
+            "$BLENDER" -b --factory-startup -P certification/render_proof/real_batch_proof.py > /dev/null
+          code=$?
+          set -e
+          echo "Real batch exit code: $code"
+          tail -n 3 "real_batch_${{ matrix.kind }}_5.2.3.log"
+          python3 tests/gate_check.py "real_batch_${{ matrix.kind }}_5.2.3.log" --exit-code "$code" \
+            --marker "REAL BATCH PROOF: ALL CHECKS PASSED" --allow-suffix " (real subprocesses)" \
+            --forbid "REAL BATCH PROOF: FAILED"
+
+      - name: Upload logs (${{ matrix.os_label }} · Blender ${{ matrix.version }})
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.kind }}-logs-${{ matrix.version }}
+          path: |
+            run_${{ matrix.kind }}_${{ matrix.version }}.log
+            install_${{ matrix.kind }}_5.2.3.log
+            acceptance_${{ matrix.kind }}_5.2.3.log
+            real_batch_${{ matrix.kind }}_5.2.3.log
+          if-no-files-found: ignore
