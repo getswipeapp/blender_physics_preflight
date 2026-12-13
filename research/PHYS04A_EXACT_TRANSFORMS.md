@@ -36,13 +36,89 @@ All tests below ran on Blender 5.2.3 (macOS) unless noted.
 4. The transform-dependent checks (1, 2, 3, 8, 9, 10, 11, 16) read the evaluated transforms through a read-only `EvaluatedObject` view. Everything else (modifiers, rigid body, evaluated geometry) is the original's.
 5. The temp folder is deleted in all cases; a regression proves it.
 
-## What remains, tracked separately (not counted as completion)
+## GUARD-01: owner decision and the trusted-result investigation (rev 20)
 
-- **GUARD-01: Python-expression drivers in non-open scenes.** Evaluating them means running the file's own Python, which Failsafe must never do. The isolated Blender keeps auto-run off, and a tripwire test fails if that ever changes. Affected objects stay "Couldn't verify", with the reason given. **Proposed as a permanent, policy-based limitation, pending the owner's decision.**
-- **GUARD-02: the isolated evaluation can't run.** Causes: no Blender executable, the save is refused, a timeout, or no valid result. The affected objects fall back to "Couldn't verify", never to a value guessed from stored data. A safety net, covered by regressions.
+Owner decision (2026-12-13): "GUARD-01 is an intentional security restriction.
+Failsafe must never independently execute embedded, untrusted Python scripts.
+Investigate whether already-evaluated trusted driver results can be consumed safely
+without executing additional scripts. Otherwise report UNKNOWN with a clear
+explanation. Do not treat UNKNOWN as PASS."
 
-## Evidence
+### Security finding: the isolated Blender was running some embedded Python
+
+With auto-run off, Blender still evaluates Python driver expressions that its own
+"secure" bytecode check whitelists (simple maths such as `float(int(-1.5))`).
+Verified on 5.2.3: **opening** a .blend in `-b --factory-startup` evaluates the scene at
+once, before any script of ours runs. A whitelisted expression came back computed
+(-1.0), while a non-whitelisted one was blocked and set `autoexec_fail`. The rev-19
+child opened the snapshot, so it ran such expressions.
+
+**Fix.** The child no longer opens the snapshot. It starts an empty session
+(`read_homefile(use_empty=True)`) and **appends** the snapshot's scenes
+(`bpy.data.libraries.load`). Appending evaluates nothing: a blocked expression did not
+set `autoexec_fail`. Before anything is evaluated, every scripted, non-simple driver
+in every data-block is switched off (`fc.mute = True`) and counted. No embedded
+expression runs. The objects such a driver could affect are reported as unverified.
+A policy regression (`POLICY GUARD-01`) asserts the flags, that no .blend is passed on
+the command line, and that the append and switch-off are in the child. A live test
+asserts `load_eval == False` and the switched-off count.
+
+### What can be reused safely
+
+Blender writes driver results back to the stored objects for the **open** scene. The
+user's own session has therefore already computed every Python driver on an object
+evaluated there. Failsafe reuses that stored value, and runs nothing, only when **all**
+of the following hold:
+
+1. The driver's object is in the open view layer, so the session evaluated it.
+2. Every scene being evaluated is at the open scene's time: frame, subframe and time
+   remapping.
+3. The driver is valid in the session: no error, and not blocked.
+4. The expression is **provably a pure function of its variables and `frame`**. It is
+   parsed with `ast` and **never evaluated**. Allowed are arithmetic, comparisons,
+   conditionals, numeric literals, and calls to the genuine math and builtin
+   functions, checked by **identity** in the driver namespace, so a script that rebinds
+   `floor` is not trusted. Not allowed: attributes, subscripts, strings, keywords,
+   lambdas, comprehensions, `self`.
+5. Every input is an object property (transform, delta transform or custom property)
+   or an object or bone transform. The isolated Blender **re-reads each input in the
+   other scene**, and the reuse stands only if every value matches the session's own
+   (1e-5). A missing input or a value it couldn't put in place fails closed.
+
+In the isolated Blender the driver is then replaced by that value, and the other
+scene is evaluated exactly.
+
+### When it can't be reused
+
+The object stays "Couldn't verify", never PASS, and the finding says why:
+
+- not evaluated in the open scene;
+- the scene is at a different frame;
+- the driver errors or is blocked in the session;
+- the expression could read more than its inputs;
+- an input could differ between scenes;
+- an input does differ in this scene.
+
+### Evidence
+
+`guard01_trusted_tests` (21):
+- a reused value gives the exact FAIL, with the session left untouched;
+- each refusal reason;
+- a rebound namespace function;
+- equal, differing, missing and failed-to-place inputs;
+- parse-only checks against `__import__`, `eval`, `open`, attributes, lambdas,
+  comprehensions and f-strings;
+- non-scripted drivers;
+- vertex parenting.
+
+## What remains, tracked separately
+
+- **GUARD-01: SETTLED as a permanent security restriction** (owner decision). See above.
+- **GUARD-02: kept as a fail-closed safeguard** (owner). Reliability work is tracked separately as GUARD-02R in inventory §3a. Candidates: say why a run failed in the finding, scale the timeout to the snapshot size, retry once on a transient failure.
+
+## Evidence (rev 19)
 
 - `stale_transform_tests` (24): exact FAIL for every source; no false FAIL from a stale stored value; unsaved edits; read-only state and folder; save handlers not fired; failure fallback, both unit and end to end; strict parsing.
-- Tripwires: `TRIPWIRE GUARD-01` (also a security regression: auto-exec off) and `TRIPWIRE GUARD-02`.
-- **CI on `2528e17`:** `stale_transform_tests` passed in all 12 jobs (Windows, macOS and Linux × 4.2.9/4.5.9/5.0.1/5.2.3). The isolated evaluation ran on every platform. Runs `49081124015` and `49081128225`.
+- **CI on `2528e17`:** `stale_transform_tests` passed in all 12 jobs (Windows, macOS and Linux × 4.2.9/4.5.9/5.0.1/5.2.3). Runs `49081124015` and `49081128225`.
+
+**CI on `5c6c43a` (rev 20):** 1249/1249 in all 12 jobs (Windows, macOS and Linux × 4.2.9/4.5.9/5.0.1/5.2.3); acceptance 138/138 and real batch proof PASS on all three. Runs `49137845239` (macOS/Linux) and `49137857934` (Windows, temp branch `r6-win-ci`, deleted).

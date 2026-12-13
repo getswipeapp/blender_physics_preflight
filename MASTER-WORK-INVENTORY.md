@@ -3,6 +3,15 @@
 > **DRAFT for independent review. Nothing here authorizes a merge, publication, or
 > spend.** Planning/reconciliation document, not a release.
 >
+> **Rev 20 (2026-12-13): owner decision on GUARD-01; INV-01/INV-02 resolved; one scoring rule for every workstream.**
+> - **GUARD-01 is a permanent security restriction** (owner decision): Failsafe never runs a file's embedded scripts. Investigated as asked: a Python-driver result **the user's own session already computed** can be reused **without running anything**, but only when it provably applies: the object is evaluated in the open scene, the other scene is at the same time, the expression is provably a pure function of its inputs (parsed, never evaluated; names checked by identity in the driver namespace), and the isolated Blender re-reads every input with the session's own value. Every other case stays "Couldn't verify" with the specific reason; UNKNOWN is never PASS (`guard01_trusted_tests`, 21).
+> - **Security finding fixed:** with auto-run off, *opening* a .blend still runs Python driver expressions that Blender's own "secure" evaluator whitelists. The isolated Blender opened the snapshot, so it ran such expressions. It now **appends** the snapshot into an empty session (nothing is evaluated) and switches every Python driver off before evaluation; a policy regression enforces this.
+> - **INV-01 resolved: a TRUE FAIL, not a false one.** Real bake: a cache starting on a negative frame has no file for the start frame or frame 0, and a fresh Blender reopening the file ignores the **whole** bake ("0 frames on disk"; at rest on every frame). #18 now says so; the ground truth is re-checked on every CI version. PHYS-05 → DONE.
+> - **INV-02 resolved as a check:** #37 warns when the compositor runs on the GPU (it crashed Blender 5.2.3 on a GPU-less machine). RPF-16 → PARTIAL.
+> - **PHYS-04a → DONE.** With GUARD-01 settled as policy, the remaining "Couldn't verify" is the intended outcome, not a gap. GUARD-02 stays as a fail-closed safeguard; its reliability work is tracked separately as GUARD-02R.
+> - **Scoring:** the uniform rule (DONE = 100, PARTIAL = 50, OUT = 0) now applies to **every** workstream. Under it rev 19 re-scores 52.47% → 55.42%; this round adds +1.00. **Total 56.42%.**
+> - **Suite:** 1220 → 1249. **CI on `5c6c43a`:** 1249/1249 on Windows, macOS and Linux × 4.2.9/4.5.9/5.0.1/5.2.3; acceptance 138/138 and real batch proof on all three (runs `49137845239` and `49137857934` from temp branch `r6-win-ci`, deleted; 18 gate PASS, 0 FAIL). The INV-01 ground truth (the whole bake ignored after a reopen) held on all four versions.
+>
 > **Rev 19 (2026-12-13): PHYS-04a implemented exactly; RPF basics and the COMP-04 render items landed.**
 > - **PHYS-04a.** Transforms in non-open scenes are now **evaluated exactly and read-only**: the session is snapshotted to an OS temp folder and evaluated in an isolated `--factory-startup` Blender. I investigated temporary scene copies, in-session frame changes, `libraries.write` (crashes Blender) and the dirty flag (unreliable), and rejected each with evidence (`research/PHYS04A_EXACT_TRANSFORMS.md`).
 > - **Guards.** What remains is tracked as **temporary UNKNOWN guards, separately from features** (§3a). GUARD-01: Python-expression drivers are never run; proposed as a permanent policy limitation, which is the owner's decision. GUARD-02: fallback when the isolated run fails. PHYS-04a is therefore counted PARTIAL, not DONE.
@@ -415,7 +424,7 @@ claims and build priorities rest on verified facts, not assumptions).
 | CACHE-08 | Cache portability: cloud-sync folder, cache directory shared between sims, non-ASCII cache path | OUTSTANDING | P1 | — | Each flagged with a fixture on 4 versions; read-only | COMP-04 §5 (Cache Guardian parity; Blender T74155) | 1–2 |
 | CACHE-09 | **Farm and job-copy verification:** the same check run on the render node against the job copy; per path "verified here", "missing here" or "couldn't verify" | OUTSTANDING | P1 | AUTO-01, AUTO-03 | Documented node-side invocation; a moved or partial job copy produces per-path verdicts | COMP-04 §6 need 1 (Flamenco 102699/104339/104310) | 2–4 |
 | CACHE-10 | **Dependency and upload manifest** for the chosen range: every cache directory and frame file, with size and SHA-256; optional verification of a folder or zip | OUTSTANDING | P1 | CACHE-02 | Manifest exact for the range; verify mode detects a missing or changed file | COMP-04 §6/§7 | 2–3 |
-| PHYS-05 | **Physics against render-settings cross-checks:** cache range vs render range per cache and sub-cache; Replay/viewport cache type; Disk Cache off; modifier render levels before a physics modifier; flow sources hidden from render; negative start frame | **PARTIAL** (#38: a topology-changing modifier before Cloth/Soft Body makes the render ignore the bake (real-render ground truth), a deform-only one is proven harmless; render-visible flow emitters. Already covered by #17–#19: cache range, Replay, memory caches. **Open:** the negative-start-frame investigation INV-01) | P1 | PHYS-04 | A pass and a fail fixture per check, 4 versions | COMP-04 §6 needs 2–3 | 3–5 |
+| PHYS-05 | **Physics against render-settings cross-checks:** cache range vs render range per cache and sub-cache; Replay/viewport cache type; Disk Cache off; modifier render levels before a physics modifier; flow sources hidden from render; negative start frame | **DONE** (#38: a topology-changing modifier before Cloth/Soft Body makes the render ignore the bake (real-render ground truth), a deform-only one is proven harmless; render-visible flow emitters. Already covered by #17–#19: cache range, Replay, memory caches. negative start frame: INV-01 resolved rev 20 as a true FAIL with a real-bake ground truth on every CI version. **DONE rev 20**) | P1 | PHYS-04 | A pass and a fail fixture per check, 4 versions | COMP-04 §6 needs 2–3 | 3–5 |
 | RPF-19 | Viewport vs render visibility and modifier mismatch (objects, collections, modifiers, particles), across all scenes and view layers | **PARTIAL** (#33 covers objects, collections and modifiers on every render view layer; **particle display vs render amounts are not yet covered**) | P1 | PHYS-04 | Each mismatch type flagged with a fixture | COMP-04 §5 | 1–2 |
 | AUTO-06 | Opt-in **"confirm, then continue" render gate**: scan on F12 or animation render, the user continues or stops; off by default; never blocks headless or farm renders | OUTSTANDING | P2 | AUTO-02 | Off by default; a cancel leaves the scene untouched; headless unaffected | COMP-04 §5 (FinalCheck review request) | 1–2 |
 | AUTO-07 | Pyblish/AYON validator adapter over the CLI JSON ("Couldn't verify" maps to a soft-fail) | OUTSTANDING | P2 | AUTO-01, AUTO-03 | A sample plugin, documented and tested against the JSON contract | COMP-04 §6 need 5 | 1–2 |
@@ -434,10 +443,11 @@ These are tracked separately from features. **None of them counts as feature com
 
 | ID | Where | Trigger | What the user sees | Exit criterion | Status |
 |---|---|---|---|---|---|
-| GUARD-01 | PHYS-04a, `scene_eval` | A non-open scene's transform depends on a **Python-expression driver** (or a constraint while scripts were blocked) | "Couldn't verify", with the reason | Owner decision: accept as a **permanent policy limitation** (Failsafe never runs a file's own scripts), or fund a safe alternative | **OPEN — owner decision** |
-| GUARD-02 | PHYS-04a, `scene_eval` | The isolated evaluation can't run (no executable, save refused, timeout, invalid result) | "Couldn't verify" for the affected objects | Every failure mode enumerated and regression-covered (done); kept as a safety net | OPEN (safety net) |
-| INV-01 | PHYS-05, #17/#18/#20 | Point cache with a **negative start frame**: Blender 5.2.3 writes no file for the start frame or for frame 0, so Failsafe FAILs it as missing frames | FAIL | A real-render ground truth decides whether those frames render wrong. If they don't, the rule changes so it is not a **false FAIL** | **OPEN — possible false FAIL** |
-| INV-02 | RPF-16 | Blender 5.x's compositor defaults to the **GPU**; rendering a scene with a compositor tree on a GPU-less machine **crashes Blender** (bisected on the Windows runner) | — (not yet a check) | A check, or a documented farm-node advisory, decided under RPF-16 | OPEN — finding |
+| GUARD-01 | PHYS-04a, `scene_eval` | A non-open scene's transform depends on a **Python-expression driver** whose result can't be reused from the user's own session (or a constraint or vertex parent while one is switched off) | "Couldn't verify", with the specific reason (not open in the session, different frame, impure expression, an input that can or does differ, errored in the session) | **Owner decision 2026-12-13: a PERMANENT security restriction.** Reuse of trusted session results implemented (rev 20); the isolated Blender runs no Python at all (appends, never opens; every Python driver switched off) | **SETTLED — permanent policy** (not a gap; `guard01_trusted_tests` 21, policy regression `POLICY GUARD-01`) |
+| GUARD-02 | PHYS-04a, `scene_eval` | The isolated evaluation can't run (no executable, save refused, timeout, invalid result) | "Couldn't verify" for the affected objects | Every failure mode enumerated and regression-covered (done). **Owner: a legitimate fail-closed safeguard; kept.** | KEPT (safeguard) |
+| GUARD-02R | PHYS-04a, `scene_eval` | Reliability of the isolated evaluation (owner: "investigate reliability improvements separately") | — | Candidates: show the failure cause in the finding (timeout / save refused / no result); a timeout scaled to the snapshot size; one retry on a transient process failure; a size cap on very large sessions with a clear message. Each needs a regression that forces the failure | OPEN — P2, 0.5–1 day |
+| INV-01 | PHYS-05, #17/#18/#20 | Point cache with a **negative start frame**: Blender 5.2.3 writes no file for the start frame or for frame 0 | FAIL | **Resolved rev 20: a TRUE FAIL.** A fresh Blender reopening the file reports "0 frames on disk" and ignores the WHOLE bake (at rest on every frame, even frames whose files exist; also with negative frames enabled before loading). #18 now says so. `inv_findings_tests` re-checks the ground truth on every CI version, so a Blender that reads such a cache would fail the suite and reopen this | **CLOSED** |
+| INV-02 | RPF-16, #37 | Blender 5.x's compositor defaults to the **GPU**; rendering a scene with a compositor tree on a GPU-less machine **crashes Blender** (bisected on the Windows runner) | WARNING (#37) | **Resolved rev 20 as a check:** #37 warns when compositing is on, the tree has nodes and the device is GPU; not for CPU, an empty tree or compositing off | **CLOSED** (part of RPF-16) |
 
 ## 4. Area C — Simulation coverage & deeper cache integrity
 
@@ -450,7 +460,7 @@ These are tracked separately from features. **None of them counts as feature com
 | PHYS-02 | **Dynamic Paint** coverage | EXCLUDED→OUTSTANDING | P2 | — | Setup + cache checks + fixtures, 4 versions | README | 3–5 |
 | PHYS-03 | **Hair dynamics** coverage (mixed particle/cloth cache) | EXCLUDED→OUTSTANDING | P2 | — | Setup + cache; mixed type-code caveat handled | README; `cache_inspect.py` | 3–5 |
 | PHYS-04 | **Multi-scene / multi-view-layer scan architecture** (checks run across every scene + render view layer, not just the active one) — a **foundation** for the expanded checks | **PARTIAL** — core built and frozen as `ddfc1d7` for independent review (`multi_scene_tests` 25; 1122/1122 on Windows, macOS and Linux × 4 builds). **Owner ruling 2026-12-13: not complete while PHYS-04a–d are open.** | **P0** | — | Every scene/view-layer scanned; cross-scene ownership (already done for #25) generalized to a traversal all checks use; established **before** RPF checks | `engine.scan_targets` / `ScanContext.depsgraph_for` / `render_dependency_scenes`; `cache_inspect.enumerate_all_caches`. Known limits in `research/FOUNDATIONS_PHYS04_QA03.md` (batch-child cache inventory waits on AUTO-05; no structured JSON scene field; multi-scene CLI scans not yet certifiable — fail-closed) | 2–3 |
-| PHYS-04a | **Accurate animated transforms in non-open scenes.** Blender writes animated, driven and constrained transforms back to stored objects only for the open scene. Reading them in another scene's depsgraph gives the stored values, and a frame change would write into shared objects, which breaks read-only. Found 2026-12-13: on `ddfc1d7`, a keyframed negative scale in a non-open scene was a **false PASS** on #1 and #8. | **IMPLEMENTED 2026-12-13, not counted DONE.** Exact read-only evaluation in an isolated Blender (`failsafe/scene_eval.py`, `research/PHYS04A_EXACT_TRANSFORMS.md`). It is counted PARTIAL until the owner decides on GUARD-01 (Python-expression drivers never run) | **P0** (was a false PASS) | PHYS-04 | (1) Transform-dependent checks use the transform the scene renders at its current frame: keyframes, drivers, NLA, parent chains and constraints. They change no stored object, the dirty flag, the open scene or the frame. (2) Where a value genuinely can't be evaluated (for example a Python driver with an unsafe expression), the result stays "Couldn't verify", never a PASS from stored values. (3) The guard is retired only for cases now evaluated exactly. | **Regressions required:** a false-PASS repro per source (keyframe, driver, NLA, animated parent, constraint), each giving the correct FAIL or WARNING; a before/after state snapshot proving read-only; an object shared with the open scene left unchanged; four versions × three OS. Current: `stale_transform_tests` (11) for the guard; tripwire `TRIPWIRE PHYS-04a`. | 3–5 |
+| PHYS-04a | **Accurate animated transforms in non-open scenes.** Blender writes animated, driven and constrained transforms back to stored objects only for the open scene. Reading them in another scene's depsgraph gives the stored values, and a frame change would write into shared objects, which breaks read-only. Found 2026-12-13: on `ddfc1d7`, a keyframed negative scale in a non-open scene was a **false PASS** on #1 and #8. | **DONE (rev 20).** Exact read-only evaluation in an isolated Blender (`failsafe/scene_eval.py`, `research/PHYS04A_EXACT_TRANSFORMS.md`). GUARD-01 settled by the owner as a permanent security restriction; trusted session results are reused where provably valid. GUARD-02 kept as a safeguard (GUARD-02R tracks reliability). Independent review pending on the next frozen candidate | **P0** (was a false PASS) | PHYS-04 | (1) Transform-dependent checks use the transform the scene renders at its current frame: keyframes, drivers, NLA, parent chains and constraints. They change no stored object, the dirty flag, the open scene or the frame. (2) Where a value genuinely can't be evaluated (for example a Python driver with an unsafe expression), the result stays "Couldn't verify", never a PASS from stored values. (3) The guard is retired only for cases now evaluated exactly. | **Regressions required:** a false-PASS repro per source (keyframe, driver, NLA, animated parent, constraint), each giving the correct FAIL or WARNING; a before/after state snapshot proving read-only; an object shared with the open scene left unchanged; four versions × three OS. Current: `stale_transform_tests` (11) for the guard; tripwire `TRIPWIRE PHYS-04a`. | 3–5 |
 | PHYS-04b | **Complete multi-scene cache totals in isolated batch.** The batch worker's `cache_disk_usage` counts only the open scene's caches. Its checks already cover every scene. The size total is therefore presented as complete for a multi-scene file when it is not. | **OPEN** — blocked on the AUTO-05 review (`failsafe/batch.py` is frozen at `0493082`) | **P0** (an incomplete total shown as complete; R30-1 honesty) | AUTO-05 review closed; PHYS-04 | (1) The batch worker uses `enumerate_all_caches(scan_scenes())`. (2) Each file's batch total equals the in-process CLI total for the same file, with a cache shared by two scenes counted once. (3) The real multi-process batch proof gains a multi-scene file. | **Regressions required:** a two-scene fixture with caches in the non-open scene, asserting batch total = CLI total = sum of unique caches; a shared-cache fixture counted once; the real batch proof's multi-scene part on three OS. Current: tripwire `TRIPWIRE PHYS-04b`. | 0.5–1 |
 | PHYS-04c | **Multi-scene CLI certification.** The acceptance recorder stores each check's raw return before the scene prefix is added and keeps only the last scene's call, so a multi-scene CLI scan is rejected by the gate. That fails closed, by construction, and is untested. Multi-scene scans cannot be certified today. | **OPEN** | **P1** | PHYS-04, PHYS-04d (preferred) | (1) The recorder is scene-aware: per-scene invocations and findings, merged exactly as `merge_scene_results` does. (2) An honest multi-scene CLI scan is **accepted**. (3) Tampered multi-scene evidence is **rejected**: a scene dropped, a finding moved between scenes, a prefix stripped. (4) This is a certification change and goes to independent review. | **Regressions required:** an acceptance multi-scene fixture accepted; one gate self-check per tamper class rejected; a recorded reverse run showing today's recorder rejects an honest multi-scene scan; three OS. Current: tripwire `TRIPWIRE PHYS-04c`. | 2–3 |
 | PHYS-04d | **Structured scene attribution in reports.** A finding's scene reaches JSON only as a `Scene 'X': ` message prefix, so a pipeline has to parse prose. | **OPEN** | **P1** | PHYS-04 | (1) The JSON report schema bumps to 2, with a `scene` (and `scenes` for merged findings) field per finding, plus a top-level `scan_scope` listing scenes and view layers. (2) Text and HTML group findings by scene. (3) The gate's closed key sets are extended deliberately, keeping the v1 and v2 schemas apart and unforgeable (this reopens the gate area for review). (4) The schema change is documented for pipeline users. | **Regressions required:** the v2 schema closed-key tests (an extra or missing key rejected); scene-field correctness for single, merged and file-wide findings; v1 consumers unaffected or explicitly versioned; three OS. Current: tripwire `TRIPWIRE PHYS-04d`. | 1.5–2.5 |
@@ -485,7 +495,7 @@ additions are **appended** as RPF-11..18 — no existing ID was reused for new w
 | RPF-13 | **Compositor outputs** (File Output / Composite nodes, "Use Nodes" on, output sockets) *(new rev 2)* | **DONE 2026-12-13** (#35: a path through a file is a silent failure, proven by a real render, so FAIL; Compositing off or nothing connected writes nothing) | P1 | — | Compositor output paths/sockets valid when compositing is on | — | 1–2 |
 | RPF-14 | **Disk space** available for output + bakes *(new rev 2)* | **DONE 2026-12-13** (#36: upper-bound estimate, multilayer passes counted; WARNING, never blocks) | P1 | RPF-03 | Free space vs estimated output/bake size; low-space warning | — | 0.5–1 |
 | RPF-15 | **Overwrite risk** (output would overwrite existing frames) *(new rev 2)* | **DONE 2026-12-13** (#31; also flags frames that will be SKIPPED when Overwrite is off, which gives a mixed render) | P1 | RPF-03 | Existing frames in the output pattern flagged before render | — | 0.5–1 |
-| RPF-16 | **Device / memory checks** (render device set; GPU present; VRAM/system-RAM headroom, honest uncertainty) *(new rev 2)* | OUTSTANDING | P2 | — | Missing/invalid device flagged; memory estimate with "Couldn't verify" where unknowable | — | 2–4 |
+| RPF-16 | **Device / memory checks** (render device set; GPU present; VRAM/system-RAM headroom, honest uncertainty) *(new rev 2)* | **PARTIAL** (rev 20: #37 warns on a GPU compositor, INV-02. Open: render device and memory headroom) | P2 | — | Missing/invalid device flagged; memory estimate with "Couldn't verify" where unknowable | — | 2–4 |
 | RPF-17 | **Isolated test render** (opt-in: render 1 frame in a subprocess to catch runtime failures) *(new rev 2)* | OUTSTANDING | P2 | AUTO-01 | One-frame test render in a subprocess with **output path AND every cache/temp dir redirected to a throwaway temp location** — it **must not** write the project's configured output or any real cache directory; crash-isolated; reports pass/fail; **opt-in only** | — | 2–4 |
 | RPF-18 | **Render-time / scene-bloat / VRAM advisory estimates** (restored from gap-list B11) *(restored rev 3)* | OUTSTANDING | P2 | RPF-16 | Advisory estimate only, with explicit "Couldn't verify" where unknowable; **never blocks a render on an estimate**; distinct from RPF-16 device presence | GAP_LIST B11 | 2–4 |
 
@@ -552,19 +562,19 @@ main lever; the math is explicit and each workstream's % is rolled up from its t
 
 | Workstream | Weight | Completion | Contribution |
 |---|--:|--:|--:|
-| Implemented physics+cache core (checks #1–27, cache_inspect/SHA/baseline) — **single, non-overlapping credit** | 20% | 92% | 18.40 |
+| Implemented physics+cache core (checks #1–27, cache_inspect/SHA/baseline) — **single, non-overlapping credit** | 20% | 100% | 20.00 |
 | Certification hardening | 7% | 100% | 7.00 |
-| Headless CLI / batch / pipeline core | 5% | 85% | 4.25 |
-| General render preflight (RPF-01..19, incl. new items) | 16% | 62.5% | 10.00 |
+| Headless CLI / batch / pipeline core | 5% | 100% | 5.00 |
+| General render preflight (RPF-01..19, incl. new items) | 16% | 65% | 10.40 |
 | Optional repairs (REP-00..05, transactional) | 13% | 0% | 0.00 |
-| Deeper sim coverage (Dyn Paint/hair/multi-scene/Alembic/USD/payload; CACHE-08/09/10, PHYS-05 from COMP-04) | 9% | 13.3% | 1.20 |
-| Reporting (HTML/CSV/profiles/suppressions; OUT-06/07) | 6% | 22.9% | 1.37 |
-| Automation / render-manager / profiles / stale-scans (AUTO-06/07) | 6% | 12.9% | 0.77 |
-| UI polish + usability + cancellation | 6% | 48% | 2.88 |
+| Deeper sim coverage (Dyn Paint/hair/multi-scene/Alembic/USD/payload; CACHE-08/09/10, PHYS-05 from COMP-04) | 9% | 20% | 1.80 |
+| Reporting (HTML/CSV/profiles/suppressions; OUT-06/07) | 6% | 28.6% | 1.71 |
+| Automation / render-manager / profiles / stale-scans (AUTO-06/07) | 6% | 28.6% | 1.71 |
+| UI polish + usability + cancellation | 6% | 50% | 3.00 |
 | Competitive research (feature-level, COMP-04) | 3% | 90% | 2.70 |
-| QA — cross-platform / upgrade-uninstall / benchmarks / post-render audit | 4% | 52.5% | 2.10 |
-| Docs / packaging / pricing / commercial | 5% | 36% | 1.80 |
-| **Total** | **100%** | — | **≈52.5% (rev 19: 52.47%; rev 18: 47.36%; rev 17: 43.36%; rev 16: 42.64%; rev 15 was 43.44%; reviewer-verified 42.46% before certification closure)** |
+| QA — cross-platform / upgrade-uninstall / benchmarks / post-render audit | 4% | 35.7% | 1.43 |
+| Docs / packaging / pricing / commercial | 5% | 33.3% | 1.67 |
+| **Total** | **100%** | — | **≈56.4% (rev 20: 56.42%, uniform rule everywhere; rev 19: 52.47%, which is 55.42% under the uniform rule; rev 18: 47.36%; rev 17: 43.36%; rev 16: 42.64%; rev 15 was 43.44%; reviewer-verified 42.46% before certification closure)** |
 
 **Overall completion against the expanded, category-leading directive: ~43% (range
 40–45%, provisional; 43.44% after certification closure, rev 15). The earlier
@@ -574,6 +584,13 @@ physics/sim-cache product it remains ~90%. The difference is the expanded scope:
 render preflight (RPF), transactional repairs (REP), deeper sim coverage, HTML/CSV +
 profiles + suppressions, render-manager integration, cross-platform QA, and commercial
 readiness.
+
+**Rev 20 recalibration (owner: "maintain consistent progress scoring across all workstreams").**
+- **One rule everywhere.** Every workstream is now DONE = 100, PARTIAL = 50, OUT = 0, averaged over its tasks with no hand adjustments. Rev 19 used it only for render preflight and deeper sim; the others carried hand-set figures ("residual polish", "P0/P1 weighted slightly higher").
+- **Method change alone** (rev-19 statuses): core 92 → 100 (+1.60), CLI 85 → 100 (+0.75), reporting 22.9 → 28.6 (+0.34), automation 12.9 → 28.6 (+0.94), UI 48 → 50 (+0.12), QA 52.5 → 35.7 (−0.67), docs 36 → 33.3 (−0.13). Net **+2.95**, so rev 19 re-scores to **55.42%**. The core and CLI rise because they have no open task; work found there in future must be added as a task, not as a hand-set discount.
+- **This round:** render preflight 62.5 → 65% (RPF-16 PARTIAL; +0.40); deeper sim 13.3 → 20% (PHYS-04a and PHYS-05 DONE; +0.60). **+1.00.**
+- **Total: 56.42%.**
+- **Remaining P0–P2 effort:** ~**76–127 ideal days**. That is rev 19's 77–129, minus the PHYS-04a, PHYS-05 and RPF-16 parts done (1.5–3), plus GUARD-02R (0.5–1).
 
 **Rev 19 recalibration.**
 - **Method change.** The two touched workstreams are now scored with one uniform rule: DONE = 100, PARTIAL = 50, OUT = 0, averaged over tasks. Incremental deltas on earlier, differently-weighted bases had drifted (rev 18's render preflight 34.6% re-scores to 31.6% under this rule).
@@ -602,24 +619,24 @@ pricing, acceptance remain) and usability testing. Excludes P3 speculative items
 
 ### 8.1 Per-workstream progress roll-up (how each % is derived)
 
-Each workstream % is a task-level roll-up: DONE = 100%, PARTIAL ≈ 40–60% (per note),
-OUTSTANDING = 0%, averaged across that workstream's tasks (P0/P1 weighted slightly
-higher within a workstream). This is the method behind §8's "Completion" column.
+Each workstream % is a task-level roll-up with ONE rule (rev 20): DONE = 100%,
+PARTIAL = 50%, OUTSTANDING = 0%, a plain average across that workstream's tasks. No
+hand adjustments. This is the method behind §8's "Completion" column.
 
 | Workstream | Tasks (DONE / PARTIAL / OUTSTANDING) | Derived % |
 |---|---|--:|
-| Implemented core | PHYS-01, CACHE-01/02/03 DONE (4/0/0); residual polish | 92% |
+| Implemented core | PHYS-01, CACHE-01/02/03 DONE (4/0/0) | 100% |
 | Certification | CERT-01..07 all DONE (7/0/0), closed 2026-12-11 on `d232345` | 100% |
-| CLI / pipeline core | AUTO-01, OUT-01 DONE (2/0/0); minor hardening | 85% |
-| Render preflight | RPF-01..06/09/11..15 DONE, RPF-19 PARTIAL, RPF-07/08/10/12b/16/17/18 OUT (12/1/7) (rev 19, uniform method) | 62.5% |
+| CLI / pipeline core | AUTO-01, OUT-01 DONE (2/0/0) | 100% |
+| Render preflight | RPF-01..06/09/11..15 DONE, RPF-16/19 PARTIAL, RPF-07/08/10/12b/17/18 OUT (12/2/6) | 65% |
 | Repairs | REP-00..05 all OUT (0/0/6) | 0% |
-| Deeper sim | PHYS-04, PHYS-04a (implemented; counted PARTIAL pending the GUARD-01 decision), PHYS-05, CACHE-06 PARTIAL; PHYS-04b/c/d, PHYS-02/03, CACHE-04/05/07/08/09/10 OUT (0/4/11) (rev 19, uniform method) | 13.3% |
-| Reporting | OUT-01/04 DONE, OUT-02/03/05/06/07 OUT (2/0/5) | 22.9% |
-| Automation | AUTO-01/02 DONE, AUTO-03/04/06/07, ENG-01 OUT (2/0/5); AUTO-05 (a defect follow-up, implemented rev 16) is not scored | 12.9% |
-| UI | UI-01 DONE, UI-02/03 PARTIAL, UI-04 OUT (1/2/1) | 48% |
+| Deeper sim | PHYS-04a, PHYS-05 DONE (rev 20); PHYS-04, CACHE-06 PARTIAL; PHYS-04b/c/d, PHYS-02/03, CACHE-04/05/07/08/09/10 OUT (2/2/11) | 20% |
+| Reporting | OUT-01/04 DONE, OUT-02/03/05/06/07 OUT (2/0/5) | 28.6% |
+| Automation | AUTO-01/02 DONE, AUTO-03/04/06/07, ENG-01 OUT (2/0/5); AUTO-05 (a defect follow-up, implemented rev 16) is not scored | 28.6% |
+| UI | UI-01 DONE, UI-02/03 PARTIAL, UI-04 OUT (1/2/1) | 50% |
 | Competitive research | COMP-01/02/03/04 DONE, COMP-05 PARTIAL (4/1/0) | 90% |
-| QA | QA-01/03 DONE (QA-03 rev 17), QA-02 PARTIAL, QA-04/05/06/07 OUT (2/1/4) | 52.5% |
-| Docs / commercial | DOC-01 DONE, DOC-02/05 PARTIAL, DOC-03/04, COMMERCE-01 OUT (1/2/3) | 36% |
+| QA | QA-01/03 DONE (QA-03 rev 17), QA-02 PARTIAL, QA-04/05/06/07 OUT (2/1/4) | 35.7% |
+| Docs / commercial | DOC-01 DONE, DOC-02/05 PARTIAL, DOC-03/04, COMMERCE-01 OUT (1/2/3) | 33.3% |
 
 ---
 
@@ -657,7 +674,7 @@ is scheduled below.
    **multi-scene/view-layer scan architecture (PHYS-04)** *before* any expanded check,
    so every new check traverses all scenes and lands green cross-platform as it ships.
    QA-03 DONE; PHYS-04 core built (frozen `ddfc1d7`, under review) but **PARTIAL until PHYS-04a–d close** (owner ruling, rev 18). PHYS-04a is P0 and is scheduled ahead of further RPF work; PHYS-04b runs once the AUTO-05 review closes.
-4. **Render-preflight table stakes (Phase D core).** *Rev 19: #28–#38 DONE (RPF-01..06/09/11..15; RPF-19 and PHYS-05 partial). Next: CACHE-08/09/10 (cache portability, farm job-copy verification, upload manifest), INV-01, the remaining RPF-19 particles, and the PHYS-04b/c/d follow-ups.* RPF-01/02/03/04/05/06 +
+4. **Render-preflight table stakes (Phase D core).** *Rev 19: #28–#38 DONE (RPF-01..06/09/11..15; RPF-19 partial). Rev 20: PHYS-04a and PHYS-05 DONE, INV-01/02 closed, RPF-16 partial. Next: CACHE-08/09/10 (cache portability, farm job-copy verification, upload manifest), the remaining RPF-19 particles, the PHYS-04b/c/d follow-ups and GUARD-02R.* RPF-01/02/03/04/05/06 +
    RPF-11/12/13/14/15 — cheap, read-only, high-visibility parity; the biggest weighted
    gap, fastest to close.
 5. **Reporting + stale/suppress UX (Phase F).** OUT-02 HTML, OUT-03 CSV, OUT-05

@@ -162,3 +162,29 @@ Problems found along the way, all fixed:
 - **Windows output interleave.** Blender's C-buffered bake progress was flushed into the middle of the suite's summary line, and the gate correctly rejected the result. The suite now flushes C stdio around bakes and around the summary.
 
 The CI downloads were also hardened: archives are cached, official mirrors are used as fallbacks, and every archive must match a SHA-256 pinned from Blender's published checksums.
+
+## 8. Round 3 (2026-12-13): INV-01 and INV-02 resolved
+
+**INV-01 is a true FAIL.** Real bake on Blender 5.2.3: cloth cached from frame −10 to 10
+on disk.
+
+| Observation | Result |
+|---|---|
+| Files written | −9…−1 and 1…10; **no file for −10 or 0** |
+| The baking session | The cloth moves (in-memory cache) |
+| A **fresh** Blender reopens the file | `point_cache.info` = "0 frames on disk"; the cloth is at rest on **every** frame, including 1…10 whose files exist |
+| The same, with negative frames enabled before loading | Same |
+| Control: cache 1…10 | 10 frames on disk; positions reproduce exactly |
+
+Failsafe already FAILed it (#17/#18/#20), so it was never a false FAIL. But "missing
+frames −10, 0" understated it. #18 now says the whole bake is ignored and to start the
+cache at frame 0 or later. `inv_findings_tests` re-runs the bake and the fresh-Blender
+reopen on **every CI version**. If some version ever reads such a cache, the suite
+fails and the rule is revisited.
+
+**INV-02 is now a check.** #37 warns when compositing is on, the compositor has nodes
+and its device is the GPU, the Blender 5.x default. The evidence is the crash on the
+GPU-less Windows runner, bisected in round 2. There is no warning for the CPU, an
+empty tree, or compositing off. Recorded under RPF-16 (PARTIAL).
+
+**CI on `5c6c43a` (rev 20):** 1249/1249 in all 12 jobs (Windows, macOS and Linux × 4.2.9/4.5.9/5.0.1/5.2.3); acceptance 138/138 and real batch proof PASS on all three. Runs `49137845239` (macOS/Linux) and `49137857934` (Windows, temp branch `r6-win-ci`, deleted).
