@@ -9535,6 +9535,93 @@ def guard02r_tests():
     return out
 
 
+def render_device_tests():
+    """RPF-16 (device part): Cycles set to GPU on a machine whose Cycles preferences
+    enable no GPU device renders on the CPU with no message. The rule follows
+    Cycles' blender_device_info (5.2.3) and is proved here with a real render; the
+    check reads the stored preferences only and never enumerates devices."""
+    import shutil
+    import tempfile as _tf
+    from failsafe import engine as eng, checks_render as cr
+    out = []
+
+    def add(label, ok, got, want):
+        out.append(("RPF-16 " + label, bool(ok), got, want))
+
+    class D:
+        def __init__(self, t, use):
+            self.type, self.use = t, use
+
+    class P:
+        def __init__(self, kind, devs):
+            self.compute_device_type, self.devices = kind, devs
+
+    fixtures.reset()
+    sc = bpy.context.scene
+    sc.render.engine = "CYCLES"
+    sc.cycles.device = "GPU"
+    f = cr.gpu_request_falls_back
+    cases = [
+        ("no GPU backend (NONE)", P("NONE", []), True),
+        ("backend chosen, device list empty", P("CUDA", []), True),
+        ("backend chosen, only the CPU ticked", P("CUDA", [D("CPU", True), D("CUDA", False)]), True),
+        ("a device of another backend ticked", P("CUDA", [D("OPTIX", True)]), True),
+        ("a device of the chosen backend ticked", P("CUDA", [D("CUDA", True)]), False),
+    ]
+    got = [f(sc, p) for _n, p, _w in cases]
+    add("the fallback rule matches Cycles' device choice for every stored-preference case",
+        got == [w for _n, _p, w in cases], got, [w for _n, _p, w in cases])
+    sc.cycles.device = "CPU"
+    add("…never fires when the scene asks for the CPU", f(sc, P("NONE", [])) is False,
+        f(sc, P("NONE", [])), False)
+    sc.cycles.device = "GPU"
+    sc.render.engine = "BLENDER_EEVEE_NEXT" if "BLENDER_EEVEE_NEXT" in {
+        e.identifier for e in sc.render.bl_rna.properties["engine"].enum_items} else "BLENDER_EEVEE"
+    add("…nor for an engine other than Cycles", f(sc, P("NONE", [])) is False,
+        f(sc, P("NONE", [])), False)
+    # Ground truth on THIS machine's real preferences, forced to no GPU backend.
+    prefs = bpy.context.preferences.addons["cycles"].preferences
+    old_kind = prefs.compute_device_type
+    try:
+        prefs.compute_device_type = "NONE"
+        sc.render.engine = "CYCLES"
+        sc.cycles.device = "GPU"
+        sc.cycles.samples = 1
+        sc.render.resolution_x = sc.render.resolution_y = 8
+        sc.render.resolution_percentage = 100
+        tmp = _tf.mkdtemp(prefix="fs_rpf16_")
+        sc.render.filepath = os.path.join(tmp, "frame")
+        sc.render.image_settings.file_format = "PNG"
+        n_dev = len(prefs.devices)
+        res = eng.run_all(bpy.context)
+        warn = [r for r in res if r.check_id == 37 and r.status == Status.WARNING
+                and "render on the GPU" in r.message]
+        add("#37 warns: GPU requested, no GPU device enabled on this machine", len(warn) == 1,
+            [r.message[:60] for r in warn], "1 warning")
+        add("…and the scan did not touch the preferences (no device enumeration)",
+            len(prefs.devices) == n_dev and prefs.compute_device_type == "NONE",
+            (len(prefs.devices), prefs.compute_device_type), (n_dev, "NONE"))
+        ok = True
+        try:
+            bpy.ops.render.render(write_still=True)
+        except Exception as exc:
+            ok = repr(exc)[:120]
+        files = [x for x in os.listdir(tmp) if x.endswith(".png")]
+        add("ground truth: the GPU-requested render still FINISHES (on the CPU, silently), "
+            "so this is a WARNING, not a FAIL", ok is True and len(files) == 1,
+            (ok, files), (True, ["frame.png"]))
+        sc.cycles.device = "CPU"
+        res = eng.run_all(bpy.context)
+        add("…no warning once the scene asks for the CPU",
+            not [r for r in res if r.check_id == 37 and "render on the GPU" in r.message],
+            worst_for_check(res, 37), "no GPU-device warning")
+        shutil.rmtree(tmp, ignore_errors=True)
+    finally:
+        prefs.compute_device_type = old_kind
+        fixtures.reset()
+    return out
+
+
 def render_readiness_tests():
     """RPF table stakes, checks #28-#32. Every rule is checked against a REAL render
     where it can be (tiny Cycles CPU frame): a check may FAIL only what actually
@@ -10288,6 +10375,7 @@ EXPECTED_GROUP_COUNTS = {
     "stale_transform_tests": 24,
     "guard01_trusted_tests": 21,
     "guard02r_tests": 13,
+    "render_device_tests": 7,
     "inv_findings_tests": 8,
     "manifest_tests": 23,
     "cache08_nonascii_tests": 4,
@@ -10419,6 +10507,7 @@ def main():
         ("stale_transform_tests", stale_transform_tests),
         ("guard01_trusted_tests", guard01_trusted_tests),
         ("guard02r_tests", guard02r_tests),
+        ("render_device_tests", render_device_tests),
         ("inv_findings_tests", inv_findings_tests),
         ("manifest_tests", manifest_tests),
         ("cache08_nonascii_tests", cache08_nonascii_tests),

@@ -188,3 +188,16 @@ GPU-less Windows runner, bisected in round 2. There is no warning for the CPU, a
 empty tree, or compositing off. Recorded under RPF-16 (PARTIAL).
 
 **CI on `5c6c43a` (rev 20):** 1249/1249 in all 12 jobs (Windows, macOS and Linux × 4.2.9/4.5.9/5.0.1/5.2.3); acceptance 138/138 and real batch proof PASS on all three. Runs `49137845239` (macOS/Linux) and `49137857934` (Windows, temp branch `r6-win-ci`, deleted).
+
+## RPF-16 device part (rev 23)
+
+**Rule.** Cycles' `blender_device_info` (intern/cycles/blender/device.cpp, Blender 5.2.3) uses the GPU only when a device in the Cycles add-on preferences has **Use** ticked and matches an available device of the chosen `compute_device_type`. Otherwise it keeps the CPU device, without any message. `--cycles-device` on the command line bypasses the preferences.
+
+**Check.** #37 warns when the scene's Cycles device is GPU and the stored preferences guarantee the CPU: no backend chosen, or no ticked device of the chosen backend. A ticked device that is not actually present is not judged, because knowing that needs device enumeration, and `has_active_device()`/`refresh_devices()` rewrite the user's device list (observed on 5.2.3). So the rule can under-warn, never over-warn.
+
+**Ground truth.** With no GPU backend, a GPU-requested render finishes and writes the frame (so this is a WARNING, not a FAIL). `render_device_tests` (7) re-proves it on every CI job, and checks that the scan leaves the preferences unchanged.
+
+**Not done.** Memory headroom (VRAM / system RAM) stays open, with RPF-18's estimates.
+
+**Side observation (not a rule).** On the builder's Mac, one probe with Metal enabled failed with a Metal "Insufficient Memory" error while other Blender sessions were open. That is machine state; it is recorded here only as a reminder that GPU memory failures are real, and belong to the memory-headroom work.
+

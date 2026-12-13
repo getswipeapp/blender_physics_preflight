@@ -839,6 +839,37 @@ def _active_strips(scene):
     return [s for s in coll if not getattr(s, "mute", False)]
 
 
+def gpu_request_falls_back(scene, prefs=None):
+    """RPF-16: True when Cycles is set to render ``scene`` on the GPU but THIS
+    machine's Cycles preferences guarantee a CPU render. From Cycles'
+    ``blender_device_info`` (intern/cycles/blender/device.cpp, 5.2.3): the GPU is
+    used only if a preferences device with ``use`` on matches an available device
+    of ``compute_device_type``; otherwise it silently keeps the CPU device (proved
+    with a real render in the suite). Read-only: it reads the STORED device list and
+    never enumerates devices (``has_active_device``/``refresh_devices`` would
+    rewrite the user's preferences). A ticked device that isn't actually present is
+    not judged (it can't be known without enumerating), so this never over-warns.
+    ``--cycles-device`` on the command line bypasses the preferences entirely."""
+    if getattr(scene.render, "engine", "") != "CYCLES":
+        return False
+    cy = getattr(scene, "cycles", None)
+    if cy is None or getattr(cy, "device", "CPU") != "GPU":
+        return False
+    if prefs is None:
+        try:
+            ad = bpy.context.preferences.addons.get("cycles")
+            prefs = ad.preferences if ad is not None else None
+        except Exception:
+            prefs = None
+    if prefs is None:
+        return False
+    kind = getattr(prefs, "compute_device_type", "NONE") or "NONE"
+    if kind in ("NONE", "CPU"):
+        return True
+    return not any(getattr(d, "use", False) and getattr(d, "type", "") == kind
+                   for d in getattr(prefs, "devices", ()))
+
+
 @check(37, "Output settings won't change the result", GROUP_RENDER,
        name_warn="Output settings will change the result",
        name_unknown="Output settings couldn't be checked")
@@ -903,6 +934,15 @@ def c37_output_safety(ctx, mk):
                       hint="Render Properties > Performance > Compositor: set Device to "
                            "CPU for farm or GPU-less machines, or make sure every render "
                            "machine has a working GPU."))
+    if gpu_request_falls_back(scene):
+        out.append(mk(Status.WARNING, "Cycles is set to render on the GPU, but this "
+                      "machine's Cycles preferences have no GPU device enabled, so the "
+                      "render runs on the CPU instead, with no message (verified with a "
+                      "real render). Each render machine uses its own preferences.",
+                      hint="Preferences > System > Cycles Render Devices: choose a GPU "
+                           "backend and tick the GPU; or set Render Properties > Device "
+                           "to CPU if that is intended. Farms can also pass "
+                           "--cycles-device on the command line."))
     n = len(range(scene.frame_start, scene.frame_end + 1, max(1, scene.frame_step)))
     if getattr(r, "is_movie_format", False) and n > _MOVIE_WARN_FRAMES:
         out.append(mk(Status.WARNING, "%d frames render straight into a movie file: a "
