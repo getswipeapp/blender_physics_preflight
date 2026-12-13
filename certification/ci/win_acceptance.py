@@ -186,7 +186,7 @@ results = []  # (name, ok, detail)
 # tests/capture_raw.py: honest log accepted / one invalid UTF-8 byte rejected (one); the
 # raw capture keeps the child's bytes exactly and passes its exit code through (one)
 # -> 138.
-EXPECTED_ACCEPT_CHECKS = 138
+EXPECTED_ACCEPT_CHECKS = 144
 
 # R22-1: the saved cloth fixture structurally guarantees these registered checks
 # EXECUTE (reach a non-N/A verdict), so a scan that ran fewer (e.g. engine.run_all
@@ -482,15 +482,35 @@ def main():
             "import bpy as _bpy\n"
             "import bl_ext.user_default.failsafe.engine as e\n"
             "_inv = []\n_ret = {}\n"
+            # PHYS-04c: the recorder is SCENE-AWARE. Each check invocation is recorded
+            # under the scene it ran in, and each scene's FINAL results (after the
+            # transform guard, as run_scene_checks returns them, before any scene
+            # prefix) are recorded per scene. The flat findings evidence is then the
+            # exact engine merge of those per-scene results (merge_scene_results).
+            "_scn = []\n_sinv = {}\n_sfind = {}\n"
             "def _wrap(mid, fn):\n"
             "    def rec(ctx, mk):\n"
             "        _inv.append(mid)\n"
+            "        _sn = getattr(getattr(ctx, 'scene', None), 'name', None)\n"
+            "        _sinv.setdefault(_sn, []).append(mid)\n"
             "        out = fn(ctx, mk)\n"
             "        _ret[mid] = [[r.status, r.object_name, r.message, r.hint] "
             "for r in (out or [])]\n"
             "        return out\n"
             "    return rec\n"
             "for _m in e.CHECKS:\n    _m.func = _wrap(_m.id, _m.func)\n"
+            "_orsc = e.run_scene_checks\n"
+            "def _rsc(ctx, *a, **k):\n"
+            "    rs = _orsc(ctx, *a, **k)\n"
+            "    _sn = ctx.scene.name\n"
+            "    if _sn not in _scn:\n        _scn.append(_sn)\n"
+            "    _d = _sfind.setdefault(_sn, {})\n"
+            "    for _m in e.CHECKS:\n        _d.setdefault(_m.id, [])\n"
+            "    for r in rs:\n"
+            "        _d.setdefault(r.check_id, []).append("
+            "[r.status, r.object_name, r.message, r.hint])\n"
+            "    return rs\n"
+            "e.run_scene_checks = _rsc\n"
             + attack +
             # R37 reliability: pin ONE authoritative cache enumeration for BOTH the
             # report and the recorded evidence. The report (via cli._scan_current) and
@@ -512,6 +532,35 @@ def main():
             "import bl_ext.user_default.failsafe.cli as c\n"
             "jp = r'%s'\n"
             "code, out = c.run(['--json'])\n"
+            # PHYS-04c: the flat findings evidence = the engine's merge of the
+            # per-scene results (identical findings reported once; a finding from
+            # only SOME scenes gets the "Scene(s) ...: " prefix). One scene passes
+            # through unchanged. Scenes whose checks ran without run_scene_checks (an
+            # attack that bypasses it) contribute no findings, so it fails closed.
+            "if _scn:\n"
+            "    _ret = {}\n"
+            "    if len(_scn) == 1:\n"
+            "        for _mid, _rows in _sfind[_scn[0]].items():\n"
+            "            _ret[_mid] = [list(_r) for _r in _rows]\n"
+            "    else:\n"
+            "        _where = {}\n        _order = []\n"
+            "        for _sn in _scn:\n"
+            "            for _mid, _rows in _sfind[_sn].items():\n"
+            "                _ret.setdefault(_mid, [])\n"
+            "                for _r in _rows:\n"
+            "                    _k = (_mid, _r[0], _r[1], _r[2], _r[3])\n"
+            "                    if _k not in _where:\n"
+            "                        _where[_k] = []\n                        _order.append(_k)\n"
+            "                    if _sn not in _where[_k]:\n"
+            "                        _where[_k].append(_sn)\n"
+            "        for _k in _order:\n"
+            "            _msg = _k[3]\n"
+            "            if len(_where[_k]) < len(_scn):\n"
+            "                _msg = e.scene_label(_where[_k]) + _msg\n"
+            "            _ret[_k[0]].append([_k[1], _k[2], _msg, _k[4]])\n"
+            "_scenes_ev = [{'name': _sn, 'invoked': _sinv.get(_sn, []), "
+            "'findings': _sfind.get(_sn, {})} for _sn in "
+            "(_scn + [x for x in _sinv if x not in _scn])]\n"
             # R27-1: record the registry's CANONICAL per-check metadata — the
             # customer-facing display for each check's derived status, plus its
             # name/group — straight from the engine, so the gate can reject a
@@ -538,7 +587,11 @@ def main():
             "open(jp, 'w', encoding='utf-8').write(out)\n"
             "open(jp + '.inv', 'w', encoding='utf-8').write("
             "json.dumps({'invoked': _inv, 'findings': _ret, 'meta': _meta, "
-            "'provenance': _prov, 'cache': _cache_ev, 'schema': 1}))\n"
+            "'provenance': _prov, 'cache': _cache_ev, 'schema': 1} "
+            "if globals().get('_LEGACY_RECORDER') else "
+            "{'invoked': _inv, 'findings': _ret, 'meta': _meta, "
+            "'provenance': _prov, 'cache': _cache_ev, 'scenes': _scenes_ev, "
+            "'schema': 2}))\n"
             "open(jp + '.code', 'w', encoding='utf-8').write(str(code))\n"
             "sys.exit(code)\n")
 
@@ -633,7 +686,10 @@ def main():
             require_evidence_schema=True,
             # PHYS-04d: certify only the production report schema (2); a report
             # downgraded to schema 1 would shed its scene attribution.
-            report_schema=gate_check.REPORT_SCHEMA)
+            report_schema=gate_check.REPORT_SCHEMA,
+            # PHYS-04c: certify only scene-aware evidence (envelope schema 2), so the
+            # report's scenes are bound to what each scene's checks returned.
+            scene_evidence=True)
 
     rc_ok, decl_ok, raw_ok, out_ok, inv_ok = cli_json_child(instrumented_expr(),
                                                             open_blend=blend)
@@ -645,6 +701,93 @@ def main():
           % (rc_ok, v_ok.info.get("invoked"), v_ok.info.get("executed"),
              v_ok.info.get("evidence_missing"), v_ok.info.get("findings_mismatch"),
              "; ".join(v_ok.reasons) or "ok"))
+
+    # ---- PHYS-04c: multi-scene CLI certification --------------------------------
+    # The same fixture plus a second scene "SimB" holding a cloth with a negative
+    # scale (a finding that exists ONLY in SimB). Saved as a copy; the session is
+    # left as it was.
+    _simb = bpy.data.scenes.new("SimB")
+    _nm = bpy.data.meshes.new("NegM")
+    _no = bpy.data.objects.new("NegCloth", _nm)
+    _no.scale = (-1.0, 1.0, 1.0)
+    _no.modifiers.new(name="Cloth", type="CLOTH")
+    _simb.collection.objects.link(_no)
+    mblend = os.path.join(d, "win multi scene.blend")
+    bpy.ops.wm.save_as_mainfile(filepath=mblend, copy=True)
+    bpy.data.scenes.remove(_simb)
+    bpy.data.objects.remove(_no)
+
+    def _mcert(post=""):
+        rc_, decl_, raw_, out_, inv_ = cli_json_child(instrumented_expr(post=post),
+                                                      open_blend=mblend)
+        return gate_check.valid_cli_scan_envelope(
+            rc_, raw_, inv_, registry_ids, child_stderr=out_, declared_code=decl_,
+            allowed_codes=(0, 1, 2), require_meta=True, expected_blender=EXP_BLENDER,
+            expected_file=mblend, require_provenance=True, require_cache_verified=True,
+            require_evidence_schema=True, report_schema=gate_check.REPORT_SCHEMA,
+            scene_evidence=True), raw_
+
+    v_m, raw_m = _mcert()
+    try:
+        _dm = json.loads(raw_m)
+        _mnames = [x["name"] for x in _dm["scan_scope"]["scenes"]]
+        _simb_only = [f for c in _dm["checks"] for f in c["findings"]
+                      if f["scenes"] == ["SimB"]]
+    except Exception:
+        _mnames, _simb_only = [], []
+    check("PHYS-04c: an honest MULTI-SCENE CLI scan is CERTIFIED (scene-aware evidence, "
+          "per-scene invocations, merged findings, scene fields bound)",
+          v_m.ok and len(_mnames) == 2 and "SimB" in _mnames and bool(_simb_only),
+          "scenes=%s simb_only=%d -> %s" % (_mnames, len(_simb_only),
+                                            "; ".join(v_m.reasons) or "ok"))
+    _PRE = "import json as _j\n_d = _j.loads(out)\n"
+    _POST_ = "out = _j.dumps(_d)\n"
+    _MT = {
+        "a scene DROPPED from the report's scan scope": (
+            _PRE + "_d['scan_scope']['scenes'] = [x for x in _d['scan_scope']['scenes'] "
+            "if x['name'] != 'SimB']\n" + _POST_, "PHYS-04c"),
+        "a finding MOVED from SimB to the open scene (fields and prefix consistent)": (
+            _PRE + "_o = _d['scan_scope']['scenes'][0]['name']\n"
+            "for _c in _d['checks']:\n"
+            "    for _f in _c['findings']:\n"
+            "        if _f['scenes'] == ['SimB']:\n"
+            "            _f['scenes'] = [_o]\n            _f['scene'] = _o\n"
+            "            _f['message'] = _f['message'].replace(\"Scene 'SimB': \", "
+            "\"Scene '\" + _o + \"': \", 1)\n" + _POST_, "PHYS-04c"),
+        "a scene PREFIX STRIPPED from a SimB finding": (
+            _PRE + "for _c in _d['checks']:\n"
+            "    for _f in _c['findings']:\n"
+            "        if _f['scenes'] == ['SimB']:\n"
+            "            _f['message'] = _f['message'].replace(\"Scene 'SimB': \", '', 1)\n"
+            + _POST_, "PHYS-04d"),
+        "a SimB finding re-attributed to every scene (scenes forged)": (
+            _PRE + "_all = [x['name'] for x in _d['scan_scope']['scenes']]\n"
+            "for _c in _d['checks']:\n"
+            "    for _f in _c['findings']:\n"
+            "        if _f['scenes'] == ['SimB']:\n"
+            "            _f['scenes'] = _all\n            _f['scene'] = None\n"
+            "            _f['message'] = _f['message'].replace(\"Scene 'SimB': \", '', 1)\n"
+            + _POST_, "PHYS-04c"),
+    }
+    for _lbl, (_post, _tag) in _MT.items():
+        _vt, _rt = _mcert(_post)
+        try:
+            json.loads(_rt)
+            _parsed = True
+        except Exception:
+            _parsed = False
+        check("PHYS-04c tamper: %s is REJECTED (%s)" % (_lbl, _tag),
+              _parsed and (not _vt.ok) and any(_tag in r for r in _vt.reasons),
+              "; ".join(_vt.reasons)[:300])
+    # Reverse run: the pre-PHYS-04c recorder (flat, schema 1) cannot certify an
+    # honest multi-scene scan — each check ran once PER SCENE, which the flat proof
+    # reads as "invoked more than once" — so before this change multi-scene scans
+    # failed closed by construction.
+    _vl, _rl = _mcert("_LEGACY_RECORDER = True\n")
+    check("PHYS-04c reverse run: the old flat recorder REJECTS an honest multi-scene "
+          "scan (it failed closed before this change)",
+          (not _vl.ok) and any("more than once" in r for r in _vl.reasons),
+          "; ".join(_vl.reasons)[:300])
 
     # R24-1 repro: invoked only {1,7,8,26} -> rejected on its own evidence.
     rc_rd, decl_rd, raw_rd, out_rd, inv_rd = cli_json_child(
@@ -1682,7 +1825,7 @@ def main():
     #  false (or deleting it) is REJECTED, controlled single-cause.
     _r47sch_ok, _r47sch_v, _r47sch_ch = _ctl_diff_outcome(
         lambda st: st["inv"].__setitem__("schema", False),
-        lambda st: st["inv"].__setitem__("schema", 1),
+        lambda st: st["inv"].__setitem__("schema", 2),
         Mutation({P("inv", "schema"): False}), "R47-6")
     check("R47-6: an evidence-envelope schema tampered to false is REJECTED for R47-6 "
           "(the envelope is validated, not ignored)", _r47sch_ok,

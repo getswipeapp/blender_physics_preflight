@@ -300,6 +300,12 @@ def _v2_problems(jd):
 _ENVELOPE_KEYS = frozenset({"invoked", "findings", "meta", "provenance", "cache",
                             "schema"})
 _PROVENANCE_KEYS = frozenset({"blender", "file"})
+# PHYS-04c: envelope schema 2 adds the scene-aware record ``scenes``:
+# [{name, invoked:[ids], findings:{id: rows}}] in scan order — each scene's own check
+# invocations and FINAL per-scene results, before any scene prefix.
+_ENVELOPE_KEYS_V2 = frozenset({"invoked", "findings", "meta", "provenance", "cache",
+                               "schema", "scenes"})
+_SCENE_EV_KEYS = frozenset({"name", "invoked", "findings"})
 _META_KEYS = frozenset({"display", "name", "group"})
 
 # ===========================================================================
@@ -1138,6 +1144,88 @@ def _typed_equal(a, b):
     return a == b
 
 
+def _scene_evidence(env, expected_ids):
+    """PHYS-04c: validate the scene-aware record of an envelope-schema-2 child.
+    Returns ``(per_scene, reasons)`` with ``per_scene`` = [(name, {id: rows})] in
+    scan order. Every scene must have invoked EVERY registered check exactly once
+    (the same rule as a one-scene scan, applied per scene) and recorded a findings
+    list for every registered id; ids are canonical; rows are [status, object,
+    message, hint]."""
+    reasons, per = [], []
+    lst = env.get("scenes") if isinstance(env, dict) else None
+    if not isinstance(lst, list) or not lst:
+        return [], ["scene-aware evidence 'scenes' is not a non-empty list (PHYS-04c)"]
+    seen = set()
+    for i, e in enumerate(lst):
+        if not isinstance(e, dict) or set(e) != _SCENE_EV_KEYS:
+            reasons.append("scene evidence %d is not a closed {name, invoked, findings} "
+                           "object (PHYS-04c)" % i)
+            continue
+        nm = e["name"]
+        if not isinstance(nm, str) or not nm or nm in seen:
+            reasons.append("scene evidence %d has a missing/duplicate name %r (PHYS-04c)"
+                           % (i, nm))
+            continue
+        seen.add(nm)
+        vi = valid_invocations(e["invoked"], expected_ids)
+        reasons.extend("scene %r: %s" % (nm, r) for r in vi.reasons)
+        f = e["findings"]
+        if not isinstance(f, dict):
+            reasons.append("scene %r findings evidence is not an object (PHYS-04c)" % nm)
+            continue
+        rows = {}
+        for k, v in f.items():
+            cid = _canonical_int_id(k)
+            if cid is None or cid in rows:
+                reasons.append("scene %r findings has a non-canonical/duplicate id key "
+                               "%r (PHYS-04c)" % (nm, k))
+                continue
+            if not isinstance(v, list) or not all(isinstance(r, list) and len(r) == 4
+                                                  for r in v):
+                reasons.append("scene %r findings for id %r are not [status, object, "
+                               "message, hint] rows (PHYS-04c)" % (nm, k))
+                continue
+            rows[cid] = v
+        if set(rows) != set(expected_ids):
+            reasons.append("scene %r findings evidence ids %s != registry (PHYS-04c)"
+                           % (nm, sorted(set(rows) ^ set(expected_ids))[:8]))
+        per.append((nm, rows))
+    return per, reasons
+
+
+def _merge_scene_rows(per_scene):
+    """The engine's merge_scene_results over recorded per-scene rows: ``{id: [(status,
+    object, message, hint, (scenes...))]}``. One scene passes through unchanged; with
+    several, identical findings are reported once with every scene they came from,
+    and a finding from only SOME scenes gets the "Scene(s) ...: " message prefix."""
+    n = len(per_scene)
+    out = {}
+    if n == 1:
+        nm, rows = per_scene[0]
+        for cid, rs in rows.items():
+            out[cid] = [(r[0], r[1], r[2], r[3], (nm,)) for r in rs]
+        return out
+    where, order = {}, []
+    for nm, rows in per_scene:
+        for cid, rs in rows.items():
+            out.setdefault(cid, [])
+            for r in rs:
+                k = (cid, _finding_cell(r[0]), _finding_cell(r[1]), _finding_cell(r[2]),
+                     _finding_cell(r[3]))
+                if k not in where:
+                    where[k] = ([], r)
+                    order.append(k)
+                if nm not in where[k][0]:
+                    where[k][0].append(nm)
+    for k in order:
+        names, r = where[k]
+        msg = r[2]
+        if len(names) < n and isinstance(msg, str):
+            msg = _scene_label(names) + msg
+        out[k[0]].append((r[0], r[1], msg, r[3], tuple(names)))
+    return out
+
+
 def valid_cli_scan_envelope(returncode, text, envelope, expected_ids, **kw):
     """R52-1: certify a CLI scan from ONE authoritative evidence source — the RAW
     envelope the child wrote ({invoked, findings, meta, provenance, cache, schema}).
@@ -1190,7 +1278,7 @@ def valid_cli_scan(returncode, text, invoked_ids, returned_findings, expected_id
                    require_provenance=False, require_cache_verified=False,
                    cache_evidence=_UNSET, evidence_schema=_UNSET,
                    require_evidence_schema=False, evidence_envelope=_UNSET,
-                   report_schema=_UNSET):
+                   report_schema=_UNSET, scene_evidence=False):
     """R24-1 / R25-1: certify a CLI scan from the SAME child's report AND that
     child's OWN recorded execution evidence — never from a second, independent
     scan.
@@ -1317,17 +1405,43 @@ def valid_cli_scan(returncode, text, invoked_ids, returned_findings, expected_id
     # the same discipline the report's own ``schema`` gets. R49-3: a SUPPLIED schema is
     # validated even outside certification mode (absent and malformed are distinct).
     if require_evidence_schema or evidence_schema is not _UNSET:
-        if not (_is_int(evidence_schema) and evidence_schema == 1):
-            reasons.append("evidence envelope schema is not the integer 1 (schema=%s); "
-                           "the recorded-evidence envelope must declare the known "
-                           "version, so a tampered/absent schema cannot certify (R47-6%s)"
+        if not (_is_int(evidence_schema) and evidence_schema in (1, 2)):
+            reasons.append("evidence envelope schema is not the integer 1 or 2 "
+                           "(schema=%s); the recorded-evidence envelope must declare a "
+                           "known version, so a tampered/absent schema cannot certify "
+                           "(R47-6%s)"
                            % ("ABSENT" if evidence_schema is _UNSET
                               else repr(evidence_schema),
                               "/R49-3" if evidence_schema is None else ""))
-    vinv = valid_invocations(invoked_ids, expected_ids)
-    info["invoked"] = vinv.info.get("invoked")
-    info["invoked_unique"] = vinv.info.get("unique")
-    reasons.extend(vinv.reasons)
+    _v2ev = _is_int(evidence_schema) and evidence_schema == 2
+    if scene_evidence and not _v2ev:
+        reasons.append("certification requires scene-aware evidence (envelope schema "
+                       "2); got schema %r (PHYS-04c)"
+                       % (None if evidence_schema is _UNSET else evidence_schema,))
+    _per_scene = None
+    if _v2ev:
+        # PHYS-04c: invocations are proven PER SCENE (every check exactly once in
+        # each scanned scene), and the flat ``invoked`` record must be exactly those
+        # per-scene lists concatenated in scan order.
+        _per_scene, _sr = _scene_evidence(evidence_envelope, expected_ids)
+        reasons.extend(_sr)
+        _cat = []
+        for _e in (evidence_envelope.get("scenes") if isinstance(evidence_envelope, dict)
+                   and isinstance(evidence_envelope.get("scenes"), list) else []):
+            if isinstance(_e, dict) and isinstance(_e.get("invoked"), list):
+                _cat.extend(_e["invoked"])
+        if not (isinstance(invoked_ids, list) and _typed_equal(invoked_ids, _cat)):
+            reasons.append("flat invocation evidence is not the per-scene invocations "
+                           "in scan order (PHYS-04c)")
+        info["invoked"] = len(_cat)
+        info["invoked_unique"] = len(set(x for x in _cat if _is_int(x)))
+    if not _v2ev or len(_per_scene or []) <= 1:
+        # One scene (or schema-1 evidence): the flat record itself must prove every
+        # check ran exactly once — the original R23/R41/R46 rules, unchanged.
+        vinv = valid_invocations(invoked_ids, expected_ids)
+        info["invoked"] = vinv.info.get("invoked")
+        info["invoked_unique"] = vinv.info.get("unique")
+        reasons.extend(vinv.reasons)
     expected = sorted(expected_ids)
     # R44-4 / R49-3: every evidence container goes through the ONE optional-declaration
     # classifier. returned_findings is REQUIRED (positional): absent or null is missing
@@ -1359,10 +1473,11 @@ def valid_cli_scan(returncode, text, invoked_ids, returned_findings, expected_id
     _env_state, _env = _container_decl(
         "evidence envelope", evidence_envelope, dict, reasons, "R51-1")
     if _env_state == "ok":
-        _env_extra = sorted(map(str, (k for k in _env if k not in _ENVELOPE_KEYS)))
+        _ekeys = _ENVELOPE_KEYS_V2 if _v2ev else _ENVELOPE_KEYS
+        _env_extra = sorted(map(str, (k for k in _env if k not in _ekeys)))
         if _env_extra:
             reasons.append("evidence envelope carries key(s) %s outside the recorder "
-                           "schema %s (R51-1)" % (_env_extra, sorted(_ENVELOPE_KEYS)))
+                           "schema %s (R51-1)" % (_env_extra, sorted(_ekeys)))
         # R52-1: a SUPPLIED envelope is the ONE authoritative evidence record, so it
         # must be COMPLETE (all six recorder fields) and every evidence argument the
         # caller passed separately must be TYPE-EXACTLY the envelope's own field — an
@@ -1370,11 +1485,11 @@ def valid_cli_scan(returncode, text, invoked_ids, returned_findings, expected_id
         # schema false while evidence_schema=1), is an inconsistent evidence record.
         # R51-1 checked only for EXTRA keys, so an envelope of {} or one whose fields
         # disagreed with the arguments actually used was accepted.
-        _env_missing = sorted(k for k in _ENVELOPE_KEYS if k not in _env)
+        _env_missing = sorted(k for k in _ekeys if k not in _env)
         if _env_missing:
             reasons.append("evidence envelope is INCOMPLETE: missing recorder field(s) "
                            "%s; a supplied envelope must carry all of %s (R52-1)"
-                           % (_env_missing, sorted(_ENVELOPE_KEYS)))
+                           % (_env_missing, sorted(_ekeys)))
         _env_disagree = sorted(
             k for k in _ENVELOPE_KEYS
             if k in _env and not _typed_equal(_env[k], _supplied[k]))
@@ -1502,6 +1617,49 @@ def valid_cli_scan(returncode, text, invoked_ids, returned_findings, expected_id
             reasons.append("report findings disagree with what the checks returned "
                            "inside the scan for %s (results altered or suppressed) "
                            "(R25-1)" % mismatched)
+        # PHYS-04c: bind scene attribution to the scene-aware evidence. The flat
+        # findings evidence must be exactly the engine merge of the per-scene record;
+        # the report's scan_scope must name exactly the recorded scenes, in order; and
+        # every report finding's (status, object, message, hint, scenes) must match
+        # that merge — so a dropped scene, a finding moved between scenes, or a
+        # stripped/forged prefix cannot certify.
+        if _per_scene:
+            _mg = _merge_scene_rows(_per_scene)
+            _flat_bad = [cid for cid in expected
+                         if _norm_findings([list(r[:4]) for r in _mg.get(cid, [])])
+                         != _norm_findings(ev.get(cid, []))]
+            if _flat_bad:
+                reasons.append("flat findings evidence is not the engine merge of the "
+                               "per-scene record for %s (PHYS-04c)" % _flat_bad[:8])
+            _ev_names = [n for n, _r in _per_scene]
+            _scope = jd.get("scan_scope") if isinstance(jd, dict) else None
+            _rep_names = ([e.get("name") for e in _scope.get("scenes", [])
+                           if isinstance(e, dict)]
+                          if isinstance(_scope, dict)
+                          and isinstance(_scope.get("scenes"), list) else None)
+            if _report_schema(jd) == 2:
+                if _rep_names != _ev_names:
+                    reasons.append("report scan_scope scenes %r != the scenes the "
+                                   "checks actually ran in %r (PHYS-04c)"
+                                   % (_rep_names, _ev_names))
+                _scene_bad = []
+                for c in checks:
+                    if not isinstance(c, dict) or not isinstance(c.get("findings"), list):
+                        continue
+                    cid = c.get("id")
+                    got = sorted((repr(tuple(_finding_cell(f.get(k)) for k in
+                                             ("status", "object", "message", "hint")))
+                                  + repr(tuple(f.get("scenes") or ())))
+                                 for f in c["findings"] if isinstance(f, dict))
+                    want = sorted(repr(tuple(_finding_cell(x) for x in r[:4]))
+                                  + repr(tuple(r[4])) for r in _mg.get(cid, []))
+                    if got != want:
+                        _scene_bad.append(cid)
+                info["scene_mismatch"] = _scene_bad
+                if _scene_bad:
+                    reasons.append("report scene attribution disagrees with the "
+                                   "scene-aware evidence for %s (PHYS-04c)"
+                                   % _scene_bad[:8])
         # R26-1: the report's own VERDICTS must agree with its findings. Derive
         # each check's status, the summary distribution and the overall verdict
         # from the child's recorded findings (ground truth) using the engine's

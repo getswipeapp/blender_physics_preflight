@@ -9229,6 +9229,103 @@ def phys04d_tests():
     return out
 
 
+def phys04c_tests():
+    """PHYS-04c: multi-scene CLI certification. The gate's scene-aware evidence
+    rules (envelope schema 2) are checked here against REAL per-scene results; the
+    acceptance certifies a real multi-scene CLI scan end to end."""
+    import copy
+    import bmesh
+    from failsafe import engine as eng
+    sys.path.insert(0, HERE)
+    import gate_check as gc
+    out = []
+
+    def add(label, ok, got, want):
+        out.append(("PHYS-04c " + label, bool(ok), got, want))
+
+    def cloth(scene, name, scale):
+        me = bpy.data.meshes.new(name + "_m")
+        bm = bmesh.new(); bmesh.ops.create_grid(bm, x_segments=2, y_segments=2, size=1.0)
+        bm.to_mesh(me); bm.free()
+        o = bpy.data.objects.new(name, me)
+        o.scale = scale
+        o.modifiers.new("Cloth", "CLOTH")
+        scene.collection.objects.link(o)
+        return o
+    fixtures.reset()
+    sb = bpy.data.scenes.new("SimB")
+    sc_ = bpy.data.scenes.new("SimC")
+    cloth(sb, "OnlyB", (-1.0, 1.0, 1.0))
+    sh = cloth(sb, "Shared", (-1.0, 1.0, 1.0))
+    sc_.collection.objects.link(sh)
+    # record per-scene final results exactly as the acceptance recorder does
+    per, inv = [], {}
+    orig_rsc = eng.run_scene_checks
+    orig_funcs = {m.id: m.func for m in eng.CHECKS}
+
+    def wrap(mid, fn):
+        def rec(ctx, mk):
+            inv.setdefault(ctx.scene.name, []).append(mid)
+            return fn(ctx, mk)
+        return rec
+
+    def rsc(ctx, *a, **k):
+        rs = orig_rsc(ctx, *a, **k)
+        rows = {m.id: [] for m in eng.CHECKS}
+        for r in rs:
+            rows[r.check_id].append([r.status, r.object_name, r.message, r.hint])
+        per.append((ctx.scene.name, rows))
+        return rs
+    for m in eng.CHECKS:
+        m.func = wrap(m.id, m.func)
+    eng.run_scene_checks = rsc
+    try:
+        merged = eng.run_all(bpy.context)
+    finally:
+        eng.run_scene_checks = orig_rsc
+        for m in eng.CHECKS:
+            m.func = orig_funcs[m.id]
+    ids = sorted(m.id for m in eng.CHECKS)
+    gm = gc._merge_scene_rows(per)
+    want = sorted(repr((r.check_id, r.status, r.object_name, r.message, r.hint,
+                        tuple(r.scenes))) for r in merged)
+    got = sorted(repr((cid, x[0], x[1], x[2], x[3], x[4])) for cid, rows in gm.items()
+                 for x in rows)
+    add("the gate's merge of the recorded per-scene results equals the engine's merge "
+        "exactly (messages, prefixes, scenes)", want == got and len(per) == 3,
+        (len(want), len(got), len(per)), "identical")
+    env = {"scenes": [{"name": n, "invoked": inv[n], "findings": {str(k): v for k, v in
+                                                                  rows.items()}}
+                      for n, rows in per]}
+    ok_per, rs0 = gc._scene_evidence(env, ids)
+    add("honest scene-aware evidence: every scene invoked every check exactly once",
+        rs0 == [] and len(ok_per) == 3, rs0[:2], [])
+    bad = copy.deepcopy(env); bad["scenes"][1]["invoked"].remove(ids[0])
+    r1 = gc._scene_evidence(bad, ids)[1]
+    bad = copy.deepcopy(env); bad["scenes"][2]["invoked"].append(ids[0])
+    r2 = gc._scene_evidence(bad, ids)[1]
+    bad = copy.deepcopy(env); del bad["scenes"][1]["findings"][str(ids[0])]
+    r3 = gc._scene_evidence(bad, ids)[1]
+    bad = copy.deepcopy(env); bad["scenes"][0]["extra"] = 1
+    r4 = gc._scene_evidence(bad, ids)[1]
+    bad = copy.deepcopy(env); bad["scenes"][1]["name"] = bad["scenes"][0]["name"]
+    r5 = gc._scene_evidence(bad, ids)[1]
+    add("a check skipped in ONE scene, run twice in another, missing findings, a "
+        "schema-foreign key or a duplicate scene: each rejected",
+        any("never invoked" in r for r in r1) and any("more than once" in r for r in r2)
+        and any("PHYS-04c" in r for r in r3) and any("PHYS-04c" in r for r in r4)
+        and any("PHYS-04c" in r for r in r5), (r1[:1], r2[:1], r3[:1], r4[:1], r5[:1]),
+        "all rejected")
+    acc = open(os.path.join(os.path.dirname(HERE), "certification", "ci",
+                            "win_acceptance.py"), encoding="utf-8").read()
+    add("the certification run requires scene-aware evidence and certifies a real "
+        "multi-scene CLI scan (with tamper and reverse-run cases)",
+        acc.count("scene_evidence=True") >= 2 and "win multi scene.blend" in acc
+        and "_LEGACY_RECORDER" in acc, acc.count("scene_evidence=True"), ">=2")
+    fixtures.reset()
+    return out
+
+
 def followup_tripwire_tests():
     """Tripwires for the OPEN PHYS-04 follow-ups (inventory §3 PHYS-04a..d). Each one
     asserts the gap STILL EXISTS. When a follow-up is fixed its tripwire fails on
@@ -9272,11 +9369,8 @@ def followup_tripwire_tests():
     out.append(("TRIPWIRE PHYS-04b open: batch worker cache_disk_usage enumerates the "
                 "open scene only", "_ci.enumerate_caches(bpy.context.scene)" in expr,
                 "enumerate_caches(bpy.context.scene)" in expr, True))
-    # PHYS-04c: the acceptance recorder is not scene-aware (no multi-scene fixture).
-    acc = open(os.path.join(os.path.dirname(HERE), "certification", "ci",
-                            "win_acceptance.py"), encoding="utf-8").read()
-    out.append(("TRIPWIRE PHYS-04c open: acceptance has no multi-scene CLI certification",
-                "scenes.new(" not in acc, "scenes.new(" in acc, False))
+    # PHYS-04c is CLOSED (rev 22): its tripwire is replaced by phys04c_tests and the
+    # acceptance's multi-scene certification.
     # PHYS-04d is CLOSED (rev 22): its tripwire is replaced by phys04d_tests.
     return out
 
@@ -10038,7 +10132,8 @@ EXPECTED_GROUP_COUNTS = {
     "cache08_nonascii_tests": 4,
     "particle_render_tests": 13,
     "phys04d_tests": 10,
-    "followup_tripwire_tests": 4,
+    "phys04c_tests": 4,
+    "followup_tripwire_tests": 3,
     "render_readiness_tests": 26,
     "render_basics_tests": 23,
     "output_physics_render_tests": 19,
@@ -10167,6 +10262,7 @@ def main():
         ("cache08_nonascii_tests", cache08_nonascii_tests),
         ("particle_render_tests", particle_render_tests),
         ("phys04d_tests", phys04d_tests),
+        ("phys04c_tests", phys04c_tests),
         ("followup_tripwire_tests", followup_tripwire_tests),
         ("render_readiness_tests", render_readiness_tests),
         ("render_basics_tests", render_basics_tests),
