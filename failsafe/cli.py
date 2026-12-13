@@ -39,10 +39,25 @@ EXIT_USAGE = 3
 def _parse_args(argv):
     """Parse the args that follow ``--`` on the Blender command line."""
     opts = {"format": "text", "strict": False, "batch": None,
-            "isolated": True, "timeout": 300, "verify_hashes": False}
+            "isolated": True, "timeout": 300, "verify_hashes": False,
+            "manifest": None, "frames": None, "verify_manifest": None, "root": None}
     expect_batch = False
     expect_timeout = False
+    expect = None           # an option that takes a value (CACHE-09/10)
+    valued = {"--manifest": "manifest", "--frames": "frames",
+              "--verify-manifest": "verify_manifest", "--root": "root"}
     for a in argv:
+        if expect is not None:
+            opts[expect] = a
+            expect = None
+            continue
+        if a in valued:
+            expect = valued[a]
+            continue
+        if a.split("=", 1)[0] in valued and "=" in a:
+            k, v = a.split("=", 1)
+            opts[valued[k]] = v
+            continue
         if expect_batch:
             opts["batch"] = a
             expect_batch = False
@@ -83,7 +98,22 @@ def _parse_args(argv):
         raise ValueError("--batch needs a folder path")
     if expect_timeout:
         raise ValueError("--timeout needs a number of seconds")
+    if expect is not None:
+        raise ValueError("%s needs a value" % [k for k, v in valued.items() if v == expect][0])
+    if opts["frames"] is not None:
+        opts["frames"] = _parse_frames(opts["frames"])
+    if (opts["manifest"] or opts["verify_manifest"]) and opts["batch"]:
+        raise ValueError("--manifest/--verify-manifest can't be combined with --batch")
+    if opts["manifest"] and opts["verify_manifest"]:
+        raise ValueError("use either --manifest or --verify-manifest, not both")
     return opts
+
+
+def _parse_frames(s):
+    m = __import__("re").match(r"^\s*(-?\d+)\s*[-:]\s*(-?\d+)\s*$", s or "")
+    if not m or int(m.group(1)) > int(m.group(2)):
+        raise ValueError("--frames must be START-END with START <= END: %r" % s)
+    return int(m.group(1)), int(m.group(2))
 
 
 def _parse_timeout(s):
@@ -114,6 +144,14 @@ _HELP = (
     "  --in-process      batch in one process (faster; NOT crash-isolated)\n"
     "  --verify-hashes   also re-hash every baked frame vs the baseline (#27;\n"
     "                    reads every cache byte — can be slow on big caches)\n"
+    "  --manifest <out.json>  write the upload manifest (CACHE-10): every file a\n"
+    "                    render of the range reads (the .blend, libraries, external\n"
+    "                    files, the exact cache frames), with size and SHA-256\n"
+    "  --frames S-E      the frame range for --manifest (default: the scene's)\n"
+    "  --verify-manifest <manifest.json>  verify a job copy or upload (CACHE-09):\n"
+    "                    one verdict per path (verified / missing / changed /\n"
+    "                    couldn't verify)\n"
+    "  --root <folder|zip>  what to verify (default: the open .blend's folder)\n"
     "  --help            this message\n"
     "Exit codes: 0 clean, 1 blocking (FAIL), 2 unverified (UNKNOWN), 3 usage.\n"
     "Batch mode must be run WITHOUT a .blend on the command line, e.g.\n"
@@ -310,6 +348,46 @@ def run_batch(folder, opts):
     return agg, out
 
 
+def _manifest_mode(opts, context):
+    """CACHE-10 (build) and CACHE-09 (verify a job copy). Exit 0 complete/verified,
+    1 missing or changed, 2 couldn't verify, 3 usage."""
+    import os
+    import bpy
+    from . import manifest as mf
+    as_json = opts["format"] == "json"
+    if opts.get("verify_manifest"):
+        try:
+            man = mf.load(opts["verify_manifest"])
+        except (OSError, ValueError) as exc:
+            return EXIT_USAGE, "Failsafe: can't read the manifest: %s\n" % exc
+        root = opts.get("root") or (os.path.dirname(bpy.data.filepath)
+                                    if bpy.data.filepath else None)
+        if not root or not os.path.exists(root):
+            return EXIT_USAGE, ("Failsafe: give --root <folder|zip>, or open the job "
+                                "copy's .blend (root: %r)\n" % root)
+        code, res = mf.verify(man, root)
+        return code, mf.verify_report(man, res, code, root, as_json)
+    fs, fe = opts["frames"] if opts.get("frames") else (None, None)
+    man = mf.build(context, fs, fe)
+    try:
+        mf.write(man, opts["manifest"])
+    except OSError as exc:
+        return EXIT_USAGE, "Failsafe: can't write the manifest: %s\n" % exc
+    code = mf.build_exit(man)
+    if as_json:
+        return code, mf.dumps(man)
+    lines = ["Failsafe upload manifest written: %s" % opts["manifest"],
+             "Frames %d-%d: %d file(s), %d bytes" % (
+                 man["frame_range"][0], man["frame_range"][1], len(man["files"]),
+                 man["total_bytes"])]
+    for r in man["missing"]:
+        lines.append("MISSING: %s  (%s)" % (r["path"], r["owner"]))
+    for r in man["unknown"]:
+        lines.append("COULDN'T VERIFY: %s  (%s: %s)" % (r["path"], r["owner"],
+                                                        r.get("reason", "")))
+    return code, "\n".join(lines)
+
+
 def run(argv=None, context=None):
     """Run the checks headless. Returns (exit_code, output_string).
 
@@ -322,6 +400,8 @@ def run(argv=None, context=None):
         return EXIT_USAGE, _HELP
     try:
         import bpy
+        if opts.get("verify_manifest") or opts.get("manifest"):
+            return _manifest_mode(opts, context or bpy.context)
         if opts.get("batch"):
             if opts.get("isolated", True):
                 # Default: each file in its own Blender subprocess with a timeout,

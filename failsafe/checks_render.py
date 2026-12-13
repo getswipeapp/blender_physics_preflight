@@ -158,6 +158,57 @@ def _sequence_frames_needed(img, ctx):
     return frames
 
 
+def external_paths(ctx):
+    """Every external file the render reads, as ``(kind, idb, label, raw_path,
+    seq_unknown)``: images (every UDIM/UVTILE tile; for a sequence, every frame the
+    render reads), movie clips, sounds and fonts. Packed, generated and viewer data
+    and data kept only by a fake user are skipped. ``seq_unknown`` marks an image
+    sequence whose read frames can't be determined (only its referenced frame is
+    listed). Shared by #28 and the upload manifest (CACHE-10)."""
+    for img in bpy.data.images:
+        if _users(img) <= 0 or img.source in ("GENERATED", "VIEWER"):
+            continue
+        if getattr(img, "packed_file", None) is not None or \
+                len(getattr(img, "packed_files", []) or []):
+            continue
+        if img.source == "TILED":
+            tiles = list(getattr(img, "tiles", []) or [])
+            raw = img.filepath
+            if "<UDIM>" in raw:
+                for t in tiles:
+                    yield ("Image", img, " tile %d" % t.number,
+                           raw.replace("<UDIM>", str(t.number)), False)
+            elif "<UVTILE>" in raw:
+                for t in tiles:
+                    u = (t.number - 1001) % 10 + 1
+                    v = (t.number - 1001) // 10 + 1
+                    yield ("Image", img, " tile %d" % t.number,
+                           raw.replace("<UVTILE>", "u%d_v%d" % (u, v)), False)
+            else:
+                yield ("Image", img, "", raw, False)
+        elif img.source == "SEQUENCE":
+            frames = _sequence_frames_needed(img, ctx)
+            if frames is None:
+                yield ("Image", img, "", img.filepath, True)
+            else:
+                for f in sorted(frames):
+                    yield ("Image", img, " frame %d" % f,
+                           sequence_frame_path(img.filepath, f), False)
+        else:
+            yield ("Image", img, "", img.filepath, False)
+    for clip in bpy.data.movieclips:
+        if _users(clip) > 0:
+            yield ("Movie clip", clip, "", clip.filepath, False)
+    for snd in bpy.data.sounds:
+        if _users(snd) > 0 and getattr(snd, "packed_file", None) is None:
+            yield ("Sound", snd, "", snd.filepath, False)
+    for font in bpy.data.fonts:
+        fp = getattr(font, "filepath", "")
+        if _users(font) > 0 and fp and fp != "<builtin>" and \
+                getattr(font, "packed_file", None) is None:
+            yield ("Font", font, "", fp, False)
+
+
 # -------------------------------------------------------------------- 28 ----
 @check(28, "External files are on disk", GROUP_RENDER,
        name_bad="External files are missing",
@@ -188,56 +239,18 @@ def c28_external_files(ctx, mk):
                               hint="Relink it (File > External Data > Find Missing "
                                    "Files) or pack it."))
 
-    for img in bpy.data.images:
-        if _users(img) <= 0 or img.source in ("GENERATED", "VIEWER"):
-            continue
-        if getattr(img, "packed_file", None) is not None or \
-                len(getattr(img, "packed_files", []) or []):
-            continue
-        if img.source == "TILED":
-            tiles = list(getattr(img, "tiles", []) or [])
-            raw = img.filepath
-            if "<UDIM>" in raw:
-                paths = [(" tile %d" % t.number, raw.replace("<UDIM>", str(t.number)))
-                         for t in tiles]
-            elif "<UVTILE>" in raw:
-                paths = []
-                for t in tiles:
-                    u = (t.number - 1001) % 10 + 1
-                    v = (t.number - 1001) // 10 + 1
-                    paths.append((" tile %d" % t.number,
-                                  raw.replace("<UVTILE>", "u%d_v%d" % (u, v))))
-            else:
-                paths = [("", raw)]
-            verify("Image", img, paths)
-        elif img.source == "SEQUENCE":
-            frames = _sequence_frames_needed(img, ctx)
-            if frames is None:
-                # No user we can model (e.g. a Geometry Nodes image texture): we
-                # can't know which frames the render reads -> the referenced frame
-                # only, and say so.
-                verify("Image", img, [("", img.filepath)])
-                out.append(mk(Status.UNKNOWN, "Image sequence '%s': which of its frames "
-                              "the render reads couldn't be determined, so only the "
-                              "referenced frame was checked." % img.name,
-                              hint="Check the sequence's frames on disk."))
-            else:
-                paths = [(" frame %d" % f, sequence_frame_path(img.filepath, f))
-                         for f in sorted(frames)]
-                verify("Image", img, paths)
+    for kind, idb, label, raw, seq_unknown in external_paths(ctx):
+        if seq_unknown:
+            # No user we can model (e.g. a Geometry Nodes image texture): we can't
+            # know which frames the render reads -> the referenced frame only, and
+            # say so.
+            verify(kind, idb, [(label, raw)])
+            out.append(mk(Status.UNKNOWN, "Image sequence '%s': which of its frames "
+                          "the render reads couldn't be determined, so only the "
+                          "referenced frame was checked." % idb.name,
+                          hint="Check the sequence's frames on disk."))
         else:
-            verify("Image", img, [("", img.filepath)])
-    for clip in bpy.data.movieclips:
-        if _users(clip) > 0:
-            verify("Movie clip", clip, [("", clip.filepath)])
-    for snd in bpy.data.sounds:
-        if _users(snd) > 0 and getattr(snd, "packed_file", None) is None:
-            verify("Sound", snd, [("", snd.filepath)])
-    for font in bpy.data.fonts:
-        fp = getattr(font, "filepath", "")
-        if _users(font) > 0 and fp and fp != "<builtin>" and \
-                getattr(font, "packed_file", None) is None:
-            verify("Font", font, [("", fp)])
+            verify(kind, idb, [(label, raw)])
     if not out and checked:
         return [mk(Status.PASS, "All %d external file(s) the scene uses are on disk."
                    % checked)]

@@ -8723,6 +8723,255 @@ def inv_findings_tests():
     return out
 
 
+def manifest_tests():
+    """CACHE-10 upload manifest and CACHE-09 job-copy verification. The manifest
+    lists exactly what a render of the range reads (the .blend, libraries, external
+    files, the cache frames that range reads), each with size and SHA-256; verify
+    gives a per-path verdict for a folder or zip copy, with or without Blender."""
+    import hashlib
+    import json
+    import shutil
+    import subprocess
+    import zipfile
+    from failsafe import manifest as mf, cli
+    out = []
+
+    def add(label, ok, got, want):
+        out.append(("CACHE-09/10 " + label, bool(ok), got, want))
+
+    # unit: which cache frames a render reads
+    r = mf.cache_frames_read
+    add("cache frames read: exact frames, bracketing for a stepped cache, none before "
+        "the cache, the last frame held after it",
+        r(range(1, 11), {3, 4}) == {3, 4} and r([1, 3, 5], {2}) == {1, 3}
+        and r([5, 6], {1, 2}) == set() and r([1, 2, 3], {9}) == {3},
+        (r(range(1, 11), {3, 4}), r([1, 3, 5], {2}), r([5, 6], {1, 2}), r([1, 2, 3], {9})),
+        "{3,4} {1,3} {} {3}")
+    add("motion blur reaches the neighbouring frames",
+        mf.render_times(3, 5, 1, True) == {2, 3, 4, 5, 6} and mf.render_times(3, 5) == {3, 4, 5},
+        sorted(mf.render_times(3, 5, 1, True)), [2, 3, 4, 5, 6])
+    add("frame tokens of every cache system parse (int, fluid UNI grid, GN stem)",
+        mf.token_frame(7) == 7 and mf.token_frame("0003/pVel") == 3
+        and mf.token_frame("00012_00000") == 12 and mf.token_frame("x") is None,
+        [mf.token_frame(t) for t in (7, "0003/pVel", "00012_00000", "x")], [7, 3, 12, None])
+
+    root = tempfile.mkdtemp(prefix="failsafe_manifest_")
+    try:
+        proj = os.path.join(root, "proj")
+        os.makedirs(proj)
+        blend = fixtures._make_cloth_blend(proj, frame_end_cache=10, scene_end=10)
+        flush_native_stdout()
+        tex = os.path.join(proj, "tex", "wood.png")
+        os.makedirs(os.path.dirname(tex))
+        img = bpy.data.images.new("wood", 4, 4)
+        img.filepath_raw = tex
+        img.file_format = "PNG"
+        img.save()
+        img.filepath = "//tex/wood.png"
+        img.source = "FILE"
+        mat = bpy.data.materials.new("M")
+        try:
+            mat.use_nodes = True
+        except Exception:
+            pass
+        n = mat.node_tree.nodes.new("ShaderNodeTexImage")
+        n.image = img
+        bpy.data.objects["Cloth"].data.materials.append(mat)
+        bpy.ops.wm.save_mainfile()
+        before = (bpy.data.is_dirty, bpy.data.filepath, bpy.context.scene.frame_current)
+        man = mf.build(bpy.context, 3, 5)
+        after = (bpy.data.is_dirty, bpy.data.filepath, bpy.context.scene.frame_current)
+        cache = sorted(f["frame"] for f in man["files"] if f["kind"] == "cache")
+        add("the manifest lists exactly the cache frames frames 3-5 read",
+            cache == [3, 4, 5], cache, [3, 4, 5])
+        kinds = sorted({f["kind"] for f in man["files"]})
+        add("…plus the .blend and the external texture",
+            "blend" in kinds and "image" in kinds and not man["missing"]
+            and not man["unknown"], (kinds, man["missing"], man["unknown"]), "blend+image")
+        ok_h = all(f["sha256"] == hashlib.sha256(open(os.path.join(proj, *f["path"].split("/")),
+                                                       "rb").read()).hexdigest()
+                   and f["size"] == os.path.getsize(os.path.join(proj, *f["path"].split("/")))
+                   for f in man["files"])
+        add("every entry's size and SHA-256 match the file", ok_h, ok_h, True)
+        add("paths are relative to the .blend's folder, POSIX, ASCII-only JSON",
+            all(not f.get("outside") and "\\" not in f["path"] for f in man["files"])
+            and all(ord(c) < 128 for c in mf.dumps(man)), [f["path"] for f in man["files"]][:3],
+            "relative")
+        add("building is read-only (file, dirty flag and frame unchanged)",
+            before == after, (before, after), "unchanged")
+        bpy.context.scene.render.use_motion_blur = True
+        mb = sorted(f["frame"] for f in mf.build(bpy.context, 3, 5)["files"]
+                    if f["kind"] == "cache")
+        bpy.context.scene.render.use_motion_blur = False
+        add("with motion blur the neighbouring cache frames are included",
+            mb == [2, 3, 4, 5, 6], mb, [2, 3, 4, 5, 6])
+        # missing frames: inside the range -> listed + exit 1; outside -> irrelevant
+        cdir = os.path.join(proj, "blendcache_cloth")
+        f9 = [x for x in os.listdir(cdir) if "_000009_" in x][0]
+        os.rename(os.path.join(cdir, f9), os.path.join(root, f9))
+        m_out = mf.build(bpy.context, 3, 5)
+        m_in = mf.build(bpy.context, 8, 10)
+        os.rename(os.path.join(root, f9), os.path.join(cdir, f9))
+        add("a missing cache frame OUTSIDE the range doesn't matter",
+            mf.build_exit(m_out) == mf.EXIT_OK, mf.build_exit(m_out), 0)
+        add("a missing cache frame INSIDE the range is listed and the manifest isn't clean",
+            mf.build_exit(m_in) == mf.EXIT_BAD and any(r.get("frame") == 9 for r in m_in["missing"]),
+            (mf.build_exit(m_in), m_in["missing"]), "exit 1, frame 9")
+        # CLI build
+        mpath = os.path.join(root, "upload_manifest.json")
+        code, txt = cli.run(["--manifest", mpath, "--frames", "3-5"])
+        add("CLI --manifest writes it and exits 0 when complete",
+            code == 0 and mf.load(mpath)["frame_range"] == [3, 5], (code, txt[:60]), 0)
+        bad = [cli.run(a)[0] for a in (["--manifest", mpath, "--frames", "5-3"],
+                                       ["--manifest", mpath, "--batch", root],
+                                       ["--manifest"],
+                                       ["--manifest", mpath, "--verify-manifest", mpath])]
+        add("CLI rejects bad manifest arguments (usage, exit 3)", bad == [3, 3, 3, 3], bad, [3] * 4)
+        man = mf.load(mpath)
+        # verify: a complete job copy
+        job = os.path.join(root, "job")
+        shutil.copytree(proj, job)
+        code, res = mf.verify(man, job)
+        add("verify: a complete job copy -> every path verified here (exit 0)",
+            code == 0 and all(r["verdict"] == mf.V_VERIFIED for r in res), code, 0)
+        code, txt = cli.run(["--verify-manifest", mpath, "--root", job])
+        add("…through the CLI", code == 0 and "verified here" in txt, code, 0)
+        # partial copy, changed file
+        jf = [f["path"] for f in man["files"] if f.get("frame") == 4][0]
+        os.remove(os.path.join(job, *jf.split("/")))
+        with open(os.path.join(job, "tex", "wood.png"), "ab") as fh:
+            fh.write(b"x")
+        code, res = mf.verify(man, job)
+        v = {r["path"]: r["verdict"] for r in res}
+        add("a partial job copy: the absent frame is MISSING here, the edited texture "
+            "CHANGED, the rest verified (exit 1)",
+            code == 1 and v[jf] == mf.V_MISSING and v["tex/wood.png"] == mf.V_CHANGED
+            and sum(1 for x in v.values() if x == mf.V_VERIFIED) == len(v) - 2,
+            (code, v), "per-path verdicts")
+        # a moved job copy: only the .blend made it
+        moved = os.path.join(root, "moved")
+        os.makedirs(moved)
+        shutil.copy(blend, moved)
+        code, res = mf.verify(man, moved)
+        add("a moved job copy without its caches: each cache frame and the texture are "
+            "MISSING here, the .blend verified",
+            code == 1 and sum(r["verdict"] == mf.V_MISSING for r in res) == len(res) - 1,
+            [(r["path"], r["verdict"]) for r in res][:2], "missing")
+        # zip upload with a top-level folder (as zip tools write it)
+        zp = os.path.join(root, "upload.zip")
+        with zipfile.ZipFile(zp, "w") as z:
+            for f in man["files"]:
+                z.write(os.path.join(proj, *f["path"].split("/")), "proj/" + f["path"])
+        code, res = mf.verify(man, zp)
+        add("a .zip upload (with a top-level folder) verifies", code == 0, code, 0)
+        with zipfile.ZipFile(zp, "w") as z:
+            for f in man["files"][1:]:
+                z.write(os.path.join(proj, *f["path"].split("/")), f["path"])
+        code, res = mf.verify(man, zp)
+        add("…and a zip missing a file says which", code == 1 and [r["path"] for r in res
+            if r["verdict"] == mf.V_MISSING] == [man["files"][0]["path"]], code, 1)
+        # without Blender: plain Python on a render node
+        src = os.path.join(os.path.dirname(HERE), "failsafe", "manifest.py")
+        p_ = subprocess.run([sys.executable, "-I", src, "verify", mpath, os.path.join(root, "proj")],
+                            capture_output=True, timeout=120)
+        p2 = subprocess.run([sys.executable, "-I", src, "verify", mpath, job, "--json"],
+                            capture_output=True, timeout=120)
+        j2 = json.loads(p2.stdout.decode("ascii")) if p2.returncode in (0, 1, 2) else {}
+        add("verify runs WITHOUT Blender (stdlib only) with the same exit codes",
+            p_.returncode == 0 and p2.returncode == 1 and j2.get("counts", {}).get("missing") == 1,
+            (p_.returncode, p2.returncode, j2.get("counts")), (0, 1, "1 missing"))
+        # a manifest that was incomplete never verifies clean
+        m2 = dict(man)
+        m2["missing"] = [{"path": "blendcache_cloth (frame 9)", "kind": "cache", "owner": "x"}]
+        add("an incomplete manifest never verifies clean", mf.verify(m2, os.path.join(root, "proj"))[0] == 1,
+            mf.verify(m2, os.path.join(root, "proj"))[0], 1)
+        try:
+            mf.load(os.path.join(proj, "tex", "wood.png"))
+            rejected = False
+        except ValueError:
+            rejected = True
+        add("a file that isn't a manifest is rejected", rejected, rejected, True)
+        # unsaved file -> can't be complete
+        fixtures.reset()
+        um = mf.build(bpy.context)
+        add("an unsaved .blend -> couldn't verify (exit 2), never complete",
+            mf.build_exit(um) == mf.EXIT_UNVERIFIED, mf.build_exit(um), 2)
+    finally:
+        fixtures.reset()
+        shutil.rmtree(root, ignore_errors=True)
+    return out
+
+
+def cache08_nonascii_tests():
+    """CACHE-08 non-ASCII cache path. Ground truth (probe on Windows × 4.2.9/4.5.9/
+    5.0.1/5.2.3 and macOS 5.2.3; cloth point cache and Mantaflow smoke, with the
+    .blend and/or the cache folder non-ASCII): every case bakes and a FRESH Blender
+    reads it back identically to an ASCII control. So Failsafe must NOT flag a
+    non-ASCII path. This re-proves it on every CI job (Windows, macOS, Linux): if a
+    Blender version ever breaks, this fails and the rule is revisited. The manifest
+    and job-copy verification must handle such paths too."""
+    import json
+    import shutil
+    import subprocess
+    import zipfile
+    from failsafe import engine as eng, manifest as mf
+    out = []
+
+    def add(label, ok, got, want):
+        out.append(("CACHE-08 " + label, bool(ok), got, want))
+
+    root = tempfile.mkdtemp(prefix="failsafe_c08_")
+    try:
+        proj = os.path.join(root, "caché_ü_日本")
+        os.makedirs(proj)
+        blend = fixtures._make_cloth_blend(proj, frame_end_cache=6, scene_end=6)
+        flush_native_stdout()
+        files = os.listdir(os.path.join(proj, "blendcache_cloth"))
+        res = eng.run_all(bpy.context)
+        st18 = worst_for_check(res, 18)
+        bad = [r for r in res if r.status in (Status.FAIL, Status.WARNING)
+               and ("ASCII" in r.message or "non-ASCII" in r.message)]
+        expr = ("import bpy, json; o=bpy.data.objects['Cloth']; sc=bpy.context.scene; "
+                "sc.frame_set(6); me=o.evaluated_get(bpy.context.evaluated_depsgraph_get())"
+                ".to_mesh(); print('@@C08@@'+json.dumps({'info': o.modifiers['Cloth']"
+                ".point_cache.info, 'z': sum(v.co.z for v in me.vertices)/len(me.vertices)}))")
+        p_ = subprocess.run([bpy.app.binary_path, "-b", "--factory-startup", blend,
+                             "--python-expr", expr], capture_output=True, timeout=300)
+        line = [l for l in p_.stdout.decode("utf-8", "replace").splitlines()
+                if l.startswith("@@C08@@")]
+        fresh = json.loads(line[-1][7:]) if line else {}
+        add("ground truth: a cloth baked into a non-ASCII folder is written and a fresh "
+            "Blender reads every frame back",
+            len(files) == 6 and fresh.get("info", "").startswith("6 frames")
+            and abs(fresh.get("z", 0.0)) > 0.01, (len(files), fresh), "6 files, read back")
+        add("Failsafe passes the cache and does not flag the non-ASCII path",
+            st18 == Status.PASS and not bad, (st18, [r.message[:50] for r in bad]), Status.PASS)
+        man = mf.build(bpy.context)
+        mpath = os.path.join(root, "m.json")
+        mf.write(man, mpath)
+        add("the manifest lists the non-ASCII paths (escaped, ASCII-only JSON)",
+            mf.build_exit(man) == 0 and len([f for f in man["files"] if f["kind"] == "cache"]) == 6
+            and all(ord(c) < 128 for c in open(mpath, encoding="utf-8").read()),
+            (mf.build_exit(man), len(man["files"])), "complete")
+        job = os.path.join(root, "jöb")
+        shutil.copytree(proj, job)
+        zp = os.path.join(root, "up.zip")
+        with zipfile.ZipFile(zp, "w") as z:
+            for f in man["files"]:
+                z.write(os.path.join(proj, *f["path"].split("/")), f["path"])
+        src = os.path.join(os.path.dirname(HERE), "failsafe", "manifest.py")
+        p2 = subprocess.run([sys.executable, "-I", src, "verify", mpath, job],
+                            capture_output=True, timeout=120)
+        add("a job copy under a non-ASCII path verifies (Blender and plain Python), and "
+            "so does a zip", mf.verify(man, job)[0] == 0 and p2.returncode == 0
+            and mf.verify(man, zp)[0] == 0,
+            (mf.verify(man, job)[0], p2.returncode, mf.verify(man, zp)[0]), (0, 0, 0))
+    finally:
+        fixtures.reset()
+        shutil.rmtree(root, ignore_errors=True)
+    return out
+
+
 def followup_tripwire_tests():
     """Tripwires for the OPEN PHYS-04 follow-ups (inventory §3 PHYS-04a..d). Each one
     asserts the gap STILL EXISTS. When a follow-up is fixed its tripwire fails on
@@ -9534,6 +9783,8 @@ EXPECTED_GROUP_COUNTS = {
     "stale_transform_tests": 24,
     "guard01_trusted_tests": 21,
     "inv_findings_tests": 8,
+    "manifest_tests": 23,
+    "cache08_nonascii_tests": 4,
     "followup_tripwire_tests": 5,
     "render_readiness_tests": 26,
     "render_basics_tests": 23,
@@ -9659,6 +9910,8 @@ def main():
         ("stale_transform_tests", stale_transform_tests),
         ("guard01_trusted_tests", guard01_trusted_tests),
         ("inv_findings_tests", inv_findings_tests),
+        ("manifest_tests", manifest_tests),
+        ("cache08_nonascii_tests", cache08_nonascii_tests),
         ("followup_tripwire_tests", followup_tripwire_tests),
         ("render_readiness_tests", render_readiness_tests),
         ("render_basics_tests", render_basics_tests),
