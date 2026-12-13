@@ -27,21 +27,21 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os_label: Linux, runner: ubuntu-24.04, kind: linux, version: "4.2.9",
+          - { os_label: Linux, runner: ubuntu-24.04, kind: linux, sha256: dfbc127a7d28f9c2175b23bf9d6701b2855f31eedfb391f9a6e60adb24572846, version: "4.2.9",
               url: "https://download.blender.org/release/Blender4.2/blender-4.2.9-linux-x64.tar.xz" }
-          - { os_label: Linux, runner: ubuntu-24.04, kind: linux, version: "4.5.9",
+          - { os_label: Linux, runner: ubuntu-24.04, kind: linux, sha256: dcdc3eca6c9825bb35a8033b689c053f3cb5a9b0cd2a61b2eac2a49436b4ad3d, version: "4.5.9",
               url: "https://download.blender.org/release/Blender4.5/blender-4.5.9-linux-x64.tar.xz" }
-          - { os_label: Linux, runner: ubuntu-24.04, kind: linux, version: "5.0.1",
+          - { os_label: Linux, runner: ubuntu-24.04, kind: linux, sha256: 8019580ee1b7262e505f4196a00237ccf743c88d205b38d34201510676e60b09, version: "5.0.1",
               url: "https://download.blender.org/release/Blender5.0/blender-5.0.1-linux-x64.tar.xz" }
-          - { os_label: Linux, runner: ubuntu-24.04, kind: linux, version: "5.2.3",
+          - { os_label: Linux, runner: ubuntu-24.04, kind: linux, sha256: 78486c018b4443efe5e75ab54c290ed8c15abafd249b862c2c9ce2530a918eec, version: "5.2.3",
               url: "https://download.blender.org/release/Blender5.2/blender-5.2.3-linux-x64.tar.xz" }
-          - { os_label: macOS, runner: macos-15, kind: macos, version: "4.2.9",
+          - { os_label: macOS, runner: macos-15, kind: macos, sha256: 955e17301e635610918b24b71c3f4f0f3fc7c60fcfa202656249360747bf48e5, version: "4.2.9",
               url: "https://download.blender.org/release/Blender4.2/blender-4.2.9-macos-arm64.dmg" }
-          - { os_label: macOS, runner: macos-15, kind: macos, version: "4.5.9",
+          - { os_label: macOS, runner: macos-15, kind: macos, sha256: e3a3d7aac381fb4e4d05197f99cd8899484d7e8bc4497c134066e6733f372238, version: "4.5.9",
               url: "https://download.blender.org/release/Blender4.5/blender-4.5.9-macos-arm64.dmg" }
-          - { os_label: macOS, runner: macos-15, kind: macos, version: "5.0.1",
+          - { os_label: macOS, runner: macos-15, kind: macos, sha256: 102a81ddee5346c96339c6a529069a2d52df05f330eb9bfd431c8dd79fb4afb6, version: "5.0.1",
               url: "https://download.blender.org/release/Blender5.0/blender-5.0.1-macos-arm64.dmg" }
-          - { os_label: macOS, runner: macos-15, kind: macos, version: "5.2.3",
+          - { os_label: macOS, runner: macos-15, kind: macos, sha256: acc05374485a272342d4b323c15ac01953e7f697da2f1bad8af9c3bf087267a4, version: "5.2.3",
               url: "https://download.blender.org/release/Blender5.2/blender-5.2.3-macos-arm64.dmg" }
     steps:
       - name: Checkout
@@ -60,11 +60,39 @@ jobs:
           sudo locale-gen en_US en_US.ISO-8859-1 || sudo locale-gen en_US
           locale -a | grep -i "iso" || { echo "no ISO-8859 locale generated"; exit 1; }
 
-      - name: Download & extract Blender ${{ matrix.version }} (official ${{ matrix.os_label }})
+      - name: Cache the Blender archive (keyed by its pinned SHA-256)
+        uses: actions/cache@v4
+        with:
+          path: blender_pkg
+          key: blender-${{ matrix.sha256 }}
+
+      - name: Download (primary, then official mirrors), verify SHA-256, extract
         run: |
+          # download.blender.org has refused GitHub runners with HTTP 403 for minutes
+          # at a time, so: a cached archive first, then the primary, then official
+          # mirrors. Whatever the source, the archive must match the SHA-256 pinned
+          # here from Blender's own published checksum file, so a mirror can never
+          # substitute a different build.
           set -euo pipefail
-          echo "Downloading ${{ matrix.url }}"
-          curl -fsSL --retry 5 --retry-all-errors --retry-delay 15 -o blender_pkg "${{ matrix.url }}"
+          url="${{ matrix.url }}"
+          rel="${url#https://download.blender.org/release/}"
+          verify() { python3 -c "import hashlib,sys; h=hashlib.sha256(open('blender_pkg','rb').read()).hexdigest(); print('sha256', h); sys.exit(0 if h=='${{ matrix.sha256 }}' else 1)"; }
+          if [ -f blender_pkg ] && verify; then
+            echo "Using cached archive"
+          else
+            ok=0
+            for base in https://download.blender.org/release \
+                        https://mirrors.ocf.berkeley.edu/blender/release \
+                        https://ftp.halifax.rwth-aachen.de/blender/release \
+                        https://mirror.clarkson.edu/blender/release; do
+              echo "Trying $base/$rel"
+              if curl -fsSL --retry 3 --retry-all-errors --retry-delay 10 -o blender_pkg "$base/$rel" && verify; then
+                ok=1; break
+              fi
+              rm -f blender_pkg
+            done
+            [ "$ok" = 1 ] || { echo "No source delivered the pinned Blender archive"; exit 1; }
+          fi
           mkdir -p blender_bin
           if [ "${{ matrix.kind }}" = "linux" ]; then
             tar -xJf blender_pkg -C blender_bin

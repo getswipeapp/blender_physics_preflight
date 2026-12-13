@@ -113,4 +113,18 @@ HELP = {
     32: ("Linked .blend libraries are separate files. If one moves or is "
          "deleted, the data linked from it is replaced by empty placeholders and "
          "silently drops out of the render."),
+    33: ("The viewport and the render are controlled separately. An object can be "
+         "visible while you work but switched off for render, or hidden while you "
+         "work but still render. Modifiers can be on in one and off in the other. "
+         "Helpers like collision proxies are expected to differ and aren't flagged."),
+    34: ("Absolute file paths point at one machine's folders. If the project moves, "
+         "or renders on a farm that doesn't mount the same paths, those files go "
+         "missing. Relative paths travel with the .blend. Packed files are inside it."),
+    35: ("Compositor File Output nodes write extra images such as passes and "
+         "mattes. They can fail without stopping the render. A path through a "
+         "file, nothing connected, or Compositing turned off means the files never "
+         "appear."),
+    36: ("A long render can fill a disk partway through. This compares free space "
+         "with an upper-bound estimate of the frames (uncompressed). Real files are "
+         "usually smaller, so it warns rather than blocks."),
 }

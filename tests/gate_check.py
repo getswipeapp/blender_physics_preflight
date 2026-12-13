@@ -186,8 +186,8 @@ CHECK_INTERNAL_ERROR = "This check could not run (internal error)"
 # The number of checks a complete Failsafe report lists: a HAND-DECLARED literal,
 # not derived from the product, so a check that silently disappears (or appears)
 # fails the gate. 27 through certification (d232345); 32 since the render-readiness
-# checks #28-#32 (RPF table stakes). Every new check must bump this deliberately.
-REGISTERED_CHECKS = 32
+# checks #28-#32 (RPF table stakes); 36 since #33-#36 (RPF basics, RPF-19). Every new check must bump this deliberately.
+REGISTERED_CHECKS = 36
 
 # Distinguishes "caller passed declared_code=None" from "caller passed nothing".
 _UNSET = object()

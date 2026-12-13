@@ -4957,8 +4957,8 @@ def gate_selfcheck_tests():
     finally:
         gc.REGISTERED_CHECKS = real
     res.append(("gate_check: the declared complete-report count is restored to the "
-                "product's 32 after the 27-check self-test fixture",
-                gc.REGISTERED_CHECKS == 32 and real == 32, gc.REGISTERED_CHECKS, 32))
+                "product's 36 after the 27-check self-test fixture",
+                gc.REGISTERED_CHECKS == 36 and real == 36, gc.REGISTERED_CHECKS, 36))
     return res
 
 
@@ -8700,9 +8700,282 @@ def render_readiness_tests():
     # ---------------- registry / docs -----------------------------------------
     from failsafe import help_text
     ids = [m.id for m in eng.CHECKS if m.group == eng.GROUP_RENDER]
-    add("the Render Readiness group is #28-#32, each with a 'why' line",
-        ids == [28, 29, 30, 31, 32] and all(i in help_text.HELP for i in ids), ids,
-        [28, 29, 30, 31, 32])
+    add("the Render Readiness group is #28-#36, each with a 'why' line",
+        ids == list(range(28, 37)) and all(i in help_text.HELP for i in ids), ids,
+        list(range(28, 37)))
+    return out
+
+
+def render_basics_tests():
+    """RPF basics #33-#36 and per-frame image sequences in #28 (RPF-04/05/06/12/13/14
+    and COMP-04's RPF-19). Blender behaviour a rule depends on is proved with a REAL
+    render here, on every CI version."""
+    from failsafe import engine as eng, checks_render as cr
+    out = []
+
+    def add(label, ok, got, want):
+        out.append(("RPF " + label, bool(ok), got, want))
+
+    def st(cid, results=None):
+        return worst_for_check(results if results is not None else eng.run_all(bpy.context), cid)
+
+    def msgs(res, cid, status=None):
+        return [r.message for r in res if r.check_id == cid and (status is None or r.status == status)]
+
+    def tiny(scene):
+        scene.render.engine = "CYCLES"
+        try:
+            scene.cycles.samples = 1
+            scene.cycles.device = "CPU"
+        except Exception:
+            pass
+        scene.render.resolution_x = scene.render.resolution_y = 4
+        scene.render.resolution_percentage = 100
+
+    def comp_tree(scene):
+        if hasattr(scene, "compositing_node_group"):
+            t = bpy.data.node_groups.new("Comp", "CompositorNodeTree")
+            scene.compositing_node_group = t
+        else:
+            scene.use_nodes = True
+            t = scene.node_tree
+            for n in list(t.nodes):
+                if n.bl_idname != "CompositorNodeComposite":
+                    t.nodes.remove(n)
+        return t
+
+    def file_output(t, directory, connect=True):
+        rl = t.nodes.new("CompositorNodeRLayers")
+        fo = t.nodes.new("CompositorNodeOutputFile")
+        if hasattr(fo, "directory"):
+            fo.directory = directory
+            fo.file_name = "img_"
+            if connect:
+                fo.file_output_items.new("RGBA", "Image")
+        else:
+            fo.base_path = os.path.join(directory, "img_")
+        if connect:
+            t.links.new(rl.outputs["Image"], fo.inputs[0])
+        else:
+            for l in list(t.links):
+                if l.to_node == fo:
+                    t.links.remove(l)
+        return fo
+
+    def cube(name, coll=None):
+        me = bpy.data.meshes.new(name)
+        o = bpy.data.objects.new(name, me)
+        (coll or bpy.context.scene.collection).objects.link(o)
+        return o
+
+    tmp = tempfile.mkdtemp(prefix="failsafe_rpfb_")
+
+    # ---------------- RPF-12: image sequence frame mapping ---------------------
+    # Ground truth: render a camera-filling emission plane textured with a sequence
+    # whose frames are binary-coded colours; decode which frame Blender really read.
+    fixtures.reset()
+    sc = bpy.context.scene
+    tiny(sc)
+    sc.view_settings.view_transform = "Standard"
+    sc.render.image_settings.file_format = "PNG"
+    sdir = os.path.join(tmp, "seq"); os.makedirs(sdir)
+    for f in range(0, 8):
+        im0 = bpy.data.images.new("t", 2, 2)
+        b = f % 8
+        im0.pixels = [float(b & 1), float((b >> 1) & 1), float((b >> 2) & 1), 1.0] * 4
+        im0.filepath_raw = os.path.join(sdir, "seq_%04d.png" % f)
+        im0.file_format = "PNG"; im0.save(); bpy.data.images.remove(im0)
+    im = bpy.data.images.load(os.path.join(sdir, "seq_0001.png")); im.source = "SEQUENCE"
+    mat = bpy.data.materials.new("SeqM"); mat.use_nodes = True; nt = mat.node_tree
+    for n in list(nt.nodes):
+        nt.nodes.remove(n)
+    tex = nt.nodes.new("ShaderNodeTexImage"); tex.image = im; tex.interpolation = "Closest"
+    em = nt.nodes.new("ShaderNodeEmission"); mo = nt.nodes.new("ShaderNodeOutputMaterial")
+    nt.links.new(tex.outputs[0], em.inputs[0]); nt.links.new(em.outputs[0], mo.inputs[0])
+    bpy.ops.mesh.primitive_plane_add(size=50, location=(0, 0, 0))
+    bpy.context.active_object.data.materials.append(mat)
+    sc.camera.location = (0, 0, 5); sc.camera.rotation_euler = (0, 0, 0)
+    mism = []
+    for cyc, start, off, dur in ((True, 10, 1, 4), (False, 3, 0, 3)):
+        iu = tex.image_user
+        iu.frame_duration, iu.frame_start, iu.frame_offset, iu.use_cyclic = dur, start, off, cyc
+        for cf in (1, start, start + 1, start + 2, start + 5):
+            sc.frame_set(cf)
+            sc.render.filepath = os.path.join(tmp, "seqr_%d_%d.png" % (int(cyc), cf))
+            bpy.ops.render.render(write_still=True)
+            r = bpy.data.images.load(sc.render.filepath)
+            px = list(r.pixels[0:3]); bpy.data.images.remove(r)
+            used = int(px[0] > 0.5) | (int(px[1] > 0.5) << 1) | (int(px[2] > 0.5) << 2)
+            model = cr.image_user_frame(cf, dur, start, off, cyc) % 8
+            if used != model:
+                mism.append((cyc, cf, used, model))
+    add("#28 ground truth: Failsafe's sequence frame mapping matches what a REAL render "
+        "reads (cyclic and clamped)", mism == [], mism, [])
+    add("#28 sequence frame naming keeps the zero-padding",
+        cr.sequence_frame_path("/a/b/seq_0001.png", 23).endswith("seq_0023.png")
+        and cr.sequence_frame_path("/a/x12_7.exr", 9).endswith("x12_9.exr"),
+        cr.sequence_frame_path("/a/b/seq_0001.png", 23), "seq_0023.png")
+    # every frame the render reads must exist
+    iu = tex.image_user
+    iu.frame_duration, iu.frame_start, iu.frame_offset, iu.use_cyclic = 5, 1, 0, False
+    sc.frame_start, sc.frame_end = 1, 5
+    sc.render.filepath = os.path.join(tmp, "out_seq", "f_")
+    pre = st(28)
+    os.remove(os.path.join(sdir, "seq_0003.png"))
+    res = eng.run_all(bpy.context)
+    f = msgs(res, 28, Status.FAIL)
+    add("#28 a MIDDLE frame of an image sequence missing on disk is a FAIL naming it",
+        pre == Status.PASS and any("frame 3" in m for m in f), (pre, f[:1]), "PASS then FAIL 'frame 3'")
+    sc.frame_end = 2
+    add("#28 guard: frames the render never reads are not required",
+        st(28) == Status.PASS, st(28), Status.PASS)
+
+    # ---------------- #33 viewport vs render ------------------------------------
+    fixtures.reset()
+    a = cube("SeenNotRendered"); a.hide_render = True
+    res = eng.run_all(bpy.context)
+    add("#33 an object visible in the viewport but disabled for render is a WARNING",
+        any(r.object_name == "SeenNotRendered" for r in res if r.check_id == 33 and r.status == Status.WARNING),
+        msgs(res, 33)[:1], "WARNING")
+    fixtures.reset()
+    b = cube("HiddenRenders"); b.hide_viewport = True
+    res = eng.run_all(bpy.context)
+    add("#33 an object hidden in the viewport that WILL render is a WARNING",
+        any(r.object_name == "HiddenRenders" and "WILL render" in r.message for r in res if r.check_id == 33),
+        msgs(res, 33)[:1], "WARNING 'WILL render'")
+    fixtures.reset()
+    c = cube("Proxy"); c.hide_render = True; c.modifiers.new("Collision", "COLLISION")
+    w = cube("WireBox"); w.hide_render = True; w.display_type = "WIRE"
+    res = eng.run_all(bpy.context)
+    add("#33 guard: collision proxies and wire/bounds helpers hidden from render are not "
+        "flagged", st(33, res) == Status.PASS, msgs(res, 33)[:2], Status.PASS)
+    fixtures.reset()
+    coll = bpy.data.collections.new("RenderOff"); bpy.context.scene.collection.children.link(coll)
+    coll.hide_render = True
+    cube("InOffCollection", coll)
+    res = eng.run_all(bpy.context)
+    add("#33 a collection disabled for render hides its visible objects from the render "
+        "(WARNING)", any(r.object_name == "InOffCollection" for r in res if r.check_id == 33),
+        msgs(res, 33)[:1], "WARNING")
+    fixtures.reset()
+    coll = bpy.data.collections.new("Excluded"); bpy.context.scene.collection.children.link(coll)
+    cube("InExcluded", coll)
+    bpy.context.view_layer.layer_collection.children["Excluded"].exclude = True
+    res = eng.run_all(bpy.context)
+    add("#33 guard: an object in an EXCLUDED collection (neither seen nor rendered) is "
+        "not a mismatch", not [r for r in res if r.check_id == 33 and r.object_name == "InExcluded"],
+        msgs(res, 33)[:1], "nothing")
+    fixtures.reset()
+    m = cube("ModMismatch")
+    sub = m.modifiers.new("Bevel", "BEVEL"); sub.show_render = False
+    res = eng.run_all(bpy.context)
+    add("#33 a modifier ON in the viewport but OFF for render is a WARNING",
+        any("'Bevel'" in x for x in msgs(res, 33, Status.WARNING)), msgs(res, 33)[:1], "WARNING Bevel")
+    sub.show_render, sub.show_viewport = True, False
+    add("#33 guard: a modifier off in the viewport only (speed) is not flagged",
+        st(33) == Status.PASS, st(33), Status.PASS)
+    fixtures.reset()
+    sc = bpy.context.scene
+    vl2 = sc.view_layers.new("Layer2")
+    coll = bpy.data.collections.new("L2Off"); sc.collection.children.link(coll)
+    cube("OnlyLayer1", coll)
+    vl2.layer_collection.children["L2Off"].hide_viewport = True
+    res = eng.run_all(bpy.context)
+    add("#33 checks every render view layer and names the layer",
+        any("view layer 'Layer2'" in x for x in msgs(res, 33, Status.WARNING)),
+        msgs(res, 33)[:2], "WARNING naming Layer2")
+
+    # ---------------- #34 portable paths + packed ------------------------------
+    fixtures.reset()
+    pdir = os.path.join(tmp, "proj"); os.makedirs(os.path.join(pdir, "tex"))
+    tpath = os.path.join(pdir, "tex", "t.png")
+    im0 = bpy.data.images.new("t", 2, 2); im0.filepath_raw = tpath; im0.file_format = "PNG"; im0.save()
+    bpy.data.images.remove(im0)
+    im = bpy.data.images.load(tpath)
+    mat = bpy.data.materials.new("P"); mat.use_nodes = True
+    mat.node_tree.nodes.new("ShaderNodeTexImage").image = im
+    add("#34 an unsaved file with external files is Couldn't verify (paths can't be "
+        "relative yet)", st(34) == Status.UNKNOWN, st(34), Status.UNKNOWN)
+    bpy.ops.wm.save_as_mainfile(filepath=os.path.join(pdir, "proj.blend"), relative_remap=False)
+    im.filepath = tpath
+    res = eng.run_all(bpy.context)
+    add("#34 an absolute image path in a saved file is a WARNING naming it",
+        any("'t.png'" in x for x in msgs(res, 34, Status.WARNING)), msgs(res, 34)[:1], "WARNING")
+    im.filepath = "//tex/t.png"
+    im2 = bpy.data.images.new("packedone", 2, 2); im2.pack()
+    mat.node_tree.nodes.new("ShaderNodeTexImage").image = im2
+    res = eng.run_all(bpy.context)
+    p34 = msgs(res, 34, Status.PASS)
+    add("#34 relative paths pass, and the packed-vs-external counts are reported (RPF-06)",
+        p34 and "relative" in p34[0] and "packed" in p34[0], p34[:1], "PASS with counts")
+
+    # ---------------- #35 compositor file outputs (ground truth) ---------------
+    fixtures.reset()
+    sc = bpy.context.scene; tiny(sc); sc.frame_start = sc.frame_end = 1
+    t = comp_tree(sc)
+    good_dir = os.path.join(tmp, "fo_ok", "deep") + os.sep
+    file_output(t, good_dir)
+    pre = st(35)
+    bpy.ops.render.render(write_still=True)
+    wrote = os.path.isdir(good_dir) and bool(os.listdir(good_dir))
+    add("#35 a connected File Output to a missing folder passes, and a real render "
+        "creates and writes it", pre == Status.PASS and wrote, (pre, wrote), (Status.PASS, True))
+    fixtures.reset()
+    sc = bpy.context.scene; tiny(sc); sc.frame_start = sc.frame_end = 1
+    t = comp_tree(sc)
+    blk = os.path.join(tmp, "blocker_file"); open(blk, "w").write("x")
+    file_output(t, os.path.join(blk, "x") + os.sep)
+    pre = st(35)
+    r = bpy.ops.render.render(write_still=True)
+    add("#35 ground truth: a File Output through a FILE fails silently (render says "
+        "FINISHED, nothing written) and Failsafe FAILs it",
+        pre == Status.FAIL and "FINISHED" in r and not os.path.isdir(os.path.join(blk, "x")),
+        (pre, sorted(r)), (Status.FAIL, ["FINISHED"]))
+    fixtures.reset()
+    sc = bpy.context.scene; tiny(sc); sc.frame_start = sc.frame_end = 1
+    t = comp_tree(sc)
+    off_dir = os.path.join(tmp, "fo_off") + os.sep
+    file_output(t, off_dir)
+    sc.render.use_compositing = False
+    pre = st(35)
+    bpy.ops.render.render(write_still=True)
+    add("#35 ground truth: with Compositing OFF a File Output writes nothing, and "
+        "Failsafe warns", pre == Status.WARNING and not os.path.isdir(off_dir),
+        (pre, os.path.isdir(off_dir)), (Status.WARNING, False))
+    fixtures.reset()
+    sc = bpy.context.scene
+    t = comp_tree(sc)
+    file_output(t, os.path.join(tmp, "fo_unlinked") + os.sep, connect=False)
+    add("#35 a File Output with nothing connected warns that it writes no files",
+        st(35) == Status.WARNING, st(35), Status.WARNING)
+    fixtures.reset()
+    add("#35 guard: no compositor File Output -> nothing reported", st(35) is None, st(35), None)
+
+    # ---------------- #36 disk space -------------------------------------------
+    fixtures.reset()
+    sc = bpy.context.scene
+    sc.render.resolution_x, sc.render.resolution_y = 64, 64
+    sc.frame_start, sc.frame_end = 1, 10
+    add("#36 a small render on a disk with space passes (upper-bound estimate)",
+        st(36) == Status.PASS, msgs(eng.run_all(bpy.context), 36)[:1], Status.PASS)
+    import shutil as _sh
+    real_du = _sh.disk_usage
+    _sh.disk_usage = lambda p: type("DU", (), {"free": 1024, "total": 1, "used": 0})()
+    try:
+        w36 = st(36)
+    finally:
+        _sh.disk_usage = real_du
+    add("#36 too little free space for the estimate is a WARNING (never blocks)",
+        w36 == Status.WARNING, w36, Status.WARNING)
+    _ims = sc.render.image_settings
+    if hasattr(_ims, "media_type"):
+        _ims.media_type = "MULTI_LAYER_IMAGE"
+    else:
+        _ims.file_format = "OPEN_EXR_MULTILAYER"
+    one = cr._frame_upper_bytes(sc)
+    sc.view_layers[0].use_pass_z = True; sc.view_layers[0].use_pass_normal = True
+    add("#36 multilayer EXR estimate grows with enabled passes",
+        cr.is_multilayer(_ims) and cr._frame_upper_bytes(sc) > one, (one, cr._frame_upper_bytes(sc)), "larger")
     return out
 
 
@@ -8736,6 +9009,7 @@ EXPECTED_GROUP_COUNTS = {
     "stale_transform_tests": 24,
     "followup_tripwire_tests": 5,
     "render_readiness_tests": 26,
+    "render_basics_tests": 23,
 }  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 1178
 
 
@@ -8839,6 +9113,7 @@ def main():
         ("stale_transform_tests", stale_transform_tests),
         ("followup_tripwire_tests", followup_tripwire_tests),
         ("render_readiness_tests", render_readiness_tests),
+        ("render_basics_tests", render_basics_tests),
     ]
     unit_results = []
     group_counts = {}
