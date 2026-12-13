@@ -126,3 +126,39 @@ CI on `c69cce3`. All 12 jobs passed; the builder found 18 gate PASS verdicts in 
 | `49076769931` | Windows (temp branch `r1-win-ci` @ `4d23ed2`, deleted) | Suite **1164/1164** on all four builds; acceptance 138/138; real batch proof PASS. |
 
 The temp branch's `failsafe/`, `tests/` and `certification/` trees are identical to `c69cce3`. It also carried the trigger line and, by mistake, an uncommitted draft of this round's inventory edits (docs only). That draft was restored to the working tree, not lost.
+
+## 7. Round 2 (2026-12-13): RPF basics and the COMP-04 P1 render items, #33–#38
+
+Each rule is backed by a real render where Blender behaviour decides it. The suite re-runs every one of these ground truths on all 12 CI jobs.
+
+| Check | Covers | Ground truth recorded |
+|---|---|---|
+| #28 (extended) | RPF-12: every image-sequence frame the render reads | A port of Blender's frame mapping (start, offset, duration, cyclic) **matches the frame a real render reads**. Proved with binary-coded colour frames, cyclic and clamped. A missing middle frame is a FAIL naming it; frames never read aren't required. A sequence used only by users Failsafe can't model (for example Geometry Nodes) is "Couldn't verify" for its frame coverage |
+| #33 | RPF-04 + RPF-19: viewport vs render | Per render view layer: seen but won't render; hidden but WILL render; modifiers on in the viewport but off for render. Helpers (collision proxies, wire/bounds display, force fields, fluid flows and effectors) are not flagged, and neither are modifiers that are only off in the viewport |
+| #34 | RPF-05 + RPF-06 | Absolute external paths are a WARNING, with the hint that it's fine if the farm mounts the same path. The PASS states the external vs packed counts |
+| #35 | RPF-13: compositor File Output | **A real render reports FINISHED while a File Output through a file writes nothing** (a silent failure, so FAIL). With Compositing off nothing is written (WARNING). A node with nothing connected writes nothing (WARNING). A missing folder is created (PASS) |
+| #36 | RPF-14: disk space | Upper-bound (uncompressed) estimate, scaled by the number of passes for multilayer EXR, which is a media type on 5.x and a format on 4.x. Low space is a WARNING; it never blocks |
+| #37 | RPF-09: output safety | **An enabled Sequencer with a strip outputs the strip, not the 3D scene (real render).** Also flagged: render region, resolution below 100%, Simplify, Cycles time limit, transparent film to a format without alpha, and more than 100 frames straight to a movie |
+| #38 | PHYS-05 (part) | **A Subdivision before Cloth with a different render level makes the render ignore the bake: the cloth renders at rest (real render, brightness 1.00 vs 0.53).** A *deform-only* modifier that is off for render keeps the vertex count and the bake still renders (real render, 0.56), so it is **not** flagged. That corrected my first, over-broad rule. Geometry Nodes before a sim is a WARNING (it can't be told whether topology changes). Render-visible fluid flow emitters are a WARNING |
+
+### Findings recorded, not yet acted on
+
+1. **Compositor on the GPU crashes GPU-less machines.**
+   - **What happens:** Blender 5.2.3's compositor device defaults to **GPU**. Rendering a scene with a compositor tree on a machine without a GPU (the Windows CI runner) **crashes Blender** (`EXCEPTION_ACCESS_VIOLATION` in `GPU_fence_signal` via `RE_engine_render → DRW_render_context_enable → WM_init_gpu`, bisected with a throwaway workflow). It renders fine with `compositor_device = 'CPU'`.
+   - **Why it matters:** a real farm risk (GPU-less render nodes).
+   - **Tracked as:** an RPF-16 candidate. The suite's compositor ground truth runs on the CPU.
+2. **Negative cache start frame.**
+   - **What happens:** Blender 5.2.3 bakes negative cache frames (files are named like `_-00001_`), but wrote **no file for the cache start frame (-10) or for frame 0**. The scene start frame was also clamped to 0. Failsafe currently FAILs this as missing frames.
+   - **Open question:** whether a render at those frames is actually wrong. That is unverified, so this is a **possible false FAIL** under investigation (PHYS-05).
+3. **Already covered by existing checks, not duplicated:** Replay caches (#17/#18), memory caches (#18), cache range vs render range (#19), shared cache folders (#21), cloud-sync folders (#24).
+
+### CI for round 2
+
+On `2528e17`, all 12 jobs passed (1220/1220 each); acceptance passed 138/138 and the real batch proof passed on all three OS. Runs `49081124015` (macOS/Linux) and `49081128225` (Windows, temp branch `r5-win-ci`, now deleted).
+
+Problems found along the way, all fixed:
+- **Windows GPU-compositor crash (INV-02).** Bisected with a throwaway workflow on Windows to `RE_engine_render → DRW_render_context_enable → WM_init_gpu → GPU_fence_signal`. Fixed in the tests by running the compositor ground truth on the CPU.
+- **Blender 4.x API.** `new_effect` takes `frame_end`, not `length`.
+- **Windows output interleave.** Blender's C-buffered bake progress was flushed into the middle of the suite's summary line, and the gate correctly rejected the result. The suite now flushes C stdio around bakes and around the summary.
+
+The CI downloads were also hardened: archives are cached, official mirrors are used as fallbacks, and every archive must match a SHA-256 pinned from Blender's published checksums.
