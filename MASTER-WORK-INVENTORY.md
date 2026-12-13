@@ -3,6 +3,13 @@
 > **DRAFT for independent review. Nothing here authorizes a merge, publication, or
 > spend.** Planning/reconciliation document, not a release.
 >
+> **Rev 21 (2026-12-13): CACHE-08/09/10 done: range-exact upload manifest, farm job-copy verification, non-ASCII ground truth.**
+> - **CACHE-10.** `--manifest`: every file a render of the range reads (the .blend, libraries, external files including every UDIM tile and sequence frame read, and exactly the cache frames the range reads), each with size and SHA-256. Missing and unresolvable paths are listed, never dropped (`research/CACHE_PORTABILITY_MANIFEST.md`).
+> - **CACHE-09.** Verify a farm job copy or a .zip upload against the manifest, with one verdict per path (verified / missing / changed / couldn't verify). It runs on the render node through the CLI or with plain Python (no Blender needed).
+> - **CACHE-08.** Cloud-sync (#24) and shared cache folders (#21) were already covered. **Non-ASCII cache paths were probed on Windows × 4 versions and macOS: cloth and Mantaflow smoke bake and reload identically to an ASCII control, so they are deliberately not flagged.** The suite re-proves it on all 12 jobs.
+> - **Deeper sim** 20% → 40% (+1.80). **Total 58.22%.** Suite 1249 → 1276.
+> - **CI on `f9df55d`:** 1276/1276 in all 12 jobs (Windows, macOS and Linux × 4.2.9/4.5.9/5.0.1/5.2.3); acceptance 138/138 and real batch proof PASS on all three. Runs `49139364395` (macOS/Linux; the Linux 4.5.9 job was re-run once after `apt-get update` hit a 403 from the Microsoft package mirror, before any Failsafe step) and `49139366295` (Windows, temp branch `r7-win-ci`, deleted).
+>
 > **Rev 20 (2026-12-13): owner decision on GUARD-01; INV-01/INV-02 resolved; one scoring rule for every workstream.**
 > - **GUARD-01 is a permanent security restriction** (owner decision): Failsafe never runs a file's embedded scripts. Investigated as asked: a Python-driver result **the user's own session already computed** can be reused **without running anything**, but only when it provably applies: the object is evaluated in the open scene, the other scene is at the same time, the expression is provably a pure function of its inputs (parsed, never evaluated; names checked by identity in the driver namespace), and the isolated Blender re-reads every input with the session's own value. Every other case stays "Couldn't verify" with the specific reason; UNKNOWN is never PASS (`guard01_trusted_tests`, 21).
 > - **Security finding fixed:** with auto-run off, *opening* a .blend still runs Python driver expressions that Blender's own "secure" evaluator whitelists. The isolated Blender opened the snapshot, so it ran such expressions. It now **appends** the snapshot into an empty session (nothing is evaluated) and switches every Python driver off before evaluation; a policy regression enforces this.
@@ -421,9 +428,9 @@ claims and build priorities rest on verified facts, not assumptions).
 
 | ID | Capability | Status | Prio | Deps | Acceptance criteria | Evidence | Effort |
 |---|---|---|---|---|---|---|---|
-| CACHE-08 | Cache portability: cloud-sync folder, cache directory shared between sims, non-ASCII cache path | OUTSTANDING | P1 | — | Each flagged with a fixture on 4 versions; read-only | COMP-04 §5 (Cache Guardian parity; Blender T74155) | 1–2 |
-| CACHE-09 | **Farm and job-copy verification:** the same check run on the render node against the job copy; per path "verified here", "missing here" or "couldn't verify" | OUTSTANDING | P1 | AUTO-01, AUTO-03 | Documented node-side invocation; a moved or partial job copy produces per-path verdicts | COMP-04 §6 need 1 (Flamenco 102699/104339/104310) | 2–4 |
-| CACHE-10 | **Dependency and upload manifest** for the chosen range: every cache directory and frame file, with size and SHA-256; optional verification of a folder or zip | OUTSTANDING | P1 | CACHE-02 | Manifest exact for the range; verify mode detects a missing or changed file | COMP-04 §6/§7 | 2–3 |
+| CACHE-08 | Cache portability: cloud-sync folder, cache directory shared between sims, non-ASCII cache path | **DONE (rev 21)**: #24 and #21; non-ASCII proven harmless on Windows × 4 versions and macOS (cloth and Mantaflow), so deliberately not flagged; `cache08_nonascii_tests` re-proves it on all 12 jobs | P1 | — | Each flagged with a fixture on 4 versions; read-only | COMP-04 §5 (Cache Guardian parity; Blender T74155) | 1–2 |
+| CACHE-09 | **Farm and job-copy verification:** the same check run on the render node against the job copy; per path "verified here", "missing here" or "couldn't verify" | **DONE (rev 21)**: `--verify-manifest` / `python3 manifest.py verify` (folder or zip; verified / missing / changed / couldn't verify; partial and moved copies regression-covered) | P1 | AUTO-01, AUTO-03 | Documented node-side invocation; a moved or partial job copy produces per-path verdicts | COMP-04 §6 need 1 (Flamenco 102699/104339/104310) | 2–4 |
+| CACHE-10 | **Dependency and upload manifest** for the chosen range: every cache directory and frame file, with size and SHA-256; optional verification of a folder or zip | **DONE (rev 21)**: `--manifest [--frames S-E]`; range-exact cache frames (stepped caches, motion blur, held last frame), the .blend, libraries and external files; `manifest_tests` (23) | P1 | CACHE-02 | Manifest exact for the range; verify mode detects a missing or changed file | COMP-04 §6/§7 | 2–3 |
 | PHYS-05 | **Physics against render-settings cross-checks:** cache range vs render range per cache and sub-cache; Replay/viewport cache type; Disk Cache off; modifier render levels before a physics modifier; flow sources hidden from render; negative start frame | **DONE** (#38: a topology-changing modifier before Cloth/Soft Body makes the render ignore the bake (real-render ground truth), a deform-only one is proven harmless; render-visible flow emitters. Already covered by #17–#19: cache range, Replay, memory caches. negative start frame: INV-01 resolved rev 20 as a true FAIL with a real-bake ground truth on every CI version. **DONE rev 20**) | P1 | PHYS-04 | A pass and a fail fixture per check, 4 versions | COMP-04 §6 needs 2–3 | 3–5 |
 | RPF-19 | Viewport vs render visibility and modifier mismatch (objects, collections, modifiers, particles), across all scenes and view layers | **PARTIAL** (#33 covers objects, collections and modifiers on every render view layer; **particle display vs render amounts are not yet covered**) | P1 | PHYS-04 | Each mismatch type flagged with a fixture | COMP-04 §5 | 1–2 |
 | AUTO-06 | Opt-in **"confirm, then continue" render gate**: scan on F12 or animation render, the user continues or stops; off by default; never blocks headless or farm renders | OUTSTANDING | P2 | AUTO-02 | Off by default; a cancel leaves the scene untouched; headless unaffected | COMP-04 §5 (FinalCheck review request) | 1–2 |
@@ -567,14 +574,14 @@ main lever; the math is explicit and each workstream's % is rolled up from its t
 | Headless CLI / batch / pipeline core | 5% | 100% | 5.00 |
 | General render preflight (RPF-01..19, incl. new items) | 16% | 65% | 10.40 |
 | Optional repairs (REP-00..05, transactional) | 13% | 0% | 0.00 |
-| Deeper sim coverage (Dyn Paint/hair/multi-scene/Alembic/USD/payload; CACHE-08/09/10, PHYS-05 from COMP-04) | 9% | 20% | 1.80 |
+| Deeper sim coverage (Dyn Paint/hair/multi-scene/Alembic/USD/payload; CACHE-08/09/10, PHYS-05 from COMP-04) | 9% | 40% | 3.60 |
 | Reporting (HTML/CSV/profiles/suppressions; OUT-06/07) | 6% | 28.6% | 1.71 |
 | Automation / render-manager / profiles / stale-scans (AUTO-06/07) | 6% | 28.6% | 1.71 |
 | UI polish + usability + cancellation | 6% | 50% | 3.00 |
 | Competitive research (feature-level, COMP-04) | 3% | 90% | 2.70 |
 | QA — cross-platform / upgrade-uninstall / benchmarks / post-render audit | 4% | 35.7% | 1.43 |
 | Docs / packaging / pricing / commercial | 5% | 33.3% | 1.67 |
-| **Total** | **100%** | — | **≈56.4% (rev 20: 56.42%, uniform rule everywhere; rev 19: 52.47%, which is 55.42% under the uniform rule; rev 18: 47.36%; rev 17: 43.36%; rev 16: 42.64%; rev 15 was 43.44%; reviewer-verified 42.46% before certification closure)** |
+| **Total** | **100%** | — | **≈58.2% (rev 21: 58.22%; rev 20: 56.42%, uniform rule everywhere; rev 19: 52.47%, which is 55.42% under the uniform rule; rev 18: 47.36%; rev 17: 43.36%; rev 16: 42.64%; rev 15 was 43.44%; reviewer-verified 42.46% before certification closure)** |
 
 **Overall completion against the expanded, category-leading directive: ~43% (range
 40–45%, provisional; 43.44% after certification closure, rev 15). The earlier
@@ -584,6 +591,8 @@ physics/sim-cache product it remains ~90%. The difference is the expanded scope:
 render preflight (RPF), transactional repairs (REP), deeper sim coverage, HTML/CSV +
 profiles + suppressions, render-manager integration, cross-platform QA, and commercial
 readiness.
+
+**Rev 21 recalibration.** CACHE-08/09/10 DONE: deeper sim (15 tasks) 20% → 40%, +1.80. **Total 58.22%.** Remaining P0–P2 effort ~**71–118 ideal days** (rev 20's 76–127 minus CACHE-08/09/10, 5–9).
 
 **Rev 20 recalibration (owner: "maintain consistent progress scoring across all workstreams").**
 - **One rule everywhere.** Every workstream is now DONE = 100, PARTIAL = 50, OUT = 0, averaged over its tasks with no hand adjustments. Rev 19 used it only for render preflight and deeper sim; the others carried hand-set figures ("residual polish", "P0/P1 weighted slightly higher").
@@ -630,7 +639,7 @@ hand adjustments. This is the method behind §8's "Completion" column.
 | CLI / pipeline core | AUTO-01, OUT-01 DONE (2/0/0) | 100% |
 | Render preflight | RPF-01..06/09/11..15 DONE, RPF-16/19 PARTIAL, RPF-07/08/10/12b/17/18 OUT (12/2/6) | 65% |
 | Repairs | REP-00..05 all OUT (0/0/6) | 0% |
-| Deeper sim | PHYS-04a, PHYS-05 DONE (rev 20); PHYS-04, CACHE-06 PARTIAL; PHYS-04b/c/d, PHYS-02/03, CACHE-04/05/07/08/09/10 OUT (2/2/11) | 20% |
+| Deeper sim | PHYS-04a, PHYS-05 DONE (rev 20); CACHE-08/09/10 DONE (rev 21); PHYS-04, CACHE-06 PARTIAL; PHYS-04b/c/d, PHYS-02/03, CACHE-04/05/07 OUT (5/2/8) | 40% |
 | Reporting | OUT-01/04 DONE, OUT-02/03/05/06/07 OUT (2/0/5) | 28.6% |
 | Automation | AUTO-01/02 DONE, AUTO-03/04/06/07, ENG-01 OUT (2/0/5); AUTO-05 (a defect follow-up, implemented rev 16) is not scored | 28.6% |
 | UI | UI-01 DONE, UI-02/03 PARTIAL, UI-04 OUT (1/2/1) | 50% |
@@ -674,7 +683,7 @@ is scheduled below.
    **multi-scene/view-layer scan architecture (PHYS-04)** *before* any expanded check,
    so every new check traverses all scenes and lands green cross-platform as it ships.
    QA-03 DONE; PHYS-04 core built (frozen `ddfc1d7`, under review) but **PARTIAL until PHYS-04a–d close** (owner ruling, rev 18). PHYS-04a is P0 and is scheduled ahead of further RPF work; PHYS-04b runs once the AUTO-05 review closes.
-4. **Render-preflight table stakes (Phase D core).** *Rev 19: #28–#38 DONE (RPF-01..06/09/11..15; RPF-19 partial). Rev 20: PHYS-04a and PHYS-05 DONE, INV-01/02 closed, RPF-16 partial. Next: CACHE-08/09/10 (cache portability, farm job-copy verification, upload manifest), the remaining RPF-19 particles, the PHYS-04b/c/d follow-ups and GUARD-02R.* RPF-01/02/03/04/05/06 +
+4. **Render-preflight table stakes (Phase D core).** *Rev 19: #28–#38 DONE (RPF-01..06/09/11..15; RPF-19 partial). Rev 20: PHYS-04a and PHYS-05 DONE, INV-01/02 closed, RPF-16 partial. Rev 21: CACHE-08/09/10 DONE. Next: the remaining RPF-19 particles, the PHYS-04c/d follow-ups (PHYS-04b waits on the AUTO-05 review), GUARD-02R and RPF-16's device/memory part.* RPF-01/02/03/04/05/06 +
    RPF-11/12/13/14/15 — cheap, read-only, high-visibility parity; the biggest weighted
    gap, fastest to close.
 5. **Reporting + stale/suppress UX (Phase F).** OUT-02 HTML, OUT-03 CSV, OUT-05
