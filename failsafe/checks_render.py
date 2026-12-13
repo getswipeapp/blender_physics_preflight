@@ -488,13 +488,66 @@ def _is_helper(o):
 _MISMATCH_CAP = 40
 
 
+def _particle_mismatches(o, mk, tag):
+    """RPF-19 particles. Verified with real Cycles renders (the suite re-proves each):
+    Render As 'None' renders no particles even if the viewport displays them; a
+    viewport Display As 'None' still renders every particle; a viewport display
+    amount below 100% still renders 100%; the render uses its own child count; and
+    with Show Emitter off for render the emitter mesh doesn't render. Viewport
+    reductions (display %, fewer viewport children) are ordinary level of detail and
+    are not flagged; what the render shows that the viewport hides, or omits that the
+    viewport shows, is."""
+    found = []
+    psys_mods = [m for m in o.modifiers if m.type == "PARTICLE_SYSTEM"
+                 and m.show_render and m.show_viewport]
+    for m in psys_mods:
+        ps = getattr(getattr(m, "particle_system", None), "settings", None)
+        if ps is None:
+            continue
+        rt = getattr(ps, "render_type", "NONE")
+        dm = getattr(ps, "display_method", "RENDER")
+        name = "'%s'" % m.particle_system.name
+        if rt == "NONE" and dm not in ("NONE", "RENDER"):
+            found.append(mk(Status.WARNING, "Particles %s are displayed in the viewport "
+                            "but won't render (Render As is None)%s." % (name, tag),
+                            object_name=o.name,
+                            hint="Particle Properties > Render: set Render As, or set "
+                                 "Viewport Display > Display As to None to match."))
+        elif dm == "NONE" and rt != "NONE":
+            found.append(mk(Status.WARNING, "Particles %s are hidden in the viewport "
+                            "(Display As None) but WILL render (%d particles)%s."
+                            % (name, int(getattr(ps, "count", 0)), tag),
+                            object_name=o.name,
+                            hint="Set Render As to None if they shouldn't render, or "
+                                 "show them in the viewport to see what will render."))
+        if rt != "NONE" and getattr(ps, "child_type", "NONE") != "NONE":
+            vp = int(getattr(ps, "child_percent", 0))
+            rd = int(getattr(ps, "rendered_child_count", vp))
+            if rd < vp:
+                found.append(mk(Status.WARNING, "Particles %s render %d children per "
+                                "particle but the viewport shows %d, so the render is "
+                                "sparser than what you see%s." % (name, rd, vp, tag),
+                                object_name=o.name,
+                                hint="Particle Properties > Children: raise Render "
+                                     "Amount to at least the Display Amount."))
+    if psys_mods and getattr(o, "show_instancer_for_viewport", True) \
+            and not getattr(o, "show_instancer_for_render", True):
+        found.append(mk(Status.WARNING, "The emitter mesh shows in the viewport but won't "
+                        "render (Show Emitter is off for render)%s." % tag,
+                        object_name=o.name,
+                        hint="Object Properties > Visibility > Show Emitter: turn on "
+                             "Renders if the emitter should be seen."))
+    return found
+
+
 @check(33, "Viewport and render show the same things", GROUP_RENDER,
        name_bad="Viewport and render don't match",
        name_warn="Viewport and render don't match")
 def c33_viewport_render_mismatch(ctx, mk):
     """RPF-04 + RPF-19 (COMP-04). Per render view layer: objects you SEE in the
     viewport that won't render, objects HIDDEN in the viewport that WILL render, and
-    modifiers on in the viewport but off for render. Collision proxies, wire/bounds
+    modifiers on in the viewport but off for render, and particle display vs render
+    (RPF-19, real-render ground truth). Collision proxies, wire/bounds
     display objects, force fields and fluid flows/effectors are helpers and are
     never flagged for being hidden from render."""
     if getattr(ctx, "role", "render") != "render":
@@ -538,6 +591,8 @@ def c33_viewport_render_mismatch(ctx, mk):
                                   object_name=o.name,
                                   hint="Enable them for render (camera icon in the "
                                        "modifier header) if they should apply."))
+            if renders:
+                out.extend(_particle_mismatches(o, mk, tag))
     if len(out) > _MISMATCH_CAP:
         extra = len(out) - _MISMATCH_CAP
         out = out[:_MISMATCH_CAP]

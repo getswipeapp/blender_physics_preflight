@@ -66,14 +66,15 @@ class Result:
     """One finding. ``object_name`` is optional (scene-wide findings omit it)."""
 
     __slots__ = ("check_id", "check_name", "group", "status", "message",
-                 "object_name", "hint", "scene")
+                 "object_name", "hint", "scene", "scenes")
 
     def __init__(self, check_id, check_name, group, status, message,
                  object_name=None, hint=""):
-        # The scene the finding came from (PHYS-04). Set by run_all; NOT part of
-        # the JSON finding schema (that stays {status, object, message, hint}) —
-        # a multi-scene finding names its scene in ``message`` instead.
+        # The scene(s) the finding came from (PHYS-04/04d), set by run_all. JSON
+        # schema 2 carries them as structured ``scene`` / ``scenes`` fields; the
+        # message keeps its human-readable "Scene 'X': " prefix as well.
         self.scene = None
+        self.scenes = []
         self.check_id = check_id
         self.check_name = check_name
         self.group = group
@@ -557,7 +558,10 @@ def merge_scene_results(per_scene, n_scenes):
     scene prefix. With one scene, results pass through untouched, so a
     single-scene file reports exactly what it did before PHYS-04."""
     if n_scenes <= 1:
-        return [r for _n, rs in per_scene for r in rs]
+        out = [r for _n, rs in per_scene for r in rs]
+        for r in out:
+            r.scenes = [r.scene] if r.scene else []
+        return out
     order = []
     where = {}
     for name, rs in per_scene:
@@ -574,6 +578,7 @@ def merge_scene_results(per_scene, n_scenes):
         if len(names) < n_scenes:
             r.message = scene_label(names) + r.message
         r.scene = names[0]
+        r.scenes = list(names)
         merged.append(r)
     return merged
 

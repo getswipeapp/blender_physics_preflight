@@ -630,7 +630,10 @@ def main():
             declared_code=decl, allowed_codes=(0, 1, 2), required_ids=required_ids,
             require_meta=True, expected_blender=EXP_BLENDER, expected_file=blend,
             require_provenance=True, require_cache_verified=True,
-            require_evidence_schema=True)
+            require_evidence_schema=True,
+            # PHYS-04d: certify only the production report schema (2); a report
+            # downgraded to schema 1 would shed its scene attribution.
+            report_schema=gate_check.REPORT_SCHEMA)
 
     rc_ok, decl_ok, raw_ok, out_ok, inv_ok = cli_json_child(instrumented_expr(),
                                                             open_blend=blend)

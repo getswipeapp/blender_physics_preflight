@@ -180,6 +180,49 @@ def scan_scope_line():
     return "Scanned %d scene(s): %s" % (len(targets), "; ".join(parts))
 
 
+def scan_scope():
+    """PHYS-04d: the structured scan scope — every scanned scene in scan order (the
+    open one first) with its render role and render view layers."""
+    from .engine import scan_targets, render_roles
+    targets = scan_targets(bpy.context)
+    roles = render_roles(bpy.context.scene)
+    return {"scenes": [{"name": t.scene.name, "open": bool(t.active),
+                        "role": roles.get(t.scene.name) or "none",
+                        "view_layers": [vl.name for vl in t.layers]}
+                       for t in targets]}
+
+
+def finding_scenes(r, scope_names):
+    """(scene, scenes) for one finding: ``scenes`` lists every scanned scene it was
+    found in (scan order); ``scene`` is that scene's name when it is exactly one,
+    else null (a finding shared by several scenes, or file-wide)."""
+    names = [n for n in scope_names if n in (getattr(r, "scenes", None) or [])]
+    if not names and len(scope_names) == 1:
+        names = list(scope_names)
+    return (names[0] if len(names) == 1 else None), names
+
+
+_NON_PASS = (Status.FAIL, Status.WARNING, Status.UNKNOWN)
+
+
+def _by_scene(results):
+    """[(scope entry, [non-PASS results attributed to it])] for a multi-scene scan,
+    else []."""
+    try:
+        scope = scan_scope()["scenes"]
+    except Exception:
+        return []
+    if len(scope) <= 1:
+        return []
+    names = [s["name"] for s in scope]
+    out = []
+    for s in scope:
+        rs = [r for r in results if r.status in _NON_PASS
+              and s["name"] in finding_scenes(r, names)[1]]
+        out.append((s, rs))
+    return out
+
+
 def build_text_report(results, entries=None):
     lines = []
     lines.append("Failsafe report")
@@ -198,6 +241,20 @@ def build_text_report(results, entries=None):
     lines.append('("Couldn\'t verify" = not enough evidence to confirm — NOT a '
                  "confirmed problem. Each one says why and what to do.)")
     lines.append("")
+    by_scene = _by_scene(results)
+    if by_scene:
+        lines.append("Findings by scene")
+        lines.append("-" * 17)
+        for sc, rs in by_scene:
+            n = {st: sum(1 for r in rs if r.status == st) for st in _NON_PASS}
+            lines.append("    Scene '%s'%s: %d Fail  %d Warning  %d Couldn't verify"
+                         % (sc["name"], " (open)" if sc["open"] else "",
+                            n[Status.FAIL], n[Status.WARNING], n[Status.UNKNOWN]))
+            for r in rs:
+                who = (" (%s)" % r.object_name) if r.object_name else ""
+                lines.append("        %s #%d%s: %s" % (_ICON[r.status], r.check_id, who,
+                                                      r.message))
+        lines.append("")
 
     for group in GROUPS:
         lines.append(group)
@@ -253,17 +310,27 @@ def build_text_report(results, entries=None):
     return "\n".join(lines)
 
 
+REPORT_SCHEMA = 2
+
+
 def build_json_report(results, entries=None, cache_ok=None):
     """Machine-readable report (A7). A dict, JSON-serialised. Stable shape:
 
       {
-        "tool": "failsafe", "schema": 1,
+        "tool": "failsafe", "schema": 2,
+        "scan_scope": {"scenes": [{name, open, role, view_layers:[..]}]},  (schema 2)
         "blender": "...", "file": "...",
         "summary": {"FAIL":n,"WARNING":n,"UNKNOWN":n,"PASS":n,"NA":n},
         "overall": "FAIL"|"WARNING"|"UNKNOWN"|"PASS",
-        "checks": [ {id,name,group,status,display,findings:[{status,object,message,hint}]} ],
+        "checks": [ {id,name,group,status,display,
+                     findings:[{status,object,message,hint,scene,scenes}]} ],
         "cache_disk_usage": {"enumerated":bool,"total_bytes":n|null,"items":[{object,system,bytes}]}
       }
+
+    Schema 2 (PHYS-04d) adds ``scan_scope`` and, per finding, ``scenes`` (every
+    scanned scene the finding was found in, scan order) and ``scene`` (that name
+    when exactly one, else null: shared by several scenes or file-wide). Schema 1
+    consumers must check ``schema``; everything schema 1 had is unchanged.
 
     ``cache_ok`` tells the report whether the caller's ``entries`` came from a
     SUCCESSFUL enumeration. When ``entries`` is ``None`` the report enumerates
@@ -286,12 +353,19 @@ def build_json_report(results, entries=None, cache_ok=None):
     else:
         overall = Status.PASS
 
+    scope = scan_scope()
+    scope_names = [s_["name"] for s_ in scope["scenes"]]
     checks = []
     for m in CHECKS:
         st = check_status(results, m)
-        findings = [{"status": r.status, "object": r.object_name,
-                     "message": r.message, "hint": r.hint}
-                    for r in results if r.check_id == m.id]
+        findings = []
+        for r in results:
+            if r.check_id != m.id:
+                continue
+            one, many = finding_scenes(r, scope_names)
+            findings.append({"status": r.status, "object": r.object_name,
+                             "message": r.message, "hint": r.hint,
+                             "scene": one, "scenes": many})
         checks.append({"id": m.id, "name": m.name, "group": m.group,
                        "status": st, "display": display_name(m, st),
                        "findings": findings})
@@ -301,7 +375,8 @@ def build_json_report(results, entries=None, cache_ok=None):
     else:
         ok = True if cache_ok is None else bool(cache_ok)
     data = {
-        "tool": "failsafe", "schema": 1,
+        "tool": "failsafe", "schema": REPORT_SCHEMA,
+        "scan_scope": scope,
         "blender": bpy.app.version_string,
         "file": bpy.data.filepath or None,
         "summary": summary,
@@ -357,6 +432,23 @@ def build_html_report(results, entries=None):
     out.append('<p class="note">“Couldn’t verify” means there was not enough '
                'evidence to confirm — it is <b>not</b> a confirmed problem. Each one '
                'says why and what to do.</p>')
+    by_scene = _by_scene(results)
+    if by_scene:
+        out.append('<h2>Findings by scene</h2>')
+        for sc, rs in by_scene:
+            n = {st: sum(1 for r in rs if r.status == st) for st in _NON_PASS}
+            out.append('<div class="check"><span class="title">Scene “%s”%s</span> '
+                       '&middot; %d Fail &middot; %d Warning &middot; %d Couldn’t verify'
+                       % (e(sc["name"]), " (open)" if sc["open"] else "",
+                          n[Status.FAIL], n[Status.WARNING], n[Status.UNKNOWN]))
+            if rs:
+                out.append('<ul class="findings">')
+                for r in rs:
+                    who = ('<span class="obj">%s</span> ' % e(r.object_name)
+                           if r.object_name else "")
+                    out.append('<li>#%d %s%s</li>' % (r.check_id, who, e(r.message)))
+                out.append('</ul>')
+            out.append('</div>')
 
     for group in GROUPS:
         out.append('<h2>%s</h2>' % e(group))

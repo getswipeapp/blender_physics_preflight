@@ -200,6 +200,103 @@ _UNSET = object()
 _REPORT_KEYS = frozenset({"tool", "schema", "blender", "file", "summary", "overall",
                           "checks", "cache_disk_usage"})
 _CHECK_KEYS = frozenset({"id", "name", "group", "status", "display", "findings"})
+# PHYS-04d: report schema 2 = schema 1 + a top-level ``scan_scope`` and per-finding
+# ``scene`` / ``scenes``. Each schema has its OWN closed key sets: a v1 report may not
+# carry a v2 key and a v2 report must carry every v2 key. Production emits
+# REPORT_SCHEMA; the certification run passes ``report_schema=REPORT_SCHEMA`` to
+# valid_cli_scan, so a report can't be downgraded to v1 to shed its scene attribution.
+REPORT_SCHEMA = 2
+_REPORT_KEYS_V2 = _REPORT_KEYS | {"scan_scope"}
+_FINDING_KEYS_V1 = frozenset({"status", "object", "message", "hint"})
+_FINDING_KEYS_V2 = _FINDING_KEYS_V1 | {"scene", "scenes"}
+_SCOPE_KEYS = frozenset({"scenes"})
+_SCOPE_SCENE_KEYS = frozenset({"name", "open", "role", "view_layers"})
+_SCOPE_ROLES = frozenset({"render", "set", "none"})
+
+
+def _report_schema(jd):
+    """1 or 2 when ``schema`` is that real int (never a bool), else None."""
+    v = jd.get("schema") if isinstance(jd, dict) else None
+    if isinstance(v, int) and not isinstance(v, bool) and v in (1, 2):
+        return v
+    return None
+
+
+def _scene_label(names):
+    """Mirror of engine.scene_label (the message prefix of a partial-scope finding)."""
+    if len(names) == 1:
+        return "Scene '%s': " % names[0]
+    return "Scenes %s: " % ", ".join("'%s'" % n for n in names)
+
+
+def _v2_problems(jd):
+    """PHYS-04d: every schema-2 rule beyond the key sets. ``scan_scope`` is a closed
+    {scenes:[{name,open,role,view_layers}]} with unique string names, exactly one
+    open scene listed first, a known role and string view layers. Each finding's
+    ``scenes`` is a non-empty, duplicate-free list of scope names in scan order;
+    ``scene`` is that name when there is exactly one, else null; a one-scene scope
+    attributes every finding to that scene; and in a multi-scene scope a finding
+    from only SOME scenes carries the matching "Scene(s) …: " message prefix."""
+    probs = []
+    sc = jd.get("scan_scope")
+    if not isinstance(sc, dict) or set(sc) != _SCOPE_KEYS:
+        return ["scan_scope is not a closed {scenes} object: %r" % (sc,)]
+    lst = sc.get("scenes")
+    if not isinstance(lst, list) or not lst:
+        return ["scan_scope.scenes is not a non-empty list"]
+    names = []
+    for i, e in enumerate(lst):
+        if not isinstance(e, dict) or set(e) != _SCOPE_SCENE_KEYS:
+            probs.append("scan_scope scene %d keys %r != %s" % (
+                i, sorted(e) if isinstance(e, dict) else e, sorted(_SCOPE_SCENE_KEYS)))
+            continue
+        if not isinstance(e["name"], str) or not e["name"]:
+            probs.append("scan_scope scene %d has a bad name %r" % (i, e["name"]))
+        if not isinstance(e["open"], bool):
+            probs.append("scan_scope scene %d 'open' is not a bool" % i)
+        if e["role"] not in _SCOPE_ROLES:
+            probs.append("scan_scope scene %d has an unknown role %r" % (i, e["role"]))
+        vls = e["view_layers"]
+        if not isinstance(vls, list) or not all(isinstance(v, str) for v in vls):
+            probs.append("scan_scope scene %d view_layers is not a list of strings" % i)
+        names.append(e["name"])
+    if probs:
+        return probs
+    if len(set(names)) != len(names):
+        probs.append("scan_scope has duplicate scene names %r" % names)
+    opens = [e["open"] for e in lst]
+    if opens.count(True) != 1 or not opens[0]:
+        probs.append("scan_scope must list exactly one open scene, first: %r" % opens)
+    pos = {n: i for i, n in enumerate(names)}
+    for c in (jd.get("checks") or []):
+        if not isinstance(c, dict) or not isinstance(c.get("findings"), list):
+            continue
+        for f in c["findings"]:
+            if not isinstance(f, dict) or set(f) != _FINDING_KEYS_V2:
+                probs.append("check %r finding keys %s != %s" % (
+                    c.get("id"), sorted(f) if isinstance(f, dict) else type(f).__name__,
+                    sorted(_FINDING_KEYS_V2)))
+                continue
+            sn, one = f.get("scenes"), f.get("scene")
+            cid = c.get("id")
+            if (not isinstance(sn, list) or not sn or not all(isinstance(x, str) for x in sn)
+                    or len(set(sn)) != len(sn) or any(x not in pos for x in sn)
+                    or [pos[x] for x in sn] != sorted(pos[x] for x in sn)):
+                probs.append("check %r finding has bad scenes %r (scope %r)" % (cid, sn, names))
+                continue
+            want = sn[0] if len(sn) == 1 else None
+            if one != want:
+                probs.append("check %r finding scene %r disagrees with scenes %r"
+                             % (cid, one, sn))
+            if len(names) == 1 and sn != names:
+                probs.append("check %r finding scenes %r != the one scanned scene"
+                             % (cid, sn))
+            msg = f.get("message")
+            if len(names) > 1 and len(sn) < len(names) and isinstance(msg, str) \
+                    and not msg.startswith(_scene_label(sn)):
+                probs.append("check %r finding attributed to %r lacks the matching "
+                             "scene prefix" % (cid, sn))
+    return probs
 _ENVELOPE_KEYS = frozenset({"invoked", "findings", "meta", "provenance", "cache",
                             "schema"})
 _PROVENANCE_KEYS = frozenset({"blender", "file"})
@@ -783,11 +880,21 @@ def valid_cli_report(returncode, text, expected_checks=None, min_executed=1,
     # the same discipline the finding key set (R43-1), the summary buckets (R40-1) and
     # the anchored cache block (R36-1/R43-3) already get. (Top-level "error" keeps its
     # R44-3 message above.)
-    _top_extra = sorted(k for k in jd if k not in _REPORT_KEYS and k != "error")
+    _ver = _report_schema(jd)
+    _keys = _REPORT_KEYS_V2 if _ver == 2 else _REPORT_KEYS
+    _top_extra = sorted(k for k in jd if k not in _keys and k != "error")
     if _top_extra:
         reasons.append("report carries top-level key(s) %s outside the production "
                        "schema %s; a schema-foreign key is rejected, never ignored "
-                       "(R51-1)" % (_top_extra, sorted(_REPORT_KEYS)))
+                       "(R51-1)" % (_top_extra, sorted(_keys)))
+    if _ver == 2:
+        if "scan_scope" not in jd:
+            reasons.append("schema-2 report lacks scan_scope (PHYS-04d)")
+        else:
+            _v2p = _v2_problems(jd)
+            if _v2p:
+                reasons.append("schema-2 scene attribution is invalid: %s (PHYS-04d)"
+                               % (_v2p[:6],))
     if isinstance(checks, list):
         _chk_extra = [(c.get("id"), sorted(k for k in c if k not in _CHECK_KEYS))
                       for c in checks if isinstance(c, dict)
@@ -1082,7 +1189,8 @@ def valid_cli_scan(returncode, text, invoked_ids, returned_findings, expected_id
                    provenance=_UNSET, expected_blender=None, expected_file=None,
                    require_provenance=False, require_cache_verified=False,
                    cache_evidence=_UNSET, evidence_schema=_UNSET,
-                   require_evidence_schema=False, evidence_envelope=_UNSET):
+                   require_evidence_schema=False, evidence_envelope=_UNSET,
+                   report_schema=_UNSET):
     """R24-1 / R25-1: certify a CLI scan from the SAME child's report AND that
     child's OWN recorded execution evidence — never from a second, independent
     scan.
@@ -1343,9 +1451,10 @@ def valid_cli_scan(returncode, text, invoked_ids, returned_findings, expected_id
                 if not isinstance(_f, dict):
                     _bad_shape.append((_cid, "finding is not an object: %r" % (_f,)))
                     continue
-                if set(_f) != {"status", "object", "message", "hint"}:
-                    _bad_shape.append((_cid, "finding keys %s != "
-                                       "{status,object,message,hint}" % sorted(_f)))
+                _fk = _FINDING_KEYS_V2 if _report_schema(jd) == 2 else _FINDING_KEYS_V1
+                if set(_f) != _fk:
+                    _bad_shape.append((_cid, "finding keys %s != %s"
+                                       % (sorted(_f), sorted(_fk))))
                     continue
                 if not (isinstance(_f.get("status"), str)
                         and _f.get("status") in _FINDING_SEVERITY):
@@ -1475,9 +1584,13 @@ def valid_cli_scan(returncode, text, invoked_ids, returned_findings, expected_id
             # the old ``schema != 1`` accepted JSON ``true``), and not "1" or 1.0.
             _schema = jd.get("schema")
             if not (isinstance(_schema, int) and not isinstance(_schema, bool)
-                    and _schema == 1):
-                reasons.append("report schema=%r is not the integer 1 (R27-1/R40-1)"
-                               % (_schema,))
+                    and _schema in (1, 2)):
+                reasons.append("report schema=%r is not the integer 1 or 2 "
+                               "(R27-1/R40-1/PHYS-04d)" % (_schema,))
+            elif report_schema is not _UNSET and _schema != report_schema:
+                reasons.append("report schema=%r but the certification run requires "
+                               "schema %r; a downgraded report would shed its scene "
+                               "attribution (PHYS-04d)" % (_schema, report_schema))
             # R28-1: in certification mode (``require_meta``) the canonical
             # metadata must be COMPLETE — a recorded {display,name,group} for every
             # registered id AND those fields present on every report check — so the

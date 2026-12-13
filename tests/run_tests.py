@@ -5723,9 +5723,9 @@ def _gate_selfcheck_tests_body():
                      lambda st: st["report"]["checks"][1].__setitem__("id", 2),
                      Mutation({P("report", "checks", I(1), "id"): 1}), "R27-1"), "rejected", "rejected"))
     res.append(("gate_check R27-1: an unexpected schema is REJECTED for R27-1",
-                _ctl(lambda st: st["report"].__setitem__("schema", 2),
+                _ctl(lambda st: st["report"].__setitem__("schema", 3),
                      lambda st: st["report"].__setitem__("schema", 1),
-                     Mutation({P("report", "schema"): 2}), "R27-1"), "rejected", "rejected"))
+                     Mutation({P("report", "schema"): 3}), "R27-1"), "rejected", "rejected"))
     res.append(("gate_check R27-1: an unexpected summary bucket is REJECTED (not the exact five)",
                 _ctl(lambda st: st["report"]["summary"].__setitem__("SNEAKY", 0),
                      lambda st: st["report"]["summary"].pop("SNEAKY", None),
@@ -7959,12 +7959,14 @@ def multi_scene_tests():
         (1, "FAIL"))
     # ---- 6: the certified JSON schema is unchanged (guard) ------------------
     keys_ok = (set(data) == {"tool", "schema", "blender", "file", "summary",
-                             "overall", "checks", "cache_disk_usage"}
+                             "overall", "checks", "cache_disk_usage", "scan_scope"}
+               and data["schema"] == 2
                and all(set(c) == {"id", "name", "group", "status", "display",
                                   "findings"} for c in data["checks"])
-               and all(set(f) == {"status", "object", "message", "hint"}
+               and all(set(f) == {"status", "object", "message", "hint", "scene",
+                                  "scenes"}
                        for c in data["checks"] for f in c["findings"]))
-    add("guard: JSON report keys stay the certified closed schema", keys_ok,
+    add("guard: JSON report keys are exactly the closed schema 2 (PHYS-04d)", keys_ok,
         keys_ok, True)
     # ---- 7: text report names the scan scope -------------------------------
     code_t, txt_t = cli.run(["--text"])
@@ -8972,6 +8974,261 @@ def cache08_nonascii_tests():
     return out
 
 
+def particle_render_tests():
+    """RPF-19 particles: viewport display vs render, proved with real Cycles renders
+    (tiny frames) on every CI job, then the #33 rule built on them."""
+    from failsafe import engine as eng
+    out = []
+
+    def add(label, ok, got, want):
+        out.append(("RPF-19 " + label, bool(ok), got, want))
+
+    def setup(emit=0.0, **ps_kw):
+        fixtures.reset()
+        sc = bpy.context.scene
+        sc.render.engine = "CYCLES"
+        try:
+            sc.cycles.samples = 1
+            sc.cycles.device = "CPU"
+        except Exception:
+            pass
+        sc.render.resolution_x = sc.render.resolution_y = 16
+        sc.render.resolution_percentage = 100
+        sc.view_settings.view_transform = "Standard"
+        sc.world = bpy.data.worlds.new("W")
+        sc.world.color = (0, 0, 0)
+        cam = bpy.data.objects.new("P19Cam", bpy.data.cameras.new("P19Cam"))
+        sc.collection.objects.link(cam)
+        cam.data.type = "ORTHO"; cam.data.ortho_scale = 2.2; cam.location = (0, 0, 5)
+        sc.camera = cam
+
+        def emis(name, strength):
+            m = bpy.data.materials.new(name)
+            m.use_nodes = True
+            nt = m.node_tree
+            nt.nodes.clear()
+            e = nt.nodes.new("ShaderNodeEmission"); e.inputs[1].default_value = strength
+            o_ = nt.nodes.new("ShaderNodeOutputMaterial"); nt.links.new(e.outputs[0], o_.inputs[0])
+            return m
+        bpy.ops.mesh.primitive_plane_add(size=2)
+        em = bpy.context.active_object; em.name = "Emitter"
+        em.data.materials.append(emis("EmM", emit))
+        bpy.ops.mesh.primitive_ico_sphere_add(radius=0.08, location=(0, 0, 0))
+        inst = bpy.context.active_object; inst.name = "Inst"; inst.hide_render = True
+        inst.data.materials.append(emis("InstM", 5.0))
+        mod = em.modifiers.new("P", "PARTICLE_SYSTEM")
+        ps = mod.particle_system.settings
+        ps.type = "HAIR"; ps.count = 60; ps.hair_length = 0.3
+        ps.render_type = "OBJECT"; ps.instance_object = inst; ps.particle_size = 1.0
+        for k, v in ps_kw.items():
+            if k == "show_emitter_render":
+                em.show_instancer_for_render = v
+            else:
+                setattr(ps, k, v)
+        return sc, em, mod
+
+    def mean_render(sc):
+        p = os.path.join(tempfile.mkdtemp(prefix="failsafe_p19_"), "r.png")
+        sc.render.filepath = p
+        bpy.ops.render.render(write_still=True)
+        flush_native_stdout()
+        img = bpy.data.images.load(p)
+        lum = list(img.pixels)[0::4]
+        bpy.data.images.remove(img)
+        return sum(lum) / len(lum)
+
+    base = mean_render(setup()[0])
+    none_r = mean_render(setup(render_type="NONE")[0])
+    hid = mean_render(setup(display_method="NONE")[0])
+    pct = mean_render(setup(display_percentage=10)[0])
+    ch_hi = mean_render(setup(child_type="SIMPLE", child_percent=1, rendered_child_count=12,
+                              child_radius=0.5)[0])
+    ch_lo = mean_render(setup(child_type="SIMPLE", child_percent=12, rendered_child_count=1,
+                              child_radius=0.5)[0])
+    em_on = mean_render(setup(emit=0.3, render_type="NONE")[0])
+    em_off = mean_render(setup(emit=0.3, render_type="NONE", show_emitter_render=False)[0])
+    add("ground truth: Render As None renders no particles", base > none_r + 0.05,
+        (round(base, 3), round(none_r, 3)), "base brighter")
+    add("ground truth: particles hidden in the viewport (Display As None) still render",
+        abs(hid - base) < 1e-4 and hid > none_r + 0.05, (round(hid, 4), round(base, 4)),
+        "equal, and visible")
+    add("ground truth: a 10% viewport display amount still renders 100%",
+        abs(pct - base) < 1e-4 and pct > none_r + 0.05, (round(pct, 4), round(base, 4)),
+        "equal, and visible")
+    add("ground truth: the render uses its own child count, not the viewport's",
+        ch_hi > ch_lo + 0.02, (round(ch_hi, 3), round(ch_lo, 3)), "render count wins")
+    add("ground truth: with Show Emitter off for render, the emitter doesn't render",
+        em_on > em_off + 0.1, (round(em_on, 3), round(em_off, 3)), "emitter gone")
+
+    def pwarn(**kw):
+        sc, em, mod = setup(**kw)
+        return [r for r in eng.run_all(bpy.context) if r.check_id == 33
+                and r.object_name == "Emitter" and r.status == Status.WARNING]
+    w = pwarn(render_type="NONE", display_method="PATH")
+    add("displayed in the viewport but Render As None -> warns",
+        any("won't render (Render As is None)" in r.message for r in w), [r.message[:50] for r in w], "WARNING")
+    w = pwarn(render_type="NONE")
+    add("Render As None with Display As Rendered (nothing shown either way) -> no warning",
+        not w, [r.message[:50] for r in w], [])
+    w = pwarn(display_method="NONE")
+    add("hidden in the viewport but WILL render -> warns",
+        any("WILL render" in r.message for r in w), [r.message[:50] for r in w], "WARNING")
+    w = pwarn(display_percentage=10)
+    add("a reduced viewport display amount is level of detail -> no warning",
+        not w, [r.message[:50] for r in w], [])
+    w = pwarn(child_type="SIMPLE", child_percent=10, rendered_child_count=100)
+    add("Blender's default child amounts (fewer in the viewport) -> no warning",
+        not w, [r.message[:50] for r in w], [])
+    w = pwarn(child_type="SIMPLE", child_percent=50, rendered_child_count=5)
+    add("FEWER children in the render than the viewport shows -> warns",
+        any("sparser" in r.message for r in w), [r.message[:50] for r in w], "WARNING")
+    w = pwarn(show_emitter_render=False)
+    add("the emitter shows in the viewport but not in the render -> warns",
+        any("emitter mesh" in r.message for r in w), [r.message[:50] for r in w], "WARNING")
+    sc, em, mod = setup(display_method="NONE")
+    mod.show_render = False
+    w = [r for r in eng.run_all(bpy.context) if r.check_id == 33 and r.object_name == "Emitter"
+         and r.status == Status.WARNING]
+    add("a particle modifier off for render is reported once, as a modifier (no particle "
+        "double report)", len(w) == 1 and "Modifier" in w[0].message,
+        [r.message[:40] for r in w], "1 modifier warning")
+    fixtures.reset()
+    return out
+
+
+def phys04d_tests():
+    """PHYS-04d: structured scene attribution. JSON schema 2 carries ``scan_scope``
+    and per-finding ``scene`` / ``scenes``; text and HTML group findings by scene;
+    the gate keeps schema 1 and 2 apart with closed key sets and checks every scene
+    field against the scope and the message prefix."""
+    import copy
+    import json
+    import bmesh
+    from failsafe import cli, report
+    sys.path.insert(0, HERE)
+    import gate_check as gc
+    out = []
+
+    def add(label, ok, got, want):
+        out.append(("PHYS-04d " + label, bool(ok), got, want))
+
+    def cloth(scene, name, scale=(1.0, 1.0, 1.0)):
+        me = bpy.data.meshes.new(name + "_m")
+        bm = bmesh.new(); bmesh.ops.create_grid(bm, x_segments=2, y_segments=2, size=1.0)
+        bm.to_mesh(me); bm.free()
+        o = bpy.data.objects.new(name, me)
+        o.scale = scale
+        o.modifiers.new("Cloth", "CLOTH")
+        scene.collection.objects.link(o)
+        return o
+
+    # single scene
+    fixtures.reset()
+    fixtures.build_17_fail()
+    one = json.loads(cli.run(["--json"])[1])
+    sname = bpy.context.scene.name
+    fs1 = [f for c in one["checks"] for f in c["findings"]]
+    add("single scene: schema 2, a one-scene scan_scope, every finding attributed to it",
+        one["schema"] == 2 and [s_["name"] for s_ in one["scan_scope"]["scenes"]] == [sname]
+        and one["scan_scope"]["scenes"][0]["open"] is True
+        and all(f["scene"] == sname and f["scenes"] == [sname] for f in fs1),
+        (one["schema"], one["scan_scope"]), "attributed")
+    # three scenes: open, a sim scene with a FAIL, and one sharing an object
+    fixtures.reset()
+    sa = bpy.context.scene
+    sb = bpy.data.scenes.new("SimB")
+    sc_ = bpy.data.scenes.new("SimC")
+    neg = cloth(sb, "OnlyB", (-1.0, 1.0, 1.0))
+    shared = cloth(sb, "Shared", (-1.0, 1.0, 1.0))
+    sc_.collection.objects.link(shared)
+    code, txt = cli.run(["--json"])
+    d = json.loads(txt)
+    names = [s_["name"] for s_ in d["scan_scope"]["scenes"]]
+    f8 = {f["object"]: f for c in d["checks"] if c["id"] == 8 for f in c["findings"]
+          if f["status"] in ("FAIL", "WARNING")}
+    add("scan_scope lists every scene, the open one first, with roles and view layers",
+        names[0] == sa.name and set(names) == {sa.name, "SimB", "SimC"}
+        and all(isinstance(s_["view_layers"], list) and s_["role"] in ("render", "set", "none")
+                for s_ in d["scan_scope"]["scenes"]), d["scan_scope"], "3 scenes")
+    add("a finding from one scene: scene = its name, scenes = [it]",
+        f8.get("OnlyB", {}).get("scene") == "SimB" and f8["OnlyB"]["scenes"] == ["SimB"],
+        f8.get("OnlyB"), "SimB")
+    add("a finding merged from two scenes: scene = null, scenes = both (scan order)",
+        f8.get("Shared", {}).get("scene") is None
+        and f8["Shared"]["scenes"] == [n for n in names if n in ("SimB", "SimC")],
+        f8.get("Shared"), "null, [SimB, SimC]")
+    allsc = [f for c in d["checks"] for f in c["findings"] if len(f["scenes"]) == len(names)]
+    add("a file-wide finding (every scene): scene = null, scenes = all, no prefix",
+        bool(allsc) and all(f["scene"] is None and not f["message"].startswith("Scene")
+                            for f in allsc), len(allsc), ">=1")
+    add("the honest multi-scene schema-2 report passes the gate's scene rules",
+        gc._v2_problems(d) == [], gc._v2_problems(d)[:3], [])
+    _, ttxt = cli.run(["--text"])
+    _, htxt = cli.run(["--html"])
+    add("text and HTML reports group findings by scene",
+        "Findings by scene" in ttxt and "Scene 'SimB'" in ttxt
+        and "Findings by scene" in htxt and "SimB" in htxt, ttxt.count("Scene '"), "grouped")
+
+    # gate: tamper classes on the scene fields, and the v1/v2 key sets
+    def v(doc):
+        return gc.valid_cli_report(1, json.dumps(doc), allowed_codes=(0, 1, 2))
+
+    def first(doc, obj):
+        for c in doc["checks"]:
+            for f in c["findings"]:
+                if f["object"] == obj and f["status"] in ("FAIL", "WARNING") \
+                        and c["id"] == 8:
+                    return f
+
+    base_ok = v(d).ok
+    t = []
+    m = copy.deepcopy(d); first(m, "OnlyB")["scenes"] = ["SimC"]; first(m, "OnlyB")["scene"] = "SimC"
+    t.append(("a finding moved to another scene (prefix no longer matches)", m))
+    m = copy.deepcopy(d); first(m, "OnlyB")["scene"] = None
+    t.append(("scene disagreeing with scenes", m))
+    m = copy.deepcopy(d); first(m, "OnlyB")["scenes"] = ["Ghost"]; first(m, "OnlyB")["scene"] = "Ghost"
+    t.append(("a scene outside the scan scope", m))
+    m = copy.deepcopy(d); first(m, "Shared")["scenes"] = list(reversed(first(m, "Shared")["scenes"]))
+    t.append(("scenes out of scan order", m))
+    m = copy.deepcopy(d); m["scan_scope"]["scenes"].pop()
+    t.append(("a scene dropped from scan_scope", m))
+    m = copy.deepcopy(d); m["scan_scope"]["scenes"][0]["open"] = False
+    t.append(("no open scene", m))
+    m = copy.deepcopy(d); m["scan_scope"]["scenes"][0]["certified"] = True
+    t.append(("a schema-foreign scope key", m))
+    m = copy.deepcopy(d); del m["scan_scope"]
+    t.append(("schema 2 without scan_scope", m))
+    m = copy.deepcopy(d)
+    for c in m["checks"]:
+        for f in c["findings"]:
+            f.pop("scenes")
+    t.append(("schema-2 findings missing 'scenes'", m))
+    m = copy.deepcopy(d); m["schema"] = 1
+    t.append(("schema 1 carrying schema-2 keys", m))
+    m = copy.deepcopy(d); f_ = first(m, "OnlyB"); f_["message"] = f_["message"].split(": ", 1)[1]
+    t.append(("a scene prefix stripped from a one-scene finding", m))
+    rejected = [(lbl, not v(doc).ok) for lbl, doc in t]
+    add("the gate accepts the honest report and rejects every scene tamper class",
+        base_ok and all(r for _l, r in rejected), (base_ok, [l for l, r in rejected if not r]),
+        "all rejected")
+    # schema 1 stays valid on its own closed keys (consumers / old fixtures)
+    v1 = copy.deepcopy(one)
+    v1["schema"] = 1
+    del v1["scan_scope"]
+    for c in v1["checks"]:
+        for f in c["findings"]:
+            del f["scene"]; del f["scenes"]
+    add("a pure schema-1 report is still valid on schema 1's own closed key set",
+        v(v1).ok, v(v1).reasons[:2], "accepted")
+    add("…but certification pins schema 2: report_schema=REPORT_SCHEMA rejects a "
+        "downgraded report", gc.REPORT_SCHEMA == 2 and report.REPORT_SCHEMA == 2
+        and "report_schema=gate_check.REPORT_SCHEMA" in open(os.path.join(
+            os.path.dirname(HERE), "certification", "ci", "win_acceptance.py"),
+            encoding="utf-8").read(), (gc.REPORT_SCHEMA, report.REPORT_SCHEMA), 2)
+    fixtures.reset()
+    return out
+
+
 def followup_tripwire_tests():
     """Tripwires for the OPEN PHYS-04 follow-ups (inventory §3 PHYS-04a..d). Each one
     asserts the gap STILL EXISTS. When a follow-up is fixed its tripwire fails on
@@ -9020,13 +9277,7 @@ def followup_tripwire_tests():
                             "win_acceptance.py"), encoding="utf-8").read()
     out.append(("TRIPWIRE PHYS-04c open: acceptance has no multi-scene CLI certification",
                 "scenes.new(" not in acc, "scenes.new(" in acc, False))
-    # PHYS-04d: JSON findings carry no structured scene field.
-    fixtures.reset()
-    fixtures.build_17_fail()
-    data = json.loads(cli.run(["--json"])[1])
-    fk = {k for c in data["checks"] for f in c["findings"] for k in f}
-    out.append(("TRIPWIRE PHYS-04d open: JSON findings have no structured 'scene' field",
-                "scene" not in fk and bool(fk), sorted(fk), "no 'scene'"))
+    # PHYS-04d is CLOSED (rev 22): its tripwire is replaced by phys04d_tests.
     return out
 
 
@@ -9785,7 +10036,9 @@ EXPECTED_GROUP_COUNTS = {
     "inv_findings_tests": 8,
     "manifest_tests": 23,
     "cache08_nonascii_tests": 4,
-    "followup_tripwire_tests": 5,
+    "particle_render_tests": 13,
+    "phys04d_tests": 10,
+    "followup_tripwire_tests": 4,
     "render_readiness_tests": 26,
     "render_basics_tests": 23,
     "output_physics_render_tests": 19,
@@ -9912,6 +10165,8 @@ def main():
         ("inv_findings_tests", inv_findings_tests),
         ("manifest_tests", manifest_tests),
         ("cache08_nonascii_tests", cache08_nonascii_tests),
+        ("particle_render_tests", particle_render_tests),
+        ("phys04d_tests", phys04d_tests),
         ("followup_tripwire_tests", followup_tripwire_tests),
         ("render_readiness_tests", render_readiness_tests),
         ("render_basics_tests", render_basics_tests),
