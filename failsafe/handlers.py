@@ -94,12 +94,14 @@ def render_check_results(scene, ctx):
     for r in primary:
         r.scene = scene.name
     per_scene = [(scene.name, primary)]
+    evald = engine.evaluate_non_open(deps[1:])
     for other in deps[1:]:
         vl = next((v for v in other.view_layers if getattr(v, "use", True)),
                   other.view_layers[0] if len(other.view_layers) else None)
         octx = engine.ScanContext(bpy.context, scene=other, view_layer=vl)
         octx.role = roles.get(other.name)
-        rs = engine.run_scene_checks(octx, is_open=False)
+        rs = engine.run_scene_checks(octx, is_open=False,
+                                     evaluated=evald.get(other.name, ({}, {})))
         for r in rs:
             r.scene = other.name
         per_scene.append((other.name, rs))

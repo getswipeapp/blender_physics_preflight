@@ -413,11 +413,38 @@ CHECK_INTERNAL_ERROR_MSG = ("This check could not run (internal error). "
 # instead of a PASS computed from stored values. Exact values are PHYS-04a.
 TRANSFORM_DEPENDENT_CHECKS = frozenset({1, 2, 3, 8, 9, 10, 11, 16})
 
-STALE_TRANSFORM_MSG = ("This object's transform is animated, driven or constrained "
-                       "in a scene that isn't open, so its current value can't be "
-                       "read without changing your file.")
+STALE_TRANSFORM_MSG = ("This object's transform couldn't be evaluated in a scene "
+                       "that isn't open")
 STALE_TRANSFORM_HINT = ("Open this scene and scan again to check this object's "
                         "transform.")
+
+
+def stale_message(reason=None):
+    """The guard's finding text; ``reason`` says why the isolated evaluation
+    (PHYS-04a) could not supply the value."""
+    return STALE_TRANSFORM_MSG + (": %s." % reason if reason else ".")
+
+
+def evaluate_non_open(scenes):
+    """PHYS-04a: exact transforms for the possibly-stale physics objects (and their
+    parents) of ``scenes`` (scenes that are NOT open), via one isolated Blender
+    run. Returns ``{scene_name: (values, unknown)}``; empty when nothing needs it."""
+    from . import scene_eval
+    req = {}
+    for sc in scenes:
+        objs = []
+        for o in _stale_transform_objects(sc):
+            p, n = o, 0
+            while p is not None and n < 32:
+                objs.append(p)
+                p, n = p.parent, n + 1
+        if objs:
+            req[sc.name] = objs
+    if not req:
+        return {}
+    res = scene_eval.evaluate(req)
+    return {name: (res.values.get(name, {}), res.unknown.get(name, {}))
+            for name in req}
 
 
 def _is_rigid(o):
@@ -458,23 +485,44 @@ def _safe(pred, o):
         return True
 
 
-def run_scene_checks(ctx, is_open=True):
+def run_scene_checks(ctx, is_open=True, evaluated=None):
     """Run every registered check on ONE ScanContext (one scene). ``is_open`` False
     marks a scene that is not the one open in Blender (see
-    TRANSFORM_DEPENDENT_CHECKS)."""
+    TRANSFORM_DEPENDENT_CHECKS). ``evaluated`` is ``(values, unknown)`` from
+    ``evaluate_non_open`` for this scene: transform-dependent checks then read the
+    exactly evaluated transforms, and only objects left in ``unknown`` keep the
+    "Couldn't verify" guard. Without it (evaluation not attempted) every
+    possibly-stale object keeps the guard."""
     import traceback
     results = []
     stale = None
+    reasons = {}
+    original_scene = ctx.scene
+    eval_scene = None
+    if not is_open and evaluated is not None and evaluated[0]:
+        from . import scene_eval
+        eval_scene = scene_eval.EvaluatedScene(original_scene, evaluated[0])
     for meta in CHECKS:
         mk = _mk(meta)
+        swap = (eval_scene is not None and meta.id in TRANSFORM_DEPENDENT_CHECKS)
         try:
+            if swap:
+                ctx.scene = eval_scene
             out = meta.func(ctx, mk)
         except Exception:
             tb = traceback.format_exc()[-400:]
             out = [mk(Status.UNKNOWN, CHECK_INTERNAL_ERROR_MSG, hint=tb)]
+        finally:
+            ctx.scene = original_scene
         if not is_open and meta.id in TRANSFORM_DEPENDENT_CHECKS:
             if stale is None:
-                stale = _stale_transform_objects(ctx.scene)
+                stale = _stale_transform_objects(original_scene)
+                if evaluated is not None:
+                    unknown = evaluated[1]
+                    stale = [o for o in stale if o.name in unknown]
+                    reasons = dict(unknown)
+                else:
+                    reasons = {}
             pred = _GUARD_SCOPE.get(meta.id)
             hit = [o.name for o in stale if pred is None or _safe(pred, o)]
             if hit:
@@ -485,7 +533,7 @@ def run_scene_checks(ctx, is_open=True):
                 out = [r for r in out
                        if not (r.status == Status.PASS and r.object_name is None)]
                 for name in hit:
-                    out.append(mk(Status.UNKNOWN, STALE_TRANSFORM_MSG,
+                    out.append(mk(Status.UNKNOWN, stale_message(reasons.get(name)),
                                   object_name=name, hint=STALE_TRANSFORM_HINT))
         if out:
             results.extend(out)
@@ -549,6 +597,7 @@ def run_all(context, hash_verify=None, scenes=None):
         return run_scene_checks(ScanContext(context, hash_verify=hash_verify))
     targets = scan_targets(context, scenes)
     roles = render_roles(context.scene)
+    evald = evaluate_non_open([t.scene for t in targets if not t.active])
     per_scene = []
     for t in targets:
         if t.active:
@@ -557,7 +606,8 @@ def run_all(context, hash_verify=None, scenes=None):
             ctx = ScanContext(context, hash_verify=hash_verify, scene=t.scene,
                               view_layer=t.view_layer)
         ctx.role = roles.get(t.scene.name)
-        rs = run_scene_checks(ctx, is_open=t.active)
+        rs = run_scene_checks(ctx, is_open=t.active,
+                              evaluated=None if t.active else evald.get(t.scene.name, ({}, {})))
         for r in rs:
             r.scene = t.scene.name
         per_scene.append((t.scene.name, rs))

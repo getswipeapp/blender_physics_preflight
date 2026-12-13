@@ -8161,13 +8161,15 @@ def multi_scene_tests():
 
 
 def stale_transform_tests():
-    """PHYS-04a interim guard: in a scene that is NOT open, Blender does not write
-    animated / driven / constrained transforms back to the stored objects, so a
-    transform-dependent check computed from stored values could PASS a file whose
-    animation makes it fail. Those checks must say "Couldn't verify" for such
-    objects. The first regression is a FALSE PASS on the ddfc1d7 engine."""
+    """PHYS-04a: in a scene that is NOT open, Blender doesn't write animated /
+    driven / constrained / NLA transforms back to the stored objects. Failsafe
+    evaluates them EXACTLY in an isolated Blender on a temp snapshot of the session
+    (failsafe/scene_eval.py). On ddfc1d7 the first case was a FALSE PASS; on c69cce3
+    it was a "Couldn't verify" guard. Only Python-expression drivers (never run, by
+    policy) and a failed isolated run keep the guard (GUARD-01 / GUARD-02)."""
     import bmesh
-    from failsafe import engine as eng, util
+    import glob
+    from failsafe import engine as eng, util, scene_eval
     out = []
 
     def add(label, ok, got, want):
@@ -8183,71 +8185,131 @@ def stale_transform_tests():
         scene.collection.objects.link(o)
         return o
 
-    def stale_unknowns(res, cid, name):
+    def on(res, cid, name, statuses):
         return [r for r in res if r.check_id == cid and r.object_name == name
-                and r.status == Status.UNKNOWN and eng.STALE_TRANSFORM_MSG in r.message]
+                and r.status in statuses]
 
-    # 1-2: keyframed negative scale in a non-open scene (stored value is 1,1,1)
+    def guarded(res, name):
+        return [r for r in res if r.object_name == name and r.status == Status.UNKNOWN
+                and eng.STALE_TRANSFORM_MSG in r.message]
+
+    BAD = (Status.FAIL, Status.WARNING)
+
+    # 1-3: keyframed negative scale, stored value (1,1,1)
     fixtures.reset()
     sb = bpy.data.scenes.new("Sim")
-    o = cloth(sb, "AnimCloth", (-1.0, 1.0, 1.0))
+    o = cloth(sb, "AnimNeg", (-1.0, 1.0, 1.0))
     o.keyframe_insert("scale", frame=1); o.keyframe_insert("scale", frame=10)
     o.scale = (1.0, 1.0, 1.0)
     res = eng.run_all(bpy.context)
-    st8 = worst_for_check(res, 8)
-    add("keyframed negative scale in a non-open scene is NOT a PASS on #8",
-        st8 != Status.PASS and stale_unknowns(res, 8, "AnimCloth"), st8, "UNKNOWN")
-    add("…and #1 (scale applied) reports Couldn't verify for it",
-        bool(stale_unknowns(res, 1, "AnimCloth")) and worst_for_check(res, 1) != Status.PASS,
-        worst_for_check(res, 1), "UNKNOWN")
-    # 3: a genuine FAIL on another object in that scene still stands
+    add("keyframed negative scale in a non-open scene is an exact #8 FAIL (was a false "
+        "PASS on ddfc1d7)", on(res, 8, "AnimNeg", (Status.FAIL,)) and not guarded(res, "AnimNeg"),
+        worst_for_check(res, 8), Status.FAIL)
+    add("…#1 reads the evaluated (-1,1,1) scale", any("-1" in r.message for r in
+        on(res, 1, "AnimNeg", BAD)), [r.message[:40] for r in on(res, 1, "AnimNeg", BAD)], "-1")
+    add("…and the stored value is left untouched (read-only)", tuple(o.scale) == (1.0, 1.0, 1.0),
+        tuple(o.scale), (1.0, 1.0, 1.0))
+    # 4: stored NEGATIVE, animated POSITIVE -> no false FAIL
+    fixtures.reset()
+    sb = bpy.data.scenes.new("Sim")
+    o = cloth(sb, "AnimPos")
+    o.keyframe_insert("scale", frame=1); o.scale = (-1.0, 1.0, 1.0)
+    res = eng.run_all(bpy.context)
+    add("stored -1 but animated to +1: no false #8 FAIL from the stored value",
+        not on(res, 8, "AnimPos", BAD) and worst_for_check(res, 8) == Status.PASS,
+        worst_for_check(res, 8), Status.PASS)
+    # 5-8: other transform sources evaluated exactly
+    fixtures.reset()
+    sb = bpy.data.scenes.new("Sim")
+    d = cloth(sb, "SimpleDrv")
+    fc = d.driver_add("scale", 0); fc.driver.expression = "-1.0"
+    par = bpy.data.objects.new("AnimParent", None); sb.collection.objects.link(par)
+    par.scale = (-1.0, 1.0, 1.0); par.keyframe_insert("scale", frame=1); par.scale = (1.0, 1.0, 1.0)
+    ch = cloth(sb, "Child"); ch.parent = par
+    n = cloth(sb, "NlaNeg")
+    n.scale = (-1.0, 1.0, 1.0); n.keyframe_insert("scale", frame=1); n.scale = (1.0, 1.0, 1.0)
+    act = n.animation_data.action
+    n.animation_data.nla_tracks.new().strips.new("s", 1, act)
+    n.animation_data.action = None
+    neg_src = bpy.data.objects.new("NegSrc", None); sb.collection.objects.link(neg_src)
+    neg_src.scale = (-1.0, 1.0, 1.0)
+    cs = cloth(sb, "ConstrScale")
+    con = cs.constraints.new("CHILD_OF"); con.target = neg_src   # mirrored world matrix
+    con.inverse_matrix.identity()
+    res = eng.run_all(bpy.context)
+    for name, label in (("SimpleDrv", "a simple-expression driver"),
+                        ("Child", "an animated parent"),
+                        ("NlaNeg", "an NLA strip"),
+                        ("ConstrScale", "a constraint")):
+        det_fail = on(res, 8, name, (Status.FAIL,))
+        add("%s is evaluated exactly (negative world scale -> #8 FAIL)" % label,
+            det_fail and not guarded(res, name),
+            [(r.status, r.message[:30]) for r in res if r.object_name == name and r.check_id == 8],
+            Status.FAIL)
+    # 9: Python-expression driver -> GUARD-01 (never run), with the reason
+    fixtures.reset()
+    sb = bpy.data.scenes.new("Sim")
+    p = cloth(sb, "PyDrv")
+    fc = p.driver_add("scale", 0); fc.driver.expression = "__import__('math').floor(-1.0)"
+    res = eng.run_all(bpy.context)
+    g = guarded(res, "PyDrv")
+    add("GUARD-01: a Python-expression driver is never run -> Couldn't verify, with the "
+        "reason", g and all(scene_eval.R_PY_DRIVER in r.message for r in g)
+        and worst_for_check(res, 8) != Status.PASS, [r.message[-60:] for r in g[:1]],
+        "UNKNOWN (python driver)")
+    # 10: the guard never removes a real FAIL on another object
     neg = cloth(sb, "StaticNeg", (-1.0, 1.0, 1.0))
     res = eng.run_all(bpy.context)
-    keep = [r for r in res if r.check_id == 8 and r.object_name == "StaticNeg"
-            and r.status in (Status.FAIL, Status.WARNING)]
     add("the guard never removes a real FAIL/WARNING on another object",
-        bool(keep) and worst_for_check(res, 8) in (Status.FAIL, Status.WARNING),
-        worst_for_check(res, 8), "FAIL/WARNING kept")
-    # 4: a non-animated object in a non-open scene is not guarded (no noise)
+        bool(on(res, 8, "StaticNeg", BAD)), worst_for_check(res, 8), "FAIL/WARNING kept")
+    # 11: guard is scoped per check (python-driven cloth leaves rigid/fluid checks)
+    noisy = sorted({r.check_id for r in res if r.status == Status.UNKNOWN
+                    and eng.STALE_TRANSFORM_MSG in r.message} & {2, 3, 10, 11, 16})
+    add("the guard is scoped: a python-driven cloth leaves rigid-body/fluid checks alone",
+        noisy == [], noisy, [])
+    # 12: nothing animated -> no isolated run at all
     fixtures.reset()
     sb = bpy.data.scenes.new("Sim")
     cloth(sb, "StillCloth")
-    res = eng.run_all(bpy.context)
-    add("guard: an un-animated object in a non-open scene still gets a real PASS",
-        not stale_unknowns(res, 8, "StillCloth") and worst_for_check(res, 8) == Status.PASS,
-        worst_for_check(res, 8), Status.PASS)
-    # 5: an animated object in the OPEN scene is read normally (values are flushed)
+    calls = []
+    real = scene_eval.evaluate
+    scene_eval.evaluate = lambda *a, **k: (calls.append(1), real(*a, **k))[1]
+    try:
+        res = eng.run_all(bpy.context)
+    finally:
+        scene_eval.evaluate = real
+    add("no animated transform in other scenes -> no isolated Blender is started",
+        calls == [] and worst_for_check(res, 8) == Status.PASS, (len(calls), worst_for_check(res, 8)),
+        (0, Status.PASS))
+    # 13: an animated object in the OPEN scene is read normally
     fixtures.reset()
     o = cloth(bpy.context.scene, "OpenAnim", (-1.0, 1.0, 1.0))
     o.keyframe_insert("scale", frame=1)
     bpy.context.scene.frame_set(1)
     res = eng.run_all(bpy.context)
-    add("guard: an animated object in the OPEN scene is evaluated, not guarded",
-        not stale_unknowns(res, 8, "OpenAnim") and worst_for_check(res, 8) in
-        (Status.FAIL, Status.WARNING), worst_for_check(res, 8), "FAIL/WARNING")
-    # 6-9: what counts as "may be stale"
+    add("an animated object in the OPEN scene is evaluated by Blender itself",
+        on(res, 8, "OpenAnim", BAD) and not guarded(res, "OpenAnim"),
+        worst_for_check(res, 8), "FAIL/WARNING")
+    # 14-17: what counts as "may be stale"
     fixtures.reset()
     sc = bpy.context.scene
-    a = cloth(sc, "Drv")
-    fc = a.driver_add("scale", 0); fc.driver.expression = "1.0"
+    a = cloth(sc, "Drv"); a.driver_add("scale", 0).driver.expression = "1.0"
     add("a transform driver marks the transform as possibly stale",
         util.transform_may_be_stale(a), util.transform_may_be_stale(a), True)
-    par = bpy.data.objects.new("AnimParent", None); sc.collection.objects.link(par)
+    par = bpy.data.objects.new("AP", None); sc.collection.objects.link(par)
     par.keyframe_insert("location", frame=1)
-    ch = cloth(sc, "Child"); ch.parent = par
+    c2 = cloth(sc, "C2"); c2.parent = par
     add("an animated parent marks the child as possibly stale",
-        util.transform_may_be_stale(ch), util.transform_may_be_stale(ch), True)
-    n = cloth(sc, "NlaOnly")
-    n.keyframe_insert("location", frame=1)
+        util.transform_may_be_stale(c2), util.transform_may_be_stale(c2), True)
+    n = cloth(sc, "NlaOnly"); n.keyframe_insert("location", frame=1)
     act = n.animation_data.action
-    tr = n.animation_data.nla_tracks.new(); tr.strips.new("s", 1, act)
-    n.animation_data.action = None
+    n.animation_data.nla_tracks.new().strips.new("s", 1, act); n.animation_data.action = None
     add("an NLA strip marks the transform as possibly stale",
         util.transform_may_be_stale(n), util.transform_may_be_stale(n), True)
     plain = cloth(sc, "Plain")
-    add("guard: a plain object is not marked stale",
+    add("a plain object is not marked stale",
         not util.transform_may_be_stale(plain), util.transform_may_be_stale(plain), False)
-    # 10: the render-time check applies the same guard to a background-set scene
+    # 18: render-time check of a background-set scene evaluates exactly
     from failsafe import handlers
     fixtures.reset()
     sa = bpy.context.scene
@@ -8256,16 +8318,69 @@ def stale_transform_tests():
     o.keyframe_insert("scale", frame=1); o.scale = (1.0, 1.0, 1.0)
     sa.background_set = sb
     info = handlers.run_render_check(sa)
-    add("render check: an animated transform in the background set is unverified, "
-        "not clean", info["unknown"] >= 1 and info["banner"] != "Last render check: all clear",
-        (info["unknown"], info["banner"]), ">=1 unknown")
-    # 11: scoped — an animated CLOTH does not make rigid-body/fluid-only checks unverified
+    add("render check: an animated negative scale in the background set is an exact FAIL",
+        info["fail"] >= 1 and any("BGAnim" in l for l in info["fail_lines"]),
+        (info["fail"], info["fail_lines"][:1]), ">=1 naming BGAnim")
+    # 19: unsaved in-memory edits are what gets evaluated (not the file on disk)
+    tmpd = tempfile.mkdtemp(prefix="failsafe_p4a_")
+    fixtures.reset()
+    sb = bpy.data.scenes.new("Sim")
+    o = cloth(sb, "Edited")
+    o.keyframe_insert("scale", frame=1)
+    path = os.path.join(tmpd, "edited.blend")
+    bpy.ops.wm.save_as_mainfile(filepath=path)
+    o.scale = (-1.0, 1.0, 1.0); o.keyframe_insert("scale", frame=1); o.scale = (1.0, 1.0, 1.0)
     res = eng.run_all(bpy.context)
-    noisy = sorted({r.check_id for r in res
-                    if r.status == Status.UNKNOWN and eng.STALE_TRANSFORM_MSG in r.message}
-                   & {2, 3, 10, 11, 16})
-    add("guard is scoped: an animated cloth leaves rigid-body/fluid checks alone",
-        noisy == [], noisy, [])
+    add("UNSAVED animation edits are evaluated (the snapshot is the session, not the disk)",
+        bool(on(res, 8, "Edited", (Status.FAIL,))), worst_for_check(res, 8), Status.FAIL)
+    # 20: read-only: session, blend folder and temp folder are left as they were
+    before = (bpy.data.is_dirty, bpy.data.filepath, bpy.context.scene.name,
+              sorted(s_.name for s_ in bpy.data.scenes), sorted(x.name for x in bpy.data.objects),
+              tuple(o.scale), sorted(os.listdir(tmpd)))
+    tmp_before = set(glob.glob(os.path.join(tempfile.gettempdir(), "failsafe_eval_*")))
+    eng.run_all(bpy.context)
+    after = (bpy.data.is_dirty, bpy.data.filepath, bpy.context.scene.name,
+             sorted(s_.name for s_ in bpy.data.scenes), sorted(x.name for x in bpy.data.objects),
+             tuple(o.scale), sorted(os.listdir(tmpd)))
+    tmp_after = set(glob.glob(os.path.join(tempfile.gettempdir(), "failsafe_eval_*")))
+    add("read-only: session state, the .blend's folder and stored values are unchanged, "
+        "and the temp snapshot is deleted", before == after and tmp_after <= tmp_before,
+        (after == before, sorted(tmp_after - tmp_before)), (True, []))
+    # 21: other add-ons' save handlers don't fire for the snapshot, and stay registered
+    fired = []
+
+    def _h(*_a):
+        fired.append(1)
+    bpy.app.handlers.save_pre.append(_h)
+    try:
+        eng.run_all(bpy.context)
+        kept = _h in bpy.app.handlers.save_pre
+    finally:
+        if _h in bpy.app.handlers.save_pre:
+            bpy.app.handlers.save_pre.remove(_h)
+    add("the snapshot never fires other add-ons' save handlers, and restores them",
+        fired == [] and kept, (len(fired), kept), (0, True))
+    # 22: GUARD-02 — a failed isolated run falls back to the guard (never a guess)
+    r = scene_eval.evaluate({"Sim": [o]}, runner=lambda argv, t: (_ for _ in ()).throw(OSError("boom")))
+    add("GUARD-02: a failed isolated evaluation leaves the object unverified (never a guess)",
+        r.unknown.get("Sim", {}).get("Edited") == scene_eval.R_FAILED and not r.values,
+        r.unknown, "R_FAILED")
+    real = scene_eval.evaluate
+    scene_eval.evaluate = lambda req, **k: real(req, runner=lambda argv, t: "no markers")
+    try:
+        res = eng.run_all(bpy.context)
+    finally:
+        scene_eval.evaluate = real
+    add("…end to end: the scan reports Couldn't verify for it, not PASS",
+        guarded(res, "Edited") and worst_for_check(res, 8) != Status.PASS,
+        worst_for_check(res, 8), Status.UNKNOWN)
+    # 23: the child's result is parsed strictly (ASCII-only JSON object)
+    ok_p = (scene_eval._parse("x%s{\"a\":1}%s" % (scene_eval._START, scene_eval._END)) == {"a": 1}
+            and scene_eval._parse("%s[1]%s" % (scene_eval._START, scene_eval._END)) is None
+            and scene_eval._parse("%s{\"a\":\"é\"}%s" % (scene_eval._START, scene_eval._END)) is None
+            and scene_eval._parse("no markers") is None)
+    add("the isolated result is accepted only as an ASCII JSON object between markers",
+        ok_p, ok_p, True)
     return out
 
 
@@ -8278,12 +8393,27 @@ def followup_tripwire_tests():
     import json
     from failsafe import batch, cli, engine as eng
     out = []
-    # PHYS-04a: exact values for animated transforms in non-open scenes are not
-    # computed yet (the interim guard reports Couldn't verify instead).
-    out.append(("TRIPWIRE PHYS-04a open: non-open-scene transforms use the "
-                "Couldn't-verify guard, not evaluated values",
-                bool(eng.TRANSFORM_DEPENDENT_CHECKS) and hasattr(eng, "STALE_TRANSFORM_MSG"),
-                sorted(eng.TRANSFORM_DEPENDENT_CHECKS), "guard present"))
+    # PHYS-04a is implemented (exact isolated evaluation). Two TEMPORARY UNKNOWN
+    # guards remain, tracked separately (inventory "Temporary UNKNOWN guards"):
+    # GUARD-01: Python-expression drivers are never run (auto-run stays OFF in the
+    # isolated Blender — this tripwire is also a security regression: it fails if
+    # the child is ever launched with auto-exec enabled).
+    from failsafe import scene_eval as _se
+    captured = []
+    _se.evaluate({"S": [type("O", (), {"name": "x"})()]},
+                 runner=lambda argv, t: captured.append(list(argv)) or "")
+    argv0 = captured[0] if captured else []
+    out.append(("TRIPWIRE GUARD-01 open: Python-expression drivers stay Couldn't verify; "
+                "the isolated Blender runs with --factory-startup and auto-exec OFF",
+                bool(argv0) and "--factory-startup" in argv0
+                and not ({"-y", "--enable-autoexec"} & set(argv0))
+                and bool(getattr(_se, "R_PY_DRIVER", "")),
+                [a for a in argv0 if a.startswith("-")][:4], "no -y"))
+    # GUARD-02: a failed isolated run (no Blender binary, snapshot/save refused,
+    # timeout) falls back to Couldn't verify for the affected objects.
+    out.append(("TRIPWIRE GUARD-02 open: a failed isolated evaluation falls back to "
+                "Couldn't verify", getattr(_se, "R_FAILED", "") != "",
+                getattr(_se, "R_FAILED", None), "fallback present"))
     # PHYS-04b: the isolated batch worker's cache inventory covers the open scene only.
     argv = batch.build_child_argv("x.blend", "blender")
     expr = argv[argv.index("--python-expr") + 1] if "--python-expr" in argv else " ".join(argv)
@@ -8603,10 +8733,10 @@ EXPECTED_GROUP_COUNTS = {
     "gate_selfcheck_tests": 343,
     "couldnt_verify_tests": 7,
     "multi_scene_tests": 25,
-    "stale_transform_tests": 11,
-    "followup_tripwire_tests": 4,
+    "stale_transform_tests": 24,
+    "followup_tripwire_tests": 5,
     "render_readiness_tests": 26,
-}  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 1164
+}  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 1178
 
 
 def main():
