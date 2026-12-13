@@ -8387,7 +8387,7 @@ def stale_transform_tests():
 
 
 def guard01_trusted_tests():
-    """GUARD-01 (owner decision 2026-12-13: a PERMANENT security restriction —
+    """GUARD-01 (a security restriction; permanence awaits the owner's decision —
     Failsafe never runs a file's embedded scripts). Investigated: an already
     evaluated, trusted Python-driver result CAN be reused without running anything,
     when the user's own session computed it for the open scene at the same frame, the
@@ -9345,11 +9345,11 @@ def followup_tripwire_tests():
     _se.evaluate({"S": [type("O", (), {"name": "x"})()]},
                  runner=lambda argv, t: captured.append(list(argv)) or "")
     argv0 = captured[0] if captured else []
-    # GUARD-01 is a PERMANENT security restriction (owner decision 2026-12-13): this
+    # GUARD-01 is a security restriction (permanence awaits the owner's decision): this
     # stays as a policy regression. The child never opens the snapshot (opening runs
     # Blender's "secure" driver evaluator); it appends it and switches every Python
     # driver off, so no embedded expression is ever executed.
-    out.append(("POLICY GUARD-01 (permanent): Failsafe never runs a file's scripts; the "
+    out.append(("POLICY GUARD-01: Failsafe never runs a file's scripts; the "
                 "isolated Blender runs with --factory-startup, auto-exec OFF, appends the "
                 "snapshot instead of opening it, and switches every Python driver off",
                 bool(argv0) and "--factory-startup" in argv0

@@ -36,9 +36,15 @@ All tests below ran on Blender 5.2.3 (macOS) unless noted.
 4. The transform-dependent checks (1, 2, 3, 8, 9, 10, 11, 16) read the evaluated transforms through a read-only `EvaluatedObject` view. Everything else (modifiers, rigid body, evaluated geometry) is the original's.
 5. The temp folder is deleted in all cases; a regression proves it.
 
-## GUARD-01: owner decision and the trusted-result investigation (rev 20)
+## GUARD-01: the security restriction and the trusted-result investigation (rev 20)
 
-Owner decision (2026-12-13): "GUARD-01 is an intentional security restriction.
+> **Record correction (rev 23).** The direction quoted below was a ChatGPT reviewer
+> recommendation relayed into the builder session. It is **not** an explicit owner
+> decision by Keith, although revs 20–22 recorded it as one. GUARD-01 is implemented
+> and fails closed; whether it is permanent policy awaits Keith's decision, and
+> PHYS-04a counts PARTIAL until then. The same applies to the GUARD-02 wording below.
+
+Relayed reviewer recommendation (2026-12-13): "GUARD-01 is an intentional security restriction.
 Failsafe must never independently execute embedded, untrusted Python scripts.
 Investigate whether already-evaluated trusted driver results can be consumed safely
 without executing additional scripts. Otherwise report UNKNOWN with a clear
@@ -113,8 +119,8 @@ The object stays "Couldn't verify", never PASS, and the finding says why:
 
 ## What remains, tracked separately
 
-- **GUARD-01: SETTLED as a permanent security restriction** (owner decision). See above.
-- **GUARD-02: kept as a fail-closed safeguard** (owner). Reliability work is tracked separately as GUARD-02R in inventory §3a. Candidates: say why a run failed in the finding, scale the timeout to the snapshot size, retry once on a transient failure.
+- **GUARD-01: implemented as a security restriction; owner approval pending** (rev 23 correction: revs 20–22 called it an owner decision in error). See above.
+- **GUARD-02: kept as a fail-closed safeguard** (relayed reviewer recommendation; owner confirmation pending). Reliability work is tracked separately as GUARD-02R in inventory §3a. Candidates: say why a run failed in the finding, scale the timeout to the snapshot size, retry once on a transient failure.
 
 ## Evidence (rev 19)
 

@@ -42,7 +42,7 @@ TIMEOUT = 120
 R_PY_DRIVER = ("its transform depends on a Python-expression driver or constraint "
                "chain, and Failsafe never runs a file's own scripts")
 R_FAILED = "the isolated evaluation could not run"
-# GUARD-01 (owner decision 2026-12-13: a permanent security restriction). Failsafe
+# GUARD-01 (a security restriction; permanence awaits the owner's decision). Failsafe
 # never runs a file's scripts, but it may REUSE a Python driver's result that the
 # user's own session already computed, when that result provably applies to the
 # other scene. Each reason below says why it could not be reused.
