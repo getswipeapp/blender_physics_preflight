@@ -87,6 +87,7 @@ def render_check_results(scene, ctx):
     Layers node pulls from — because a broken sim there breaks this render too.
     A render that reads only its own scene is checked exactly as before."""
     deps = engine.render_dependency_scenes(scene)
+    roles = engine.render_roles(scene)
     primary = engine.run_scene_checks(ctx)
     if len(deps) <= 1:
         return primary
@@ -97,7 +98,8 @@ def render_check_results(scene, ctx):
         vl = next((v for v in other.view_layers if getattr(v, "use", True)),
                   other.view_layers[0] if len(other.view_layers) else None)
         octx = engine.ScanContext(bpy.context, scene=other, view_layer=vl)
-        rs = engine.run_scene_checks(octx)
+        octx.role = roles.get(other.name)
+        rs = engine.run_scene_checks(octx, is_open=False)
         for r in rs:
             r.scene = other.name
         per_scene.append((other.name, rs))

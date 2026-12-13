@@ -1687,7 +1687,7 @@ def batch_adversarial_tests():
 
     # Partial failure: one good file + one bad file.
     mixed = tempfile.mkdtemp(prefix="failsafe_mixedbatch_")
-    bpy.ops.wm.read_factory_settings(use_empty=True)   # clean, sim-free scene
+    fixtures.reset()   # clean, sim-free, render-ready scene
     good = os.path.join(mixed, "good.blend")
     bpy.ops.wm.save_as_mainfile(filepath=good)
     with open(os.path.join(mixed, "bad.blend"), "wb") as fh:
@@ -4939,7 +4939,30 @@ def couldnt_verify_tests():
     return out
 
 
+# The gate self-tests below exercise the gate's LOGIC against a synthetic
+# 27-check registry (ids 1..27, with "28" as a deliberately out-of-registry key).
+# That fixture is independent of how many checks the product ships, so the group
+# pins the gate's declared complete-report count to it while it runs and restores
+# the real declaration afterwards; real reports are judged against
+# gate_check.REGISTERED_CHECKS (32). A regression below proves the restore.
+_SELFTEST_REGISTRY = 27
+
+
 def gate_selfcheck_tests():
+    import gate_check as gc
+    real = gc.REGISTERED_CHECKS
+    gc.REGISTERED_CHECKS = _SELFTEST_REGISTRY
+    try:
+        res = _gate_selfcheck_tests_body()
+    finally:
+        gc.REGISTERED_CHECKS = real
+    res.append(("gate_check: the declared complete-report count is restored to the "
+                "product's 32 after the 27-check self-test fixture",
+                gc.REGISTERED_CHECKS == 32 and real == 32, gc.REGISTERED_CHECKS, 32))
+    return res
+
+
+def _gate_selfcheck_tests_body():
     """R17 (owner directive point 4): prove the certification gate FAILS CLOSED.
 
     A crashed, incomplete, short, inconsistent, or failing suite — or one where
@@ -8137,6 +8160,422 @@ def multi_scene_tests():
     return out
 
 
+def stale_transform_tests():
+    """PHYS-04a interim guard: in a scene that is NOT open, Blender does not write
+    animated / driven / constrained transforms back to the stored objects, so a
+    transform-dependent check computed from stored values could PASS a file whose
+    animation makes it fail. Those checks must say "Couldn't verify" for such
+    objects. The first regression is a FALSE PASS on the ddfc1d7 engine."""
+    import bmesh
+    from failsafe import engine as eng, util
+    out = []
+
+    def add(label, ok, got, want):
+        out.append(("PHYS-04a " + label, bool(ok), got, want))
+
+    def cloth(scene, name, scale=(1.0, 1.0, 1.0)):
+        me = bpy.data.meshes.new(name + "_m")
+        bm = bmesh.new(); bmesh.ops.create_grid(bm, x_segments=2, y_segments=2, size=1.0)
+        bm.to_mesh(me); bm.free()
+        o = bpy.data.objects.new(name, me)
+        o.scale = scale
+        o.modifiers.new("Cloth", "CLOTH")
+        scene.collection.objects.link(o)
+        return o
+
+    def stale_unknowns(res, cid, name):
+        return [r for r in res if r.check_id == cid and r.object_name == name
+                and r.status == Status.UNKNOWN and eng.STALE_TRANSFORM_MSG in r.message]
+
+    # 1-2: keyframed negative scale in a non-open scene (stored value is 1,1,1)
+    fixtures.reset()
+    sb = bpy.data.scenes.new("Sim")
+    o = cloth(sb, "AnimCloth", (-1.0, 1.0, 1.0))
+    o.keyframe_insert("scale", frame=1); o.keyframe_insert("scale", frame=10)
+    o.scale = (1.0, 1.0, 1.0)
+    res = eng.run_all(bpy.context)
+    st8 = worst_for_check(res, 8)
+    add("keyframed negative scale in a non-open scene is NOT a PASS on #8",
+        st8 != Status.PASS and stale_unknowns(res, 8, "AnimCloth"), st8, "UNKNOWN")
+    add("…and #1 (scale applied) reports Couldn't verify for it",
+        bool(stale_unknowns(res, 1, "AnimCloth")) and worst_for_check(res, 1) != Status.PASS,
+        worst_for_check(res, 1), "UNKNOWN")
+    # 3: a genuine FAIL on another object in that scene still stands
+    neg = cloth(sb, "StaticNeg", (-1.0, 1.0, 1.0))
+    res = eng.run_all(bpy.context)
+    keep = [r for r in res if r.check_id == 8 and r.object_name == "StaticNeg"
+            and r.status in (Status.FAIL, Status.WARNING)]
+    add("the guard never removes a real FAIL/WARNING on another object",
+        bool(keep) and worst_for_check(res, 8) in (Status.FAIL, Status.WARNING),
+        worst_for_check(res, 8), "FAIL/WARNING kept")
+    # 4: a non-animated object in a non-open scene is not guarded (no noise)
+    fixtures.reset()
+    sb = bpy.data.scenes.new("Sim")
+    cloth(sb, "StillCloth")
+    res = eng.run_all(bpy.context)
+    add("guard: an un-animated object in a non-open scene still gets a real PASS",
+        not stale_unknowns(res, 8, "StillCloth") and worst_for_check(res, 8) == Status.PASS,
+        worst_for_check(res, 8), Status.PASS)
+    # 5: an animated object in the OPEN scene is read normally (values are flushed)
+    fixtures.reset()
+    o = cloth(bpy.context.scene, "OpenAnim", (-1.0, 1.0, 1.0))
+    o.keyframe_insert("scale", frame=1)
+    bpy.context.scene.frame_set(1)
+    res = eng.run_all(bpy.context)
+    add("guard: an animated object in the OPEN scene is evaluated, not guarded",
+        not stale_unknowns(res, 8, "OpenAnim") and worst_for_check(res, 8) in
+        (Status.FAIL, Status.WARNING), worst_for_check(res, 8), "FAIL/WARNING")
+    # 6-9: what counts as "may be stale"
+    fixtures.reset()
+    sc = bpy.context.scene
+    a = cloth(sc, "Drv")
+    fc = a.driver_add("scale", 0); fc.driver.expression = "1.0"
+    add("a transform driver marks the transform as possibly stale",
+        util.transform_may_be_stale(a), util.transform_may_be_stale(a), True)
+    par = bpy.data.objects.new("AnimParent", None); sc.collection.objects.link(par)
+    par.keyframe_insert("location", frame=1)
+    ch = cloth(sc, "Child"); ch.parent = par
+    add("an animated parent marks the child as possibly stale",
+        util.transform_may_be_stale(ch), util.transform_may_be_stale(ch), True)
+    n = cloth(sc, "NlaOnly")
+    n.keyframe_insert("location", frame=1)
+    act = n.animation_data.action
+    tr = n.animation_data.nla_tracks.new(); tr.strips.new("s", 1, act)
+    n.animation_data.action = None
+    add("an NLA strip marks the transform as possibly stale",
+        util.transform_may_be_stale(n), util.transform_may_be_stale(n), True)
+    plain = cloth(sc, "Plain")
+    add("guard: a plain object is not marked stale",
+        not util.transform_may_be_stale(plain), util.transform_may_be_stale(plain), False)
+    # 10: the render-time check applies the same guard to a background-set scene
+    from failsafe import handlers
+    fixtures.reset()
+    sa = bpy.context.scene
+    sb = bpy.data.scenes.new("BG")
+    o = cloth(sb, "BGAnim", (-1.0, 1.0, 1.0))
+    o.keyframe_insert("scale", frame=1); o.scale = (1.0, 1.0, 1.0)
+    sa.background_set = sb
+    info = handlers.run_render_check(sa)
+    add("render check: an animated transform in the background set is unverified, "
+        "not clean", info["unknown"] >= 1 and info["banner"] != "Last render check: all clear",
+        (info["unknown"], info["banner"]), ">=1 unknown")
+    # 11: scoped — an animated CLOTH does not make rigid-body/fluid-only checks unverified
+    res = eng.run_all(bpy.context)
+    noisy = sorted({r.check_id for r in res
+                    if r.status == Status.UNKNOWN and eng.STALE_TRANSFORM_MSG in r.message}
+                   & {2, 3, 10, 11, 16})
+    add("guard is scoped: an animated cloth leaves rigid-body/fluid checks alone",
+        noisy == [], noisy, [])
+    return out
+
+
+def followup_tripwire_tests():
+    """Tripwires for the OPEN PHYS-04 follow-ups (inventory §3 PHYS-04a..d). Each one
+    asserts the gap STILL EXISTS. When a follow-up is fixed its tripwire fails on
+    purpose, forcing the fix to update the inventory row and replace the tripwire
+    with the follow-up's real regressions, so an open gap can never go silent and a
+    closed one can never stay listed as open."""
+    import json
+    from failsafe import batch, cli, engine as eng
+    out = []
+    # PHYS-04a: exact values for animated transforms in non-open scenes are not
+    # computed yet (the interim guard reports Couldn't verify instead).
+    out.append(("TRIPWIRE PHYS-04a open: non-open-scene transforms use the "
+                "Couldn't-verify guard, not evaluated values",
+                bool(eng.TRANSFORM_DEPENDENT_CHECKS) and hasattr(eng, "STALE_TRANSFORM_MSG"),
+                sorted(eng.TRANSFORM_DEPENDENT_CHECKS), "guard present"))
+    # PHYS-04b: the isolated batch worker's cache inventory covers the open scene only.
+    argv = batch.build_child_argv("x.blend", "blender")
+    expr = argv[argv.index("--python-expr") + 1] if "--python-expr" in argv else " ".join(argv)
+    out.append(("TRIPWIRE PHYS-04b open: batch worker cache_disk_usage enumerates the "
+                "open scene only", "_ci.enumerate_caches(bpy.context.scene)" in expr,
+                "enumerate_caches(bpy.context.scene)" in expr, True))
+    # PHYS-04c: the acceptance recorder is not scene-aware (no multi-scene fixture).
+    acc = open(os.path.join(os.path.dirname(HERE), "certification", "ci",
+                            "win_acceptance.py"), encoding="utf-8").read()
+    out.append(("TRIPWIRE PHYS-04c open: acceptance has no multi-scene CLI certification",
+                "scenes.new(" not in acc, "scenes.new(" in acc, False))
+    # PHYS-04d: JSON findings carry no structured scene field.
+    fixtures.reset()
+    fixtures.build_17_fail()
+    data = json.loads(cli.run(["--json"])[1])
+    fk = {k for c in data["checks"] for f in c["findings"] for k in f}
+    out.append(("TRIPWIRE PHYS-04d open: JSON findings have no structured 'scene' field",
+                "scene" not in fk and bool(fk), sorted(fk), "no 'scene'"))
+    return out
+
+
+def render_readiness_tests():
+    """RPF table stakes, checks #28-#32. Every rule is checked against a REAL render
+    where it can be (tiny Cycles CPU frame): a check may FAIL only what actually
+    breaks the render, and must not flag what renders fine."""
+    import json
+    import shutil
+    from failsafe import engine as eng
+    out = []
+
+    def add(label, ok, got, want):
+        out.append(("RPF " + label, bool(ok), got, want))
+
+    def st(cid, results=None):
+        return worst_for_check(results if results is not None else eng.run_all(bpy.context), cid)
+
+    def tiny(scene):
+        scene.render.engine = "CYCLES"
+        try:
+            scene.cycles.samples = 1
+            scene.cycles.device = "CPU"
+        except Exception:
+            pass
+        scene.render.resolution_x = scene.render.resolution_y = 4
+        scene.render.resolution_percentage = 100
+        scene.frame_start = scene.frame_end = 1
+
+    def real_render(scene):
+        """Ground truth: (ok, message). Renders one 4x4 frame and writes it."""
+        tiny(scene)
+        try:
+            r = bpy.ops.render.render(write_still=True, scene=scene.name)
+            return ("FINISHED" in r), str(r)
+        except Exception as exc:
+            return False, str(exc).splitlines()[0][:80]
+
+    def png(path):
+        img = bpy.data.images.new("tmp_px", 2, 2)
+        img.filepath_raw = path
+        img.file_format = "PNG"
+        img.save()
+        bpy.data.images.remove(img)
+
+    tmp = tempfile.mkdtemp(prefix="failsafe_rpf_")
+
+    # ---------------- #28 external files --------------------------------------
+    fixtures.reset()
+    good = os.path.join(tmp, "tex_ok.png"); png(good)
+    im = bpy.data.images.load(good); im.use_fake_user = False
+    mat = bpy.data.materials.new("M"); mat.use_nodes = True
+    tn = mat.node_tree.nodes.new("ShaderNodeTexImage"); tn.image = im
+    add("#28 an image that is on disk passes", st(28) == Status.PASS, st(28), Status.PASS)
+    os.remove(good)
+    res = eng.run_all(bpy.context)
+    f28 = [r for r in res if r.check_id == 28 and r.status == Status.FAIL]
+    add("#28 a used image missing on disk is a FAIL naming it",
+        f28 and "tex_ok.png" in f28[0].message, [r.message[:60] for r in f28], "FAIL")
+    # packed: still fine when the file is gone
+    fixtures.reset()
+    p2 = os.path.join(tmp, "tex_pack.png"); png(p2)
+    im = bpy.data.images.load(p2); im.pack()
+    mat = bpy.data.materials.new("M2"); mat.use_nodes = True
+    mat.node_tree.nodes.new("ShaderNodeTexImage").image = im
+    os.remove(p2)
+    add("#28 guard: a PACKED image whose file is gone is not flagged",
+        st(28) != Status.FAIL, st(28), "not FAIL")
+    # fake-user-only image is not part of the render
+    fixtures.reset()
+    im = bpy.data.images.new("FakeOnly", 2, 2); im.source = "FILE"
+    im.filepath = os.path.join(tmp, "nope.png"); im.use_fake_user = True
+    add("#28 guard: a missing image kept only by a fake user is not flagged",
+        st(28) != Status.FAIL, st(28), "not FAIL")
+    # UDIM: one tile missing
+    fixtures.reset()
+    udir = os.path.join(tmp, "udim"); os.makedirs(udir)
+    for t in (1001, 1002):
+        png(os.path.join(udir, "col.%d.png" % t))
+    im = bpy.data.images.load(os.path.join(udir, "col.1001.png"))
+    im.source = "TILED"
+    im.filepath = os.path.join(udir, "col.<UDIM>.png")
+    if not any(t.number == 1002 for t in im.tiles):
+        im.tiles.new(tile_number=1002)
+    mat = bpy.data.materials.new("M3"); mat.use_nodes = True
+    mat.node_tree.nodes.new("ShaderNodeTexImage").image = im
+    ok_all = st(28)
+    os.remove(os.path.join(udir, "col.1002.png"))
+    res = eng.run_all(bpy.context)
+    f28 = [r.message for r in res if r.check_id == 28 and r.status == Status.FAIL]
+    add("#28 every UDIM tile is checked: tile 1002 missing is a FAIL naming the tile",
+        ok_all == Status.PASS and any("tile 1002" in m for m in f28), (ok_all, f28[:1]),
+        "PASS then FAIL 'tile 1002'")
+    # relative path in an unsaved file
+    fixtures.reset()
+    im = bpy.data.images.new("Rel", 2, 2); im.source = "FILE"; im.filepath = "//tex/rel.png"
+    mat = bpy.data.materials.new("M4"); mat.use_nodes = True
+    mat.node_tree.nodes.new("ShaderNodeTexImage").image = im
+    add("#28 a relative path in an UNSAVED file is Couldn't verify, not PASS",
+        st(28) == Status.UNKNOWN, st(28), Status.UNKNOWN)
+    # missing sound
+    fixtures.reset()
+    snd = bpy.data.sounds.load(os.path.join(tmp, "missing.wav"), check_existing=False)
+    sc = bpy.context.scene
+    try:
+        seq = sc.sequence_editor_create()
+        strips = getattr(seq, "strips", None) or seq.sequences
+        strips.new_sound("snd", os.path.join(tmp, "missing2.wav"), 1, 1)
+    except Exception:
+        snd.use_fake_user = False
+        sc["_fs_snd_user"] = snd     # an ID property makes it a real user
+    res = eng.run_all(bpy.context)
+    add("#28 a used sound missing on disk is a FAIL",
+        st(28, res) == Status.FAIL, [r.message[:50] for r in res if r.check_id == 28][:2], "FAIL")
+
+    # ---------------- #29 camera (ground truth: a real render) ---------------
+    fixtures.reset()
+    sc = bpy.context.scene
+    sc.camera = None
+    ok, msg = real_render(sc)
+    add("#29 ground truth: a scene with a camera OBJECT but no scene camera can't render",
+        not ok and "camera" in msg.lower(), msg, "render error: no camera")
+    add("#29 …and Failsafe FAILs it", st(29) == Status.FAIL, st(29), Status.FAIL)
+    fixtures.reset()
+    sc = bpy.context.scene
+    sc.camera.hide_render = True
+    ok, msg = real_render(sc)
+    add("#29 guard: a camera hidden from render still renders, and is not flagged",
+        ok and st(29) == Status.PASS, (ok, msg, st(29)), (True, Status.PASS))
+    fixtures.reset()
+    sc = bpy.context.scene
+    cam = sc.camera
+    sc.camera = None
+    mk_ = sc.timeline_markers.new("shot1", frame=1); mk_.camera = cam
+    ok, msg = real_render(sc)
+    add("#29 a timeline marker bound to a camera renders and counts as the camera",
+        ok and st(29) == Status.PASS, (ok, msg, st(29)), (True, Status.PASS))
+    # a non-rendered (sim) scene needs no camera; a compositor source does
+    fixtures.reset()
+    sa = bpy.context.scene
+    bpy.data.scenes.new("SimOnly")
+    res = eng.run_all(bpy.context)
+    add("#29 guard: a sim-only scene without a camera is not flagged",
+        not [r for r in res if r.check_id == 29 and r.status == Status.FAIL],
+        worst_for_check(res, 29), Status.PASS)
+    src = bpy.data.scenes.new("CompSrc")
+    try:
+        if hasattr(sa, "compositing_node_group"):
+            tree = bpy.data.node_groups.new("Comp", "CompositorNodeTree")
+            sa.compositing_node_group = tree
+        else:
+            sa.use_nodes = True
+            tree = sa.node_tree
+        tree.nodes.new("CompositorNodeRLayers").scene = src
+        res = eng.run_all(bpy.context)
+        f = [r for r in res if r.check_id == 29 and r.status == Status.FAIL]
+        got = [r.message[:40] for r in f]
+        ok = bool(f) and all(r.message.startswith("Scene 'CompSrc': ") for r in f)
+    except Exception as exc:
+        ok, got = False, "error: %s" % exc
+    add("#29 a compositor SOURCE scene without a camera is a FAIL attributed to it",
+        ok, got, "FAIL in CompSrc")
+    # background set needs no camera of its own
+    fixtures.reset()
+    sa = bpy.context.scene
+    bg = bpy.data.scenes.new("BGSet"); sa.background_set = bg
+    res = eng.run_all(bpy.context)
+    add("#29 guard: a background-set scene needs no camera of its own",
+        not [r for r in res if r.check_id == 29 and r.status == Status.FAIL],
+        worst_for_check(res, 29), Status.PASS)
+    roles = eng.render_roles(sa)
+    add("render roles: open scene renders, background set is a set",
+        roles.get(sa.name) == eng.ROLE_RENDER and roles.get("BGSet") == eng.ROLE_SET,
+        roles, "render/set")
+
+    # ---------------- #30 output location (ground truth) ----------------------
+    fixtures.reset()
+    sc = bpy.context.scene
+    deep = os.path.join(tmp, "out_new", "a", "b")
+    sc.render.filepath = os.path.join(deep, "f_")
+    pre = st(30)
+    ok, msg = real_render(sc)
+    add("#30 a missing output folder is NOT a problem: Failsafe passes it and Blender "
+        "creates it", pre == Status.PASS and ok and os.path.isdir(deep),
+        (pre, ok, os.path.isdir(deep)), (Status.PASS, True, True))
+    fixtures.reset()
+    sc = bpy.context.scene
+    blocker = os.path.join(tmp, "iam_a_file"); open(blocker, "w").write("x")
+    sc.render.filepath = os.path.join(blocker, "sub", "f_")
+    pre = st(30)
+    ok, msg = real_render(sc)
+    add("#30 output under a FILE: Failsafe FAILs it and a real render can't save",
+        pre == Status.FAIL and not ok, (pre, ok, msg), (Status.FAIL, False))
+    fixtures.reset()
+    sc = bpy.context.scene
+    if os.name == "nt":
+        import string
+        used = {d[0].upper() for d in os.popen("wmic logicaldisk get name").read().split() if d[1:2] == ":"}
+        free = next((L for L in reversed(string.ascii_uppercase) if L not in used and not os.path.exists(L + ":\\")), "Q")
+        sc.render.filepath = free + ":\\renders\\f_"
+        add("#30 an unusable output location (missing drive on Windows / read-only "
+            "folder on POSIX) is a FAIL", st(30) == Status.FAIL, st(30), Status.FAIL)
+    else:
+        ro = os.path.join(tmp, "readonly"); os.makedirs(ro); os.chmod(ro, 0o555)
+        sc.render.filepath = os.path.join(ro, "f_")
+        try:
+            pre = st(30)
+            ok, msg = real_render(sc)
+        finally:
+            os.chmod(ro, 0o755)
+        add("#30 an unusable output location (missing drive on Windows / read-only "
+            "folder on POSIX) is a FAIL", pre == Status.FAIL and (not ok or os.geteuid() == 0),
+            (pre, ok), (Status.FAIL, False))
+    fixtures.reset()
+    sc = bpy.context.scene
+    sc.render.filepath = "//renders/f_"
+    add("#30 a relative output path in an UNSAVED file is Couldn't verify",
+        st(30) == Status.UNKNOWN, st(30), Status.UNKNOWN)
+
+    # ---------------- #31 existing frames -------------------------------------
+    fixtures.reset()
+    sc = bpy.context.scene
+    sc.frame_start, sc.frame_end = 1, 3
+    add("#31 an empty output location passes", st(31) == Status.PASS, st(31), Status.PASS)
+    p1 = sc.render.frame_path(frame=2)
+    os.makedirs(os.path.dirname(p1), exist_ok=True)
+    open(p1, "wb").write(b"old")
+    sc.render.use_overwrite = True
+    res = eng.run_all(bpy.context)
+    w = [r.message for r in res if r.check_id == 31 and r.status == Status.WARNING]
+    add("#31 an existing frame with Overwrite ON warns it will be OVERWRITTEN",
+        w and "OVERWRITTEN" in w[0] and "1 of 3" in w[0], w[:1], "WARNING OVERWRITTEN 1 of 3")
+    sc.render.use_overwrite = False
+    res = eng.run_all(bpy.context)
+    w = [r.message for r in res if r.check_id == 31 and r.status == Status.WARNING]
+    add("#31 an existing frame with Overwrite OFF warns it will be SKIPPED (mixed render)",
+        w and "SKIPPED" in w[0], w[:1], "WARNING SKIPPED")
+
+    # ---------------- #32 linked libraries ------------------------------------
+    fixtures.reset()
+    add("#32 guard: a file with no linked libraries reports nothing",
+        st(32) is None, st(32), None)
+    libdir = os.path.join(tmp, "lib"); os.makedirs(libdir)
+    lib_path = os.path.join(libdir, "assets.blend")
+    fixtures.reset()
+    me = bpy.data.meshes.new("LibMesh")
+    lo = bpy.data.objects.new("LibObj", me); bpy.context.scene.collection.objects.link(lo)
+    bpy.ops.wm.save_as_mainfile(filepath=lib_path)
+    fixtures.reset()
+    with bpy.data.libraries.load(lib_path, link=True) as (src_, dst_):
+        dst_.objects = ["LibObj"]
+    for o in dst_.objects:
+        if o is not None:
+            bpy.context.scene.collection.objects.link(o)
+    main = os.path.join(tmp, "main_linking.blend")
+    bpy.ops.wm.save_as_mainfile(filepath=main)
+    add("#32 a linked library that exists passes", st(32) == Status.PASS, st(32), Status.PASS)
+    shutil.move(lib_path, lib_path + ".moved")
+    bpy.ops.wm.open_mainfile(filepath=main)
+    res = eng.run_all(bpy.context)
+    f = [r.message for r in res if r.check_id == 32 and r.status == Status.FAIL]
+    add("#32 a linked library that's gone is a FAIL naming it",
+        f and "assets.blend" in f[0], f[:1], "FAIL assets.blend")
+    shutil.move(lib_path + ".moved", lib_path)
+
+    # ---------------- registry / docs -----------------------------------------
+    from failsafe import help_text
+    ids = [m.id for m in eng.CHECKS if m.group == eng.GROUP_RENDER]
+    add("the Render Readiness group is #28-#32, each with a 'why' line",
+        ids == [28, 29, 30, 31, 32] and all(i in help_text.HELP for i in ids), ids,
+        [28, 29, 30, 31, 32])
+    return out
+
+
 EXPECTED_GROUP_COUNTS = {
     "verdict_unit_tests": 24,
     "gn_unit_tests": 45,
@@ -8161,10 +8600,13 @@ EXPECTED_GROUP_COUNTS = {
     "hash_edge2_tests": 30,
     "hash_fluid_tests": 93,
     "hash_gn_tests": 75,
-    "gate_selfcheck_tests": 342,
+    "gate_selfcheck_tests": 343,
     "couldnt_verify_tests": 7,
     "multi_scene_tests": 25,
-}  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 1122
+    "stale_transform_tests": 11,
+    "followup_tripwire_tests": 4,
+    "render_readiness_tests": 26,
+}  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 1164
 
 
 def main():
@@ -8264,6 +8706,9 @@ def main():
         ("gate_selfcheck_tests", gate_selfcheck_tests),
         ("couldnt_verify_tests", couldnt_verify_tests),
         ("multi_scene_tests", multi_scene_tests),
+        ("stale_transform_tests", stale_transform_tests),
+        ("followup_tripwire_tests", followup_tripwire_tests),
+        ("render_readiness_tests", render_readiness_tests),
     ]
     unit_results = []
     group_counts = {}

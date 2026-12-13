@@ -13,7 +13,7 @@ import bpy
 import bpy.utils.previews
 from bpy.types import Panel
 
-from .engine import (CHECKS, Status, GROUP_SETUP, GROUP_CACHE, display_name,
+from .engine import (CHECKS, Status, GROUP_SETUP, GROUP_CACHE, GROUPS, display_name,
                      label)
 from .help_text import HELP
 
@@ -251,7 +251,7 @@ class FAILSAFE_PT_panel(Panel):
         collapsed = set(wm.failsafe_collapsed.split()) if wm.failsafe_collapsed else set()
         show_passed = wm.failsafe_show_passed
         explain = wm.failsafe_explain
-        for group in (GROUP_SETUP, GROUP_CACHE):
+        for group in GROUPS:
             self._draw_group(context, layout, items, group, show_passed,
                              collapsed, active_filter, explain)
 
@@ -271,7 +271,8 @@ class FAILSAFE_PT_panel(Panel):
                     active_filter="", explain=False):
         box = layout.box()
         box.label(text=group,
-                  icon="PHYSICS" if group == GROUP_SETUP else "FILE_CACHE")
+                  icon={GROUP_SETUP: "PHYSICS", GROUP_CACHE: "FILE_CACHE"}.get(
+                      group, "RENDER_STILL"))
         drew_any = False
         for m in [m for m in CHECKS if m.group == group]:
             worst = _worst_for_check(items, m.id)

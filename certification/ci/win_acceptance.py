@@ -140,8 +140,8 @@ results = []  # (name, ok, detail)
 # byte total — the binding the planted-.bphys component smoke could not exercise -> 90.
 # R43 adds: ELEVEN checks — (R43-1) a report that drops a finding's "hint" key, and one
 # that replaces a finding dict with a raw array, each REJECTED for R43-1 (finding-shape
-# gate, independent of evidence); (R43-2) an EXTRA findings-evidence key "28" and an
-# extra meta key "28" each REJECTED for R43-2 (exact registry key set); (R43-3) a
+# gate, independent of evidence); (R43-2) an EXTRA findings-evidence key past the registry and an
+# extra meta key past the registry each REJECTED for R43-2 (exact registry key set); (R43-3) a
 # successful enumeration carrying a FALSY error key (null/false/0/""/[]) — five values —
 # each REJECTED for R43-3; (R43-4) the schema=true+blender double-defect FLAGGED through
 # the REAL controlled helper (clean single passes, double-defect fails reversion); and
@@ -254,7 +254,7 @@ def main():
         _finish()
         return
     check("extension imports (installed+enabled)", installed, os.path.dirname(pkg.__file__))
-    check("27 checks registered", len(eng.CHECKS) == 27, len(eng.CHECKS))
+    check("32 checks registered", len(eng.CHECKS) == 32, len(eng.CHECKS))
     check("Save Baseline operator registered", hasattr(bpy.types, "FAILSAFE_OT_save_baseline"))
     check("Export JSON operator registered", hasattr(bpy.types, "FAILSAFE_OT_export_json"))
     check('label(UNKNOWN) == "Couldn\'t verify"',
@@ -267,6 +267,13 @@ def main():
     d = tempfile.mkdtemp(prefix="failsafe_win_")
     for o in list(bpy.data.objects):
         bpy.data.objects.remove(o, do_unlink=True)
+    # Render-ready baseline (checks #28-#32): a scene camera and an output folder
+    # of its own, so this physics fixture is judged on physics, not on a missing
+    # camera.
+    _cam = bpy.data.objects.new("FS_Camera", bpy.data.cameras.new("FS_Camera"))
+    bpy.context.scene.collection.objects.link(_cam)
+    bpy.context.scene.camera = _cam
+    bpy.context.scene.render.filepath = os.path.join(d, "render_out", "frame_")
     me = bpy.data.meshes.new("ClothM")
     ob = bpy.data.objects.new("Cloth", me)
     bpy.context.scene.collection.objects.link(ob)
@@ -344,7 +351,7 @@ def main():
           "UNKNOWN" in (jd.get("summary") or {}))
     check("Export JSON never emits the display word 'Couldn't verify'",
           "Couldn't verify" not in blob)
-    check("Export JSON has 27 checks", len(jd.get("checks", [])) == 27, len(jd.get("checks", [])))
+    check("Export JSON has 32 checks", len(jd.get("checks", [])) == 32, len(jd.get("checks", [])))
 
     # --- "Couldn't verify" carries reason + next action --------------------
     os.remove(bpath)  # no baseline -> #26 UNKNOWN with reason+hint
@@ -742,7 +749,7 @@ def main():
                 if isinstance(_chk, list) else set())
         _report_complete = (isinstance(_parsed, dict)
                             and _parsed.get("tool") == "failsafe"
-                            and isinstance(_chk, list) and len(_chk) == 27
+                            and isinstance(_chk, list) and len(_chk) == 32
                             and _ids == set(registry_ids)
                             and isinstance(_parsed.get("summary"), dict))
         # (4) all 27 invocation/findings evidence present.
@@ -1514,18 +1521,22 @@ def main():
                   [_hon_find.get("status"), _hon_find.get("object"),
                    _hon_find.get("message"), _hon_find.get("hint")]}), "R43-1")
 
-    # R43-2: an EXTRA findings-evidence key "28" (outside the 1..27 registry) is
-    # REJECTED, not ignored by the expected-id loop. Honest baseline certifies.
+    # R43-2: an EXTRA findings-evidence key OUTSIDE the registry is REJECTED, not
+    # ignored by the expected-id loop. Honest baseline certifies. The key is the
+    # first id past the live registry (it was 28 while there were 27 checks; #28
+    # is a real check since the render-readiness checks), so it stays out of range
+    # as checks are added.
+    _xk = str(max(registry_ids) + 1)
     def _extra_evidence_key_tamper(label, which):
         def _mut(st):
-            st["inv"].setdefault(which, {})["28"] = (
+            st["inv"].setdefault(which, {})[_xk] = (
                 [["WARNING", None, "ghost", None]] if which == "findings"
                 else {"display": "g", "name": "g", "group": "g"})
         def _rev(st):
-            st["inv"][which].pop("28", None)
+            st["inv"][which].pop(_xk, None)
         ok, v, changed = _ctl_diff_outcome(
             _mut, _rev,
-            Mutation({P("inv", which, "28"): ([["WARNING", None, "ghost", None]]
+            Mutation({P("inv", which, _xk): ([["WARNING", None, "ghost", None]]
                                               if which == "findings"
                                               else {"display": "g", "name": "g",
                                                     "group": "g"})}), "R43-2")
@@ -1533,10 +1544,10 @@ def main():
               % (changed, v_ok.ok,
                  "; ".join(r for r in v.reasons if "R43-2" in r)[:130]))
     _extra_evidence_key_tamper(
-        "CLI child whose findings-evidence carries an EXTRA key \"28\" (outside the "
+        "CLI child whose findings-evidence carries an EXTRA key (first id past the "
         "registry) is REJECTED for R43-2", "findings")
     _extra_evidence_key_tamper(
-        "CLI child whose meta-evidence carries an EXTRA key \"28\" is REJECTED for "
+        "CLI child whose meta-evidence carries an EXTRA key (first id past the registry) is REJECTED for "
         "R43-2", "meta")
 
     # R43-3: a successful enumeration carrying a FALSY 'error' key (null/false/0/""/[])
@@ -2417,7 +2428,7 @@ def main():
     na_but_invoked = sorted(set(i for i in invoked if i not in produced))
     v_inv = gate_check.valid_invocations(invoked, expected_ids)
     check("scan INVOKED every registered check exactly once, incl. N/A ones (R23-1)",
-          scan_ok and v_inv.ok and len(expected_ids) == 27 and len(na_but_invoked) > 0,
+          scan_ok and v_inv.ok and len(expected_ids) == 32 and len(na_but_invoked) > 0,
           "invoked=%s unique=%s expected=%s na_but_invoked=%d; %s"
           % (v_inv.info.get("invoked"), v_inv.info.get("unique"),
              v_inv.info.get("expected"), len(na_but_invoked),

@@ -183,6 +183,12 @@ _NA_DISPLAY = "NOT APPLICABLE"
 # could miss it; the message is always present whatever the traceback length.
 CHECK_INTERNAL_ERROR = "This check could not run (internal error)"
 
+# The number of checks a complete Failsafe report lists: a HAND-DECLARED literal,
+# not derived from the product, so a check that silently disappears (or appears)
+# fails the gate. 27 through certification (d232345); 32 since the render-readiness
+# checks #28-#32 (RPF table stakes). Every new check must bump this deliberately.
+REGISTERED_CHECKS = 32
+
 # Distinguishes "caller passed declared_code=None" from "caller passed nothing".
 _UNSET = object()
 
@@ -663,7 +669,7 @@ def require_marker(text, marker, forbidden=(), exit_code=_UNSET, allowed_suffixe
     return Verdict(len(reasons) == 0, reasons, info)
 
 
-def valid_cli_report(returncode, text, expected_checks=27, min_executed=1,
+def valid_cli_report(returncode, text, expected_checks=None, min_executed=1,
                      allowed_codes=(0,), child_stderr="", declared_code=_UNSET,
                      required_ids=None):
     """A CLI scan child counts as a genuine, complete scan ONLY if ALL hold:
@@ -753,6 +759,8 @@ def valid_cli_report(returncode, text, expected_checks=27, min_executed=1,
     checks = jd.get("checks")
     n = len(checks) if isinstance(checks, list) else -1
     info["checks"] = n
+    if expected_checks is None:
+        expected_checks = REGISTERED_CHECKS
     if n != expected_checks:
         reasons.append("report has %s checks, expected %d" % (n, expected_checks))
     summary = jd.get("summary")

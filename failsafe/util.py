@@ -316,6 +316,38 @@ def is_moved_externally(obj):
     return False
 
 
+def _has_nla(obj):
+    ad = obj.animation_data
+    if ad is None:
+        return False
+    for tr in getattr(ad, "nla_tracks", []) or []:
+        if not getattr(tr, "mute", False) and len(getattr(tr, "strips", []) or []):
+            return True
+    return False
+
+
+def transform_may_be_stale(obj):
+    """PHYS-04a interim guard. True if ``obj``'s world transform can differ from the
+    value stored on the object: its own keyframes/drivers, an animated parent, an
+    active constraint, or NLA strips on it or a parent. Blender writes evaluated
+    transforms back to the stored object only for the OPEN scene, so in any other
+    scene such an object's stored transform may not be what renders."""
+    if is_moved_externally(obj):
+        return True
+    o = obj
+    seen = 0
+    while o is not None and seen < 32:
+        if _has_nla(o):
+            return True
+        if o is not obj and o.constraints:
+            for c in o.constraints:
+                if not c.mute and c.influence > 0.0:
+                    return True
+        o = o.parent
+        seen += 1
+    return False
+
+
 def vertex_group_count(obj, group_name):
     """Number of vertices with nonzero weight in a vertex group.
 

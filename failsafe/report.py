@@ -10,7 +10,7 @@ import json
 
 import bpy
 
-from .engine import (CHECKS, Status, GROUP_SETUP, GROUP_CACHE, check_status,
+from .engine import (CHECKS, Status, GROUP_SETUP, GROUP_CACHE, GROUPS, check_status,
                      summary_counts, display_name)
 
 _ICON = {
@@ -199,7 +199,7 @@ def build_text_report(results, entries=None):
                  "confirmed problem. Each one says why and what to do.)")
     lines.append("")
 
-    for group in (GROUP_SETUP, GROUP_CACHE):
+    for group in GROUPS:
         lines.append(group)
         lines.append("-" * len(group))
         group_checks = [m for m in CHECKS if m.group == group]
@@ -358,7 +358,7 @@ def build_html_report(results, entries=None):
                'evidence to confirm — it is <b>not</b> a confirmed problem. Each one '
                'says why and what to do.</p>')
 
-    for group in (GROUP_SETUP, GROUP_CACHE):
+    for group in GROUPS:
         out.append('<h2>%s</h2>' % e(group))
         for m in [m for m in CHECKS if m.group == group]:
             st = check_status(results, m)

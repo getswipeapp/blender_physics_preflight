@@ -2,7 +2,7 @@
 """Failsafe — a read-only Blender extension that catches physics and
 simulation-cache problems before you render.
 
-27 checks in two groups (Physics Setup, Simulation Caches). The cache checks
+32 checks in three groups (Physics Setup, Simulation Caches, Render Readiness). The cache checks
 verify the actual files on disk instead of trusting Blender's "baked" flags,
 which stay True after the cache files are gone.
 """
@@ -14,6 +14,7 @@ from . import ui
 # @check decorator. Keep these imports — removing them hides the checks.
 from . import checks_setup  # noqa: F401
 from . import checks_cache   # noqa: F401
+from . import checks_render  # noqa: F401
 
 
 def register():

@@ -13,9 +13,23 @@ import bmesh
 from mathutils import Vector
 
 
+def make_render_ready(scene=None):
+    """Give ``scene`` what any render needs: a scene camera and an output path in a
+    fresh, empty temp folder. The physics/cache fixtures are about physics, so the
+    baseline they start from is render-READY; the render-readiness regressions
+    (render_readiness_tests) break this on purpose, one thing at a time."""
+    import tempfile
+    sc = scene or bpy.context.scene
+    cam = bpy.data.objects.new("FS_Camera", bpy.data.cameras.new("FS_Camera"))
+    sc.collection.objects.link(cam)
+    sc.camera = cam
+    sc.render.filepath = os.path.join(tempfile.mkdtemp(prefix="fs_out_"), "frame_")
+    return sc
+
+
 def reset():
     bpy.ops.wm.read_factory_settings(use_empty=True)
-    return bpy.context.scene
+    return make_render_ready(bpy.context.scene)
 
 
 def _save_fluid_mainfile(blend):

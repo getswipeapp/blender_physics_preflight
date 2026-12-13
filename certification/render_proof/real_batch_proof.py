@@ -38,6 +38,11 @@ fails = []
 # ---- Part 1: real good + corrupt workers, partial recovery ----------------
 d = tempfile.mkdtemp(prefix="failsafe_realbatch_")
 bpy.ops.wm.read_factory_settings(use_empty=True)
+# Render-ready baseline (checks #28-#32): "good" must mean good to render too.
+_cam = bpy.data.objects.new("FS_Camera", bpy.data.cameras.new("FS_Camera"))
+bpy.context.scene.collection.objects.link(_cam)
+bpy.context.scene.camera = _cam
+bpy.context.scene.render.filepath = os.path.join(d, "render_out", "frame_")
 good = os.path.join(d, "good.blend")
 bpy.ops.wm.save_as_mainfile(filepath=good)
 with open(os.path.join(d, "corrupt.blend"), "wb") as fh:

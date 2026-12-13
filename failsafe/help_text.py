@@ -97,4 +97,20 @@ HELP = {
          "(Cloth/Soft Body/Particles), Fluid (each Mantaflow stage — data, noise, "
          "mesh, particles, guiding, config — on its own), and Geometry Nodes disk "
          "bakes (packed GN bakes have no files, so they stay 'Couldn't verify')."),
+    28: ("Textures, UDIM tiles, movie clips, sounds and fonts live in separate "
+         "files. If one is missing, Blender still renders, but a missing texture "
+         "shows up as solid magenta, which is easy to miss until a frame is "
+         "reviewed. Packed files are inside the .blend and are fine."),
+    29: ("A scene is rendered through its scene camera. Without one Blender stops "
+         "with \"Cannot render, no camera\", even if camera objects exist. "
+         "Timeline markers bound to cameras also count."),
+    30: ("Blender creates a missing output folder for you, but it can't save "
+         "frames under a file, into a read-only folder, or onto a drive that "
+         "isn't there. Those renders run and then save nothing."),
+    31: ("Frames already at the output path are either replaced (Overwrite on) "
+         "or skipped (Overwrite off). Skipping can leave a sequence that mixes an "
+         "old render with the new one."),
+    32: ("Linked .blend libraries are separate files. If one moves or is "
+         "deleted, the data linked from it is replaced by empty placeholders and "
+         "silently drops out of the render."),
 }

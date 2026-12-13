@@ -52,6 +52,14 @@ SEVERITY = {
 
 GROUP_SETUP = "Physics Setup"
 GROUP_CACHE = "Simulation Caches"
+GROUP_RENDER = "Render Readiness"
+GROUPS = (GROUP_SETUP, GROUP_CACHE, GROUP_RENDER)
+
+# A scene's role in the render (see render_roles): it is RENDERED (it needs its own
+# camera and output), it is only a background SET of a rendered scene, or it is not
+# part of the render at all (a sim or utility scene).
+ROLE_RENDER = "render"
+ROLE_SET = "set"
 
 
 class Result:
@@ -183,7 +191,7 @@ class ScanContext:
     """
 
     __slots__ = ("scene", "view_layer", "_context", "_dg", "_layer_dgs",
-                 "_failsafe_caches", "hash_verify")
+                 "_failsafe_caches", "hash_verify", "role")
 
     def __init__(self, context, hash_verify=None, scene=None, view_layer=None):
         self._context = context
@@ -197,6 +205,9 @@ class ScanContext:
             self._dg = None          # built on first use (see evaluated_depsgraph_get)
         self._layer_dgs = {}
         self._failsafe_caches = None
+        # Render role (ROLE_RENDER / ROLE_SET / None); run_all sets it. A context
+        # built directly (tests, the open scene) defaults to "rendered".
+        self.role = ROLE_RENDER
         # Precomputed cache-hash verification (cachehash.HashReport) for #27, or
         # None when the caller didn't run the (expensive, on-demand) hashing. #27
         # reports "not run" rather than implying anything was verified.
@@ -300,6 +311,52 @@ def scan_targets(context, scenes=None):
     return out
 
 
+def render_roles(scene):
+    """``{scene_name: role}`` for a render of ``scene``: it and every compositor
+    Render Layers source scene are RENDERED (each renders through its own camera);
+    background-set scenes are SETs (drawn through the main scene's camera). Built
+    from the same walk as ``render_dependency_scenes``."""
+    roles = {}
+    s = getattr(scene, "background_set", None)
+    seen = 0
+    while s is not None and seen < 64:
+        roles.setdefault(s.name, ROLE_SET)
+        s = getattr(s, "background_set", None)
+        seen += 1
+    for dep in render_dependency_scenes(scene):
+        if dep.name not in roles or dep == scene:
+            roles[dep.name] = ROLE_RENDER
+    roles[scene.name] = ROLE_RENDER
+    # A scene that is BOTH a set and a compositor source renders: ROLE_RENDER wins.
+    for dep in _compositor_sources(scene):
+        roles[dep.name] = ROLE_RENDER
+    return roles
+
+
+def _compositor_sources(scene):
+    tree = None
+    try:
+        tree = getattr(scene, "compositing_node_group", None)
+    except Exception:
+        tree = None
+    if tree is None:
+        try:
+            tree = scene.node_tree if getattr(scene, "use_nodes", False) else None
+        except Exception:
+            tree = None
+    out = []
+    if tree is not None:
+        try:
+            for node in tree.nodes:
+                if node.bl_idname == "CompositorNodeRLayers":
+                    sc = getattr(node, "scene", None)
+                    if sc is not None and all(sc != x for x in out):
+                        out.append(sc)
+        except Exception:
+            pass
+    return out
+
+
 def render_dependency_scenes(scene):
     """The scenes a render of ``scene`` actually reads: ``scene`` itself, its
     background-set chain, and every scene a compositor Render Layers node pulls
@@ -347,10 +404,67 @@ CHECK_INTERNAL_ERROR_MSG = ("This check could not run (internal error). "
                             "Please report it.")
 
 
-def run_scene_checks(ctx):
-    """Run every registered check on ONE ScanContext (one scene)."""
+# Checks whose verdict depends on an object's world transform (scale, rotation,
+# size, position). In a scene that is NOT open, Blender does not write animated /
+# driven / constrained transforms back to the stored objects, and evaluating that
+# scene's animation read-only is not possible through the Python API (a frame
+# change writes into the shared original objects). PHYS-04a interim guard: for an
+# object whose transform may be stale there, these checks report "Couldn't verify"
+# instead of a PASS computed from stored values. Exact values are PHYS-04a.
+TRANSFORM_DEPENDENT_CHECKS = frozenset({1, 2, 3, 8, 9, 10, 11, 16})
+
+STALE_TRANSFORM_MSG = ("This object's transform is animated, driven or constrained "
+                       "in a scene that isn't open, so its current value can't be "
+                       "read without changing your file.")
+STALE_TRANSFORM_HINT = ("Open this scene and scan again to check this object's "
+                        "transform.")
+
+
+def _is_rigid(o):
+    return getattr(o, "rigid_body", None) is not None
+
+
+def _is_fluid(o):
+    return any(m.type == "FLUID" for m in getattr(o, "modifiers", []))
+
+
+# Which objects each transform-dependent check actually examines — the guard only
+# questions a check about objects it looks at (no "Couldn't verify" noise on, say,
+# the rigid-body overlap check because a cloth is animated).
+_GUARD_SCOPE = {
+    1: None, 8: None, 9: None,          # every physics object
+    2: _is_rigid, 3: _is_rigid, 10: _is_rigid, 11: _is_rigid,
+    16: _is_fluid,
+}
+
+
+def _stale_transform_objects(scene):
+    """Physics objects of ``scene`` whose stored transform may be stale."""
+    from . import util
+    out = []
+    for o in scene.objects:
+        try:
+            if util.is_physics_object(o) and util.transform_may_be_stale(o):
+                out.append(o)
+        except Exception:
+            out.append(o)
+    return out
+
+
+def _safe(pred, o):
+    try:
+        return bool(pred(o))
+    except Exception:
+        return True
+
+
+def run_scene_checks(ctx, is_open=True):
+    """Run every registered check on ONE ScanContext (one scene). ``is_open`` False
+    marks a scene that is not the one open in Blender (see
+    TRANSFORM_DEPENDENT_CHECKS)."""
     import traceback
     results = []
+    stale = None
     for meta in CHECKS:
         mk = _mk(meta)
         try:
@@ -358,6 +472,21 @@ def run_scene_checks(ctx):
         except Exception:
             tb = traceback.format_exc()[-400:]
             out = [mk(Status.UNKNOWN, CHECK_INTERNAL_ERROR_MSG, hint=tb)]
+        if not is_open and meta.id in TRANSFORM_DEPENDENT_CHECKS:
+            if stale is None:
+                stale = _stale_transform_objects(ctx.scene)
+            pred = _GUARD_SCOPE.get(meta.id)
+            hit = [o.name for o in stale if pred is None or _safe(pred, o)]
+            if hit:
+                out = list(out or [])
+                # A PASS can no longer stand for the whole check: drop scene-wide
+                # PASS lines (they assert something about these objects too) and
+                # add an explicit "Couldn't verify" per affected object.
+                out = [r for r in out
+                       if not (r.status == Status.PASS and r.object_name is None)]
+                for name in hit:
+                    out.append(mk(Status.UNKNOWN, STALE_TRANSFORM_MSG,
+                                  object_name=name, hint=STALE_TRANSFORM_HINT))
         if out:
             results.extend(out)
     return results
@@ -419,6 +548,7 @@ def run_all(context, hash_verify=None, scenes=None):
     if not hasattr(context, "view_layer") and scenes is None:
         return run_scene_checks(ScanContext(context, hash_verify=hash_verify))
     targets = scan_targets(context, scenes)
+    roles = render_roles(context.scene)
     per_scene = []
     for t in targets:
         if t.active:
@@ -426,7 +556,8 @@ def run_all(context, hash_verify=None, scenes=None):
         else:
             ctx = ScanContext(context, hash_verify=hash_verify, scene=t.scene,
                               view_layer=t.view_layer)
-        rs = run_scene_checks(ctx)
+        ctx.role = roles.get(t.scene.name)
+        rs = run_scene_checks(ctx, is_open=t.active)
         for r in rs:
             r.scene = t.scene.name
         per_scene.append((t.scene.name, rs))

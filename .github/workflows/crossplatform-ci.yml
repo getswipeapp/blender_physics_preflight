@@ -10,7 +10,7 @@ name: Cross-platform CI (macOS + Linux)
 # It runs on push to foundation/feature branches and on demand.
 on:
   push:
-    branches: ["foundations-**"]
+    branches: ["foundations-**", "rpf-**"]
   workflow_dispatch:
 
 permissions:
