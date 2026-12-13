@@ -9372,6 +9372,18 @@ def followup_tripwire_tests():
     # PHYS-04c is CLOSED (rev 22): its tripwire is replaced by phys04c_tests and the
     # acceptance's multi-scene certification.
     # PHYS-04d is CLOSED (rev 22): its tripwire is replaced by phys04d_tests.
+    # SEC-01 (inventory §3a, found 2026-12-13): in the installed (render-farm) case the
+    # batch worker opens the scanned file WITHOUT -Y and without --factory-startup, so
+    # the user's own "Auto Run Python Scripts" preference applies and the file's
+    # scripts can run (runtime-confirmed on 5.2.3). batch.py is frozen under the
+    # AUTO-05 review, so the gap stays open and visible here; the fix replaces this
+    # tripwire with a real-Blender regression that a registered text block never runs.
+    argv_inst = batch.build_child_argv("blender", "f.blend")
+    out.append(("TRIPWIRE SEC-01 open: installed-case batch worker does not disable "
+                "auto-run (-Y absent, no --factory-startup)",
+                "-Y" not in argv_inst and "--disable-autoexec" not in argv_inst
+                and "--factory-startup" not in argv_inst,
+                [a for a in argv_inst if a.startswith("-")][:4], "no -Y"))
     return out
 
 
