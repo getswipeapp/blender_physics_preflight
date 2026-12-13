@@ -8384,6 +8384,345 @@ def stale_transform_tests():
     return out
 
 
+def guard01_trusted_tests():
+    """GUARD-01 (owner decision 2026-12-13: a PERMANENT security restriction —
+    Failsafe never runs a file's embedded scripts). Investigated: an already
+    evaluated, trusted Python-driver result CAN be reused without running anything,
+    when the user's own session computed it for the open scene at the same frame, the
+    expression is provably a pure function of its inputs (parsed, never evaluated),
+    and the isolated Blender re-reads every input with the session's own value.
+    Every other case stays "Couldn't verify" with the specific reason; UNKNOWN is
+    never PASS."""
+    import bmesh
+    from failsafe import engine as eng, scene_eval as se
+    out = []
+
+    def add(label, ok, got, want):
+        out.append(("GUARD-01 " + label, bool(ok), got, want))
+
+    def cloth(name, scenes):
+        me = bpy.data.meshes.new(name + "_m")
+        bm = bmesh.new(); bmesh.ops.create_grid(bm, x_segments=2, y_segments=2, size=1.0)
+        bm.to_mesh(me); bm.free()
+        o = bpy.data.objects.new(name, me)
+        o.modifiers.new("Cloth", "CLOTH")
+        for sc in scenes:
+            sc.collection.objects.link(o)
+        return o
+
+    def guarded(res, name):
+        return [r for r in res if r.object_name == name and r.status == Status.UNKNOWN
+                and eng.STALE_TRANSFORM_MSG in r.message]
+
+    def fail8(res, name):
+        return [r for r in res if r.check_id == 8 and r.object_name == name
+                and r.status == Status.FAIL]
+
+    def shared(expr, name="Shared"):
+        fixtures.reset()
+        sa = bpy.context.scene
+        sb = bpy.data.scenes.new("Sim")
+        o = cloth(name, (sa, sb))
+        fc = o.driver_add("scale", 0)
+        fc.driver.expression = expr
+        return sa, sb, o, fc
+
+    # 1: shared object, same frame, pure expression -> the session's result is reused
+    sa, sb, o, fc = shared("float(int(-1.5))")
+    n_drv = len(o.animation_data.drivers)
+    res = eng.run_all(bpy.context)
+    add("a Python driver your session already ran is REUSED (shared object, same frame): "
+        "exact #8 FAIL in the other scene, nothing run",
+        fail8(res, "Shared") and not guarded(res, "Shared"),
+        [(r.status, r.message[:50]) for r in res if r.object_name == "Shared"][:3], "FAIL, no guard")
+    add("…read-only: the driver and the stored value in your session are untouched",
+        len(o.animation_data.drivers) == n_drv and fc.driver.expression == "float(int(-1.5))"
+        and abs(o.scale[0] + 1.0) < 1e-9, (len(o.animation_data.drivers), tuple(o.scale)),
+        (n_drv, "(-1,1,1)"))
+    # 2: the other scene is at a different frame -> not reused, reason given
+    sb.frame_current = 7
+    res = eng.run_all(bpy.context)
+    g = guarded(res, "Shared")
+    add("other scene at a different frame -> Couldn't verify, saying so (never PASS)",
+        g and all(se.W_FRAME in r.message for r in g), [r.message[-70:] for r in g[:1]],
+        se.W_FRAME)
+    # 3: the object is not in the open scene -> session never computed it
+    fixtures.reset()
+    sb = bpy.data.scenes.new("Sim")
+    o = cloth("OnlySim", (sb,))
+    o.driver_add("scale", 0).driver.expression = "float(int(-1.5))"
+    res = eng.run_all(bpy.context)
+    g = guarded(res, "OnlySim")
+    add("object only in a non-open scene -> Couldn't verify: your session never computed it",
+        g and all(se.W_NOT_OPEN in r.message and se.R_PY_DRIVER in r.message for r in g)
+        and worst_for_check(res, 8) != Status.PASS, [r.message[-70:] for r in g[:1]], se.W_NOT_OPEN)
+    # 3b: the isolated Blender runs NO Python at all — not even expressions Blender's
+    # own "secure" evaluator would allow with auto-run off (it ran them when the
+    # snapshot was OPENED; it is now appended, and every Python driver switched off)
+    import subprocess
+    seen = []
+
+    def spy(argv, timeout):
+        p_ = subprocess.run(argv, capture_output=True, timeout=timeout)
+        txt = p_.stdout.decode("utf-8", errors="replace")
+        seen.append(se._parse(txt))
+        return txt
+    r3 = se.evaluate({"Sim": [o]}, runner=spy)
+    d3 = seen[0] if seen and isinstance(seen[0], dict) else {}
+    add("the isolated Blender runs no Python driver, even one Blender's own secure "
+        "evaluator would allow (nothing evaluated on load; switched off before evaluation)",
+        d3.get("load_eval") is False and d3.get("remaining_py") == 1
+        and d3.get("autoexec_fail") is False and "OnlySim" in r3.unknown.get("Sim", {}),
+        {k: d3.get(k) for k in ("load_eval", "remaining_py", "autoexec_fail")},
+        "load_eval False, 1 switched off, never run")
+    # 4: an expression that could read anything -> not reused
+    shared("__import__('math').floor(-1.0)")
+    res = eng.run_all(bpy.context)
+    g = guarded(res, "Shared")
+    add("an expression that could read more than its inputs is never reused",
+        g and all(se.W_EXPR in r.message for r in g), [r.message[-60:] for r in g[:1]], se.W_EXPR)
+    # 5: a script that rebinds a math name in the driver namespace -> not trusted
+    _sa, _sb, _o, fc5 = shared("float(floor(0.5))")
+    ns = bpy.app.driver_namespace
+    had = "floor" in ns
+    old = ns.get("floor")
+    ns["floor"] = lambda x: -1.0
+    try:
+        fc5.driver.expression = fc5.driver.expression     # re-evaluate with the rebinding
+        res = eng.run_all(bpy.context)
+        g = guarded(res, "Shared")
+    finally:
+        if had:
+            ns["floor"] = old
+        else:
+            del ns["floor"]
+    add("a namespace function rebound by a script is not trusted (identity-checked)",
+        g and all(se.W_EXPR in r.message for r in g), [r.message[-60:] for r in g[:1]], se.W_EXPR)
+    # 6: the driver errors in your session -> no trusted result exists
+    # (an error is simulated with the flag Blender sets, so no traceback is printed)
+    _a, _b, _o, fc6 = shared("float(int(-1.5))")
+    bpy.context.evaluated_depsgraph_get()
+    fc6.driver.is_valid = False
+    res = eng.run_all(bpy.context)
+    g = guarded(res, "Shared")
+    add("a driver that errors in your session has no trusted result -> Couldn't verify",
+        g and all(se.W_BLOCKED in r.message for r in g), [r.message[-60:] for r in g[:1]],
+        se.W_BLOCKED)
+    # 7: an input that can differ between scenes (a Scene property) -> not reused
+    sa, sb, o, fc = shared("float(int(-1.5)) + 0.0 * v")
+    v = fc.driver.variables.new(); v.name = "v"; v.type = "SINGLE_PROP"
+    v.targets[0].id_type = "SCENE"; v.targets[0].id = sa; v.targets[0].data_path = "frame_current"
+    res = eng.run_all(bpy.context)
+    g = guarded(res, "Shared")
+    add("an input that can differ between scenes (a scene property) is never reused",
+        g and all(se.W_INPUT in r.message for r in g), [r.message[-60:] for r in g[:1]], se.W_INPUT)
+    # 8: object-transform inputs re-read equal in the other scene -> reused
+    sa, sb, o, fc = shared("float(int(-1.5)) + 0.0 * v")
+    t = bpy.data.objects.new("Tgt", None); sa.collection.objects.link(t); sb.collection.objects.link(t)
+    t.location = (2.0, 0.0, 0.0)
+    v = fc.driver.variables.new(); v.name = "v"; v.type = "TRANSFORMS"
+    v.targets[0].id = t; v.targets[0].transform_type = "LOC_X"
+    res = eng.run_all(bpy.context)
+    add("object-transform inputs re-read EQUAL in the other scene -> reused (exact FAIL)",
+        fail8(res, "Shared") and not guarded(res, "Shared"),
+        [(r.status, r.message[:40]) for r in res if r.object_name == "Shared"][:2], "FAIL, no guard")
+    inject, probes, why = se.trusted_driver_values([sb])
+    add("…the reuse is conditional on re-reading that input",
+        ("mw", "Tgt", "") in probes and "Shared" in inject, (probes, sorted(inject)), "Tgt probed")
+
+    # 9-11: the isolated result decides whether a reuse stands
+    def fake(probe_vals, inject_fail=(), rem=0):
+        def run(argv, timeout):
+            mw = [[1.0 if i == j else 0.0 for j in range(4)] for i in range(4)]
+            vals = {"mw": mw, "mb": mw, "scale": [-1.0, 1.0, 1.0], "dims": [1, 1, 0],
+                    "drivers_ok": True}
+            data = {"scenes": {"Sim": {"Shared": vals}}, "autoexec_fail": True,
+                    "remaining_py": rem, "inject_fail": list(inject_fail),
+                    "probes": {"Sim": probe_vals}}
+            return se._START + json.dumps(data) + se._END
+        return run
+    import json
+    good = {"mw|Tgt|": se.session_probe("mw", "Tgt", "")}
+    bad = {"mw|Tgt|": [x + 1.0 for x in good["mw|Tgt|"]]}
+    tv = se.trusted_driver_values([sb])
+    r_ok = se.evaluate({"Sim": [o]}, runner=fake(good), trusted=tv)
+    r_bad = se.evaluate({"Sim": [o]}, runner=fake(bad), trusted=tv)
+    r_miss = se.evaluate({"Sim": [o]}, runner=fake({}), trusted=tv)
+    r_fail = se.evaluate({"Sim": [o]}, runner=fake(good, inject_fail=["Shared"]), trusted=tv)
+    add("inputs re-read equal -> the evaluated value is accepted",
+        "Shared" in r_ok.values.get("Sim", {}), r_ok.unknown, "accepted")
+    add("an input that DIFFERS in the other scene -> Couldn't verify, saying so",
+        se.W_INPUT_DIFF in r_bad.unknown.get("Sim", {}).get("Shared", ""), r_bad.unknown,
+        se.W_INPUT_DIFF)
+    add("an input the isolated Blender didn't return -> Couldn't verify (fail closed)",
+        "Shared" in r_miss.unknown.get("Sim", {}), r_miss.unknown, "unknown")
+    add("a result the isolated Blender couldn't put in place -> Couldn't verify",
+        "Shared" in r_fail.unknown.get("Sim", {}), r_fail.unknown, "unknown")
+    r_rem = se.evaluate({"Sim": [o]}, runner=fake(good, rem=1), trusted=({}, [], {}))
+    add("with nothing reused and a Python driver blocked -> Couldn't verify",
+        "Shared" in r_rem.unknown.get("Sim", {}), r_rem.unknown, "unknown")
+
+    # 12: the expression check only PARSES, and accepts only pure arithmetic
+    nsd = {"sin": __import__("math").sin, "pi": __import__("math").pi}
+    acc = [e for e in ("v * 2 + 1", "sin(frame) * v", "-1.0 if v > 0 else 1.0",
+                       "abs(v) + min(v, 2) + max(1, v)", "pi * v", "v ** 2 and not v")
+           if se.pure_expression(e, ["v"], nsd)]
+    rej = [e for e in ("__import__('os')", "bpy.data.objects[0].location.x", "v.real",
+                       "[v][0]", "(lambda: 1)()", "'a'", "min(v, key=abs)", "v(1)",
+                       "open('x')", "eval('1')", "exec('1')", "getattr(v, 'x')",
+                       "sum(i for i in (1, 2))", "f'{v}'", "x + 1", "sin(1)" + "+1" * 2000)
+           if se.pure_expression(e, ["v"], nsd)]
+    marker = []
+    se.pure_expression("__import__('builtins').print(marker.append(1))", [], {})
+    add("the expression check accepts pure arithmetic of inputs and rejects everything else",
+        len(acc) == 6 and rej == [], (acc, rej), "6 accepted, none of the rest")
+    add("…and never evaluates the expression (parse only)", marker == [], marker, [])
+    add("a rebound namespace name is rejected even when it is a whitelisted name",
+        not se.pure_expression("sin(v)", ["v"], {"sin": lambda x: x}), True, "rejected")
+
+    # 13: what counts as needing scripts
+    fixtures.reset()
+    sc = bpy.context.scene
+    a = cloth("Avg", (sc,))
+    d = a.driver_add("scale", 0).driver
+    d.type = "AVERAGE"
+    add("a non-scripted (AVERAGE) driver does not need scripts", not se._needs_scripts(a),
+        se._needs_scripts(a), False)
+    vp = cloth("VPar", (sc,))
+    pm = cloth("PMesh", (sc,))
+    vp.parent = pm; vp.parent_type = "VERTEX"
+    add("vertex parenting counts as possibly script-driven (the geometry may be)",
+        se._needs_scripts(vp), se._needs_scripts(vp), True)
+    return out
+
+
+def inv_findings_tests():
+    """INV-01 and INV-02 (inventory §3a), resolved with ground truth.
+    INV-01: a cache starting on a NEGATIVE frame. Blender writes no file for the start
+    frame or frame 0, and a fresh Blender that reopens the file ignores the whole bake
+    (re-checked here on every CI version against a real bake), so Failsafe's FAIL is a
+    true FAIL, and it now says why.
+    INV-02: the 5.x compositor defaults to the GPU, which crashed Blender 5.2.3 on the
+    GPU-less Windows CI machine (bisected to GPU init in the render). #37 warns."""
+    import json
+    import shutil
+    import subprocess
+    from failsafe import engine as eng
+    out = []
+
+    def add(label, ok, got, want):
+        out.append(("INV " + label, bool(ok), got, want))
+
+    # ---- INV-01 --------------------------------------------------------------
+    tmpd = tempfile.mkdtemp(prefix="failsafe_inv01_")
+    prefs = bpy.context.preferences.edit
+    had_neg = prefs.use_negative_frames
+    frames = (-9, -1, 1, 5, 10)
+    try:
+        fixtures.reset()
+        prefs.use_negative_frames = True
+        sc = bpy.context.scene
+        sc.frame_start, sc.frame_end = -10, 10
+        bpy.ops.mesh.primitive_plane_add(size=2, location=(0, 0, 3))
+        o = bpy.context.active_object
+        o.name = "NegCloth"
+        pc = o.modifiers.new("Cloth", "CLOTH").point_cache
+        pc.frame_start, pc.frame_end = -10, 10
+        blend = os.path.join(tmpd, "neg.blend")
+        bpy.ops.wm.save_as_mainfile(filepath=blend)
+        pc.use_disk_cache = True
+        sc.frame_set(-10)
+        with bpy.context.temp_override(point_cache=pc, scene=sc, active_object=o, object=o):
+            bpy.ops.ptcache.bake(bake=True)
+        flush_native_stdout()
+        bpy.ops.wm.save_mainfile()
+
+        def mean_z(obj):
+            me = obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).to_mesh()
+            z = sum(v.co.z for v in me.vertices) / max(1, len(me.vertices))
+            obj.evaluated_get(bpy.context.evaluated_depsgraph_get()).to_mesh_clear()
+            return z
+        baked = {}
+        for f in frames:
+            sc.frame_set(f)
+            baked[f] = mean_z(o)
+        files = sorted(os.listdir(os.path.join(tmpd, "blendcache_neg")))
+        # a FRESH Blender reopens the file (a farm node / tomorrow's session)
+        expr = ("import bpy, json; bpy.context.preferences.edit.use_negative_frames=True; "
+                "o=bpy.data.objects['NegCloth']; sc=bpy.context.scene; r={}\n"
+                "for f in %r:\n"
+                "    sc.frame_set(f); dg=bpy.context.evaluated_depsgraph_get()\n"
+                "    me=o.evaluated_get(dg).to_mesh(); "
+                "r[f]=sum(v.co.z for v in me.vertices)/len(me.vertices)\n"
+                "print('@@INV01@@'+json.dumps({'z': r, 'info': o.modifiers['Cloth']"
+                ".point_cache.info}))" % (frames,))
+        p_ = subprocess.run([bpy.app.binary_path, "-b", "--factory-startup", blend,
+                             "--python-expr", expr], capture_output=True, timeout=300)
+        txt = p_.stdout.decode("utf-8", errors="replace")
+        line = [l for l in txt.splitlines() if l.startswith("@@INV01@@")]
+        fresh = json.loads(line[-1][len("@@INV01@@"):]) if line else {}
+        fz = {int(k): v for k, v in fresh.get("z", {}).items()}
+        add("ground truth: Blender writes NO file for the negative start frame or frame 0",
+            not any("_-00010_" in f for f in files) and not any("_000000_" in f for f in files)
+            and any("_-00009_" in f for f in files), len(files), "no -10, no 0")
+        add("ground truth: the session's own bake moves the cloth",
+            abs(baked[10]) > 0.05, round(baked[10], 4), "moved")
+        add("ground truth: a fresh Blender reopening the file ignores the WHOLE bake (the "
+            "cloth is at rest on every frame, even frames whose files exist)",
+            fz and all(abs(fz.get(f, 1.0)) < 1e-6 for f in frames),
+            (fresh.get("info"), {f: round(fz.get(f, 9), 4) for f in frames}), "all at rest")
+        # what Failsafe says about that file (opened as a user would)
+        bpy.ops.wm.open_mainfile(filepath=blend)
+        res = eng.run_all(bpy.context)
+        f18 = [r for r in res if r.check_id == 18 and r.status == Status.FAIL]
+        add("Failsafe FAILs it (a TRUE FAIL, not a false one) and says the whole bake is "
+            "ignored", f18 and all("negative frame" in r.message and "EVERY frame"
+                                   in r.message for r in f18),
+            [r.message[-90:] for r in f18[:1]], "FAIL, negative-start reason")
+    finally:
+        prefs.use_negative_frames = had_neg
+        fixtures.reset()
+        shutil.rmtree(tmpd, ignore_errors=True)
+
+    # ---- INV-02 --------------------------------------------------------------
+    def setup(device, nodes=True, compositing=True):
+        fixtures.reset()
+        sc = bpy.context.scene
+        if hasattr(sc, "compositing_node_group"):
+            t = bpy.data.node_groups.new("Comp", "CompositorNodeTree")
+            sc.compositing_node_group = t
+        else:
+            sc.use_nodes = True
+            t = sc.node_tree
+        if not nodes:
+            for n in list(t.nodes):
+                t.nodes.remove(n)
+        elif not len(t.nodes):
+            t.nodes.new("CompositorNodeRLayers")
+        sc.render.use_compositing = compositing
+        if hasattr(sc.render, "compositor_device"):
+            sc.render.compositor_device = device
+        return sc
+
+    def gpu_warn():
+        return [r for r in eng.run_all(bpy.context) if r.check_id == 37
+                and r.status == Status.WARNING and "GPU" in r.message]
+    has_dev = hasattr(bpy.context.scene.render, "compositor_device")
+    setup("GPU")
+    w = gpu_warn()
+    add("INV-02: a compositor set to the GPU warns (it crashed Blender 5.2.3 on a "
+        "GPU-less render machine)", (bool(w) if has_dev else not w),
+        [r.message[:60] for r in w], "WARNING" if has_dev else "no device setting")
+    setup("CPU")
+    add("…a CPU compositor doesn't warn", not gpu_warn(), len(gpu_warn()), 0)
+    setup("GPU", nodes=False)
+    add("…an empty compositor doesn't warn", not gpu_warn(), len(gpu_warn()), 0)
+    setup("GPU", compositing=False)
+    add("…compositing turned off doesn't warn", not gpu_warn(), len(gpu_warn()), 0)
+    fixtures.reset()
+    return out
+
+
 def followup_tripwire_tests():
     """Tripwires for the OPEN PHYS-04 follow-ups (inventory §3 PHYS-04a..d). Each one
     asserts the gap STILL EXISTS. When a follow-up is fixed its tripwire fails on
@@ -8403,10 +8742,17 @@ def followup_tripwire_tests():
     _se.evaluate({"S": [type("O", (), {"name": "x"})()]},
                  runner=lambda argv, t: captured.append(list(argv)) or "")
     argv0 = captured[0] if captured else []
-    out.append(("TRIPWIRE GUARD-01 open: Python-expression drivers stay Couldn't verify; "
-                "the isolated Blender runs with --factory-startup and auto-exec OFF",
+    # GUARD-01 is a PERMANENT security restriction (owner decision 2026-12-13): this
+    # stays as a policy regression. The child never opens the snapshot (opening runs
+    # Blender's "secure" driver evaluator); it appends it and switches every Python
+    # driver off, so no embedded expression is ever executed.
+    out.append(("POLICY GUARD-01 (permanent): Failsafe never runs a file's scripts; the "
+                "isolated Blender runs with --factory-startup, auto-exec OFF, appends the "
+                "snapshot instead of opening it, and switches every Python driver off",
                 bool(argv0) and "--factory-startup" in argv0
                 and not ({"-y", "--enable-autoexec"} & set(argv0))
+                and not any(a.endswith(".blend") for a in argv0)
+                and "libraries.load" in _se._CHILD and "fc.mute = True" in _se._CHILD
                 and bool(getattr(_se, "R_PY_DRIVER", "")),
                 [a for a in argv0 if a.startswith("-")][:4], "no -y"))
     # GUARD-02: a failed isolated run (no Blender binary, snapshot/save refused,
@@ -9186,6 +9532,8 @@ EXPECTED_GROUP_COUNTS = {
     "couldnt_verify_tests": 7,
     "multi_scene_tests": 25,
     "stale_transform_tests": 24,
+    "guard01_trusted_tests": 21,
+    "inv_findings_tests": 8,
     "followup_tripwire_tests": 5,
     "render_readiness_tests": 26,
     "render_basics_tests": 23,
@@ -9309,6 +9657,8 @@ def main():
         ("couldnt_verify_tests", couldnt_verify_tests),
         ("multi_scene_tests", multi_scene_tests),
         ("stale_transform_tests", stale_transform_tests),
+        ("guard01_trusted_tests", guard01_trusted_tests),
+        ("inv_findings_tests", inv_findings_tests),
         ("followup_tripwire_tests", followup_tripwire_tests),
         ("render_readiness_tests", render_readiness_tests),
         ("render_basics_tests", render_basics_tests),

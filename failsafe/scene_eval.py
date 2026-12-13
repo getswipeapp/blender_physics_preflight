@@ -21,8 +21,12 @@ is never safe). The child reports when Blender blocked one; an object whose
 transform could depend on a blocked driver stays "Couldn't verify" (a tracked
 temporary guard, GUARD-01 in the inventory), never a value guessed from stored data.
 """
+import ast
+import builtins
 import json
+import math
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -38,12 +42,67 @@ TIMEOUT = 120
 R_PY_DRIVER = ("its transform depends on a Python-expression driver or constraint "
                "chain, and Failsafe never runs a file's own scripts")
 R_FAILED = "the isolated evaluation could not run"
+# GUARD-01 (owner decision 2026-12-13: a permanent security restriction). Failsafe
+# never runs a file's scripts, but it may REUSE a Python driver's result that the
+# user's own session already computed, when that result provably applies to the
+# other scene. Each reason below says why it could not be reused.
+W_NOT_OPEN = "the object isn't evaluated in the open scene, so your session never computed it"
+W_FRAME = "this scene is at a different frame from the open scene"
+W_BLOCKED = "your session hasn't run it (scripts are blocked there, or the driver has an error)"
+W_EXPR = "its expression could read more than its own inputs"
+W_INPUT = "one of its inputs could differ between scenes"
+W_INPUT_DIFF = "one of its inputs differs in this scene"
+W_NONE = "no result from your own session could be reused for it"
 R_MISSING = "the isolated evaluation did not return it"
 
 _CHILD = r'''
-import bpy, json, sys
-req = json.loads(sys.argv[sys.argv.index("--") + 1])
-out = {"scenes": {}, "autoexec_fail": False}
+import bpy, json, re, sys
+P = json.loads(sys.argv[sys.argv.index("--") + 1])
+req = P.get("req", {})
+out = {"scenes": {}, "autoexec_fail": False, "probes": {}, "inject_fail": []}
+# The snapshot is APPENDED into an empty session, not opened: opening a .blend
+# evaluates it at once, and Blender's "secure" driver evaluator would run Python
+# expressions it whitelists even with auto-run off. Appending evaluates nothing, so
+# every Python driver can be switched off below before anything is computed.
+bpy.ops.wm.read_homefile(use_empty=True)
+with bpy.data.libraries.load(P["snap"], link=False) as (src, dst):
+    _names = list(src.scenes)
+    dst.scenes = list(src.scenes)
+SC = {n: s for n, s in zip(_names, dst.scenes) if s is not None}
+out["load_eval"] = bool(bpy.app.autoexec_fail)
+# GUARD-01 trusted results: the user's OWN session already ran these Python drivers;
+# their stored results are put in place of the driver (no script is ever run here).
+_CP = re.compile(r'^(.*?)\["((?:[^"\\]|\\.)*)"\]$')
+for on, items in P.get("inject", {}).items():
+    ob = bpy.data.objects.get(on)
+    ad = ob.animation_data if ob is not None else None
+    for dp, ix, v in items:
+        try:
+            fc = ad.drivers.find(dp, index=ix)
+            ad.drivers.remove(fc)
+            m = _CP.match(dp)
+            if m:
+                owner = ob.path_resolve(m.group(1)) if m.group(1) else ob
+                owner[m.group(2)] = float(v)
+            else:
+                ob.path_resolve(dp)[ix] = float(v)
+        except Exception:
+            out["inject_fail"].append(on)
+rem = 0
+for attr in ("objects", "meshes", "shape_keys", "armatures", "scenes", "materials",
+             "node_groups", "worlds", "cameras", "lights", "curves", "lattices",
+             "particles", "textures", "collections", "grease_pencils", "volumes",
+             "pointclouds", "hair_curves", "speakers", "lightprobes", "metaballs",
+             "movieclips", "masks", "linestyles", "cache_files"):
+    for idb in (getattr(bpy.data, attr, None) or []):
+        for owner in (idb, getattr(idb, "node_tree", None)):
+            ad = getattr(owner, "animation_data", None) if owner is not None else None
+            for fc in (ad.drivers if ad else []):
+                d = fc.driver
+                if (not fc.mute) and d.type == "SCRIPTED" and not d.is_simple_expression:
+                    fc.mute = True          # never run (GUARD-01); objects it could
+                    rem += 1                # affect are reported as unverified
+out["remaining_py"] = rem
 def vals(ob):
     mw = ob.matrix_world
     mb = ob.matrix_basis
@@ -51,8 +110,18 @@ def vals(ob):
             "scale": list(ob.scale), "dims": list(ob.dimensions),
             "drivers_ok": all(fc.driver.is_valid for fc in
                               ((ob.animation_data.drivers if ob.animation_data else [])))}
+def probe(kind, on, path):
+    ob = bpy.data.objects.get(on)
+    if kind == "mw":
+        if path:
+            pb = ob.pose.bones[path]
+            return [x for r in (ob.matrix_world @ pb.matrix) for x in r] + \
+                   [x for r in pb.matrix_basis for x in r]
+        return [x for r in ob.matrix_world for x in r] + [x for r in ob.matrix_basis for x in r]
+    v = ob.path_resolve(path)
+    return [float(x) for x in v] if hasattr(v, "__len__") else [float(v)]
 for sname, names in req.items():
-    s = bpy.data.scenes.get(sname)
+    s = SC.get(sname)
     if s is None:
         continue
     vl = next((v for v in s.view_layers if v.use), s.view_layers[0])
@@ -64,7 +133,14 @@ for sname, names in req.items():
             ob = bpy.data.objects.get(n)
             if ob is not None:
                 got[n] = vals(ob)
+        pr = {}
+        for kind, on, path in P.get("probes", []):
+            try:
+                pr["%%s|%%s|%%s" %% (kind, on, path)] = probe(kind, on, path)
+            except Exception:
+                pass
     out["scenes"][sname] = got
+    out["probes"][sname] = pr
 out["autoexec_fail"] = bool(bpy.app.autoexec_fail)
 print("%s" + json.dumps(out, ensure_ascii=True) + "%s")
 ''' % (_START, _END)
@@ -87,18 +163,232 @@ def _chain(obj):
         o, seen = o.parent, seen + 1
 
 
-def _needs_scripts(obj):
+def _needs_scripts(obj, skip=()):
     """Could this object's transform depend on a Python-expression driver? Its own
-    or an ancestor's non-simple driver, or a constraint (whose target may be
-    driven)."""
+    or an ancestor's scripted non-simple driver (except those in ``skip``, replaced
+    by a trusted session result), a constraint (whose target may be driven), or
+    vertex parenting (the parent's geometry may be driven)."""
     for o in _chain(obj):
         ad = o.animation_data
         for fc in (getattr(ad, "drivers", []) if ad else []):
-            if not getattr(fc.driver, "is_simple_expression", False):
+            d = fc.driver
+            if fc.mute or getattr(d, "type", "SCRIPTED") != "SCRIPTED" \
+                    or getattr(d, "is_simple_expression", False):
+                continue
+            if (o.name, fc.data_path, fc.array_index) not in skip:
                 return True
         if any((not c.mute) and c.influence > 0.0 for c in o.constraints):
             return True
+        if str(getattr(o, "parent_type", "")).startswith("VERTEX"):
+            return True
     return False
+
+
+def _why(obj, why):
+    for o in _chain(obj):
+        if o.name in why:
+            return why[o.name]
+    return W_NONE
+
+
+# --- GUARD-01: reuse of the session's own Python-driver results ------------------
+_MATH_FUNCS = frozenset((
+    "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "sinh", "cosh", "tanh",
+    "exp", "log", "log10", "log2", "sqrt", "pow", "floor", "ceil", "fabs", "fmod",
+    "copysign", "hypot", "degrees", "radians", "trunc"))
+_BUILTIN_FUNCS = frozenset(("abs", "min", "max", "round", "float", "int", "bool", "pow"))
+_BL_FUNCS = frozenset(("clamp", "lerp", "smoothstep"))
+_CONSTS = {"pi": math.pi, "e": math.e, "tau": math.tau}
+_OK_NODES = (ast.Expression, ast.BinOp, ast.UnaryOp, ast.BoolOp, ast.Compare, ast.IfExp,
+             ast.Call, ast.Name, ast.Constant, ast.Load, ast.operator, ast.unaryop,
+             ast.boolop, ast.cmpop)
+_PROP_PATH = re.compile(
+    r'^(?:pose\.bones\["[^"\\]*"\]\.)?(?:(?:delta_)?(?:location|rotation_euler|'
+    r'rotation_quaternion|scale)|rotation_axis_angle|\["[^"\\]*"\])$')
+
+
+def _known_funcs(name):
+    """The genuine function objects a trusted name may be bound to."""
+    out = []
+    if name in _MATH_FUNCS:
+        out.append(getattr(math, name))
+    if name in _BUILTIN_FUNCS:
+        out.append(getattr(builtins, name))
+    if name in _BL_FUNCS:
+        try:
+            import bl_math
+            out.append(getattr(bl_math, name))
+        except Exception:
+            pass
+    return out
+
+
+def _trusted_name(name, ns, bdict, call):
+    if call:
+        want = _known_funcs(name)
+        if not want:
+            return False
+        if name in ns:
+            return any(ns[name] is w for w in want)
+        return name in _BUILTIN_FUNCS and any(bdict.get(name) is w for w in want)
+    if name in _CONSTS:
+        v = ns.get(name, None)
+        return type(v) is float and v == _CONSTS[name]
+    return False
+
+
+def pure_expression(expr, var_names, ns=None):
+    """True only if a scripted driver's ``expr`` is PROVABLY a pure function of its
+    own variables and ``frame``: arithmetic, comparisons, conditionals, numeric
+    literals, and calls to the genuine math/builtin functions (verified by identity
+    in the driver namespace, so a script that rebinds ``sin`` is not trusted). The
+    expression is only parsed, NEVER evaluated."""
+    if ns is None:
+        try:
+            import bpy as _b
+            ns = _b.app.driver_namespace
+        except Exception:
+            ns = {}
+    if not isinstance(expr, str) or len(expr) > 2000:
+        return False
+    try:
+        tree = ast.parse(expr.strip(), mode="eval")
+    except Exception:
+        return False
+    bi = ns.get("__builtins__", builtins) if hasattr(ns, "get") else builtins
+    bdict = bi if isinstance(bi, dict) else getattr(bi, "__dict__", {})
+    var_names = set(var_names)
+    calls = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, _OK_NODES):
+            return False
+        if isinstance(node, ast.Constant) and type(node.value) not in (int, float, bool):
+            return False
+        if isinstance(node, ast.Call):
+            if (not isinstance(node.func, ast.Name) or node.keywords
+                    or node.func.id in var_names or node.func.id == "frame"):
+                return False
+            if not _trusted_name(node.func.id, ns, bdict, True):
+                return False
+            calls.add(id(node.func))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and id(node) not in calls:
+            if node.id in var_names or node.id == "frame":
+                continue
+            if not _trusted_name(node.id, ns, bdict, False):
+                return False
+    return True
+
+
+def _var_probes(var):
+    """Inputs a driver variable reads, as probes the isolated Blender can re-read in
+    the other scene; None if an input is not provably comparable."""
+    t = getattr(var, "type", "")
+    if t == "SINGLE_PROP":
+        tg = var.targets[0]
+        if getattr(tg, "id_type", "") != "OBJECT" or tg.id is None:
+            return None
+        if not _PROP_PATH.match(tg.data_path or ""):
+            return None
+        return [("prop", tg.id.name, tg.data_path)]
+    n = {"TRANSFORMS": 1, "LOC_DIFF": 2, "ROTATION_DIFF": 2}.get(t)
+    if n is None:
+        return None
+    out = []
+    for tg in list(var.targets)[:n]:
+        ob = tg.id
+        if ob is None or getattr(ob, "type", None) is None:
+            return None
+        bone = tg.bone_target or ""
+        if bone and (ob.pose is None or bone not in ob.pose.bones):
+            return None
+        out.append(("mw", ob.name, bone))
+    return out
+
+
+def session_probe(kind, obj_name, path):
+    """The session's own value of a probe (originals hold the open scene's result)."""
+    ob = bpy.data.objects[obj_name]
+    if kind == "mw":
+        if path:
+            pb = ob.pose.bones[path]
+            return [x for r in (ob.matrix_world @ pb.matrix) for x in r] + \
+                   [x for r in pb.matrix_basis for x in r]
+        return [x for r in ob.matrix_world for x in r] + [x for r in ob.matrix_basis for x in r]
+    v = ob.path_resolve(path)
+    return [float(x) for x in v] if hasattr(v, "__len__") else [float(v)]
+
+
+def _same_time(a, b):
+    try:
+        return (a.frame_current == b.frame_current
+                and abs(a.frame_subframe - b.frame_subframe) < 1e-9
+                and a.render.frame_map_old == b.render.frame_map_old
+                and a.render.frame_map_new == b.render.frame_map_new)
+    except Exception:
+        return False
+
+
+def trusted_driver_values(scenes, open_scene=None, view_layer=None):
+    """GUARD-01: Python-driver results the user's OWN session already computed that
+    provably apply to every scene in ``scenes``. Returns ``(inject, probes, why)``:
+    ``inject[obj] = [[data_path, index, value], ...]``; ``probes`` are the inputs the
+    isolated Blender must re-read (their values must match the session's for the
+    reuse to stand); ``why[obj]`` says why a Python driver on ``obj`` was not reused.
+    Nothing is executed: expressions are parsed only."""
+    inject, probes, why = {}, set(), {}
+    if open_scene is None:
+        open_scene = getattr(bpy.context, "scene", None)
+    if view_layer is None:
+        view_layer = getattr(bpy.context, "view_layer", None)
+    try:
+        if view_layer is not None and open_scene is not None:
+            bpy.context.evaluated_depsgraph_get()   # results are current
+    except Exception:
+        pass
+    same = open_scene is not None and all(_same_time(sc, open_scene) for sc in scenes)
+    for ob in bpy.data.objects:
+        ad = ob.animation_data
+        for fc in (ad.drivers if ad else []):
+            d = fc.driver
+            if fc.mute or d.type != "SCRIPTED" or d.is_simple_expression:
+                continue
+            reason = None
+            if view_layer is None or view_layer.objects.get(ob.name) != ob:
+                reason = W_NOT_OPEN
+            elif not same:
+                reason = W_FRAME
+            elif getattr(d, "use_self", False) or not pure_expression(
+                    d.expression, [v.name for v in d.variables]):
+                reason = W_EXPR
+            elif not d.is_valid:
+                reason = W_BLOCKED
+            elif not _PROP_PATH.match(fc.data_path or ""):
+                reason = W_INPUT
+            pr = []
+            if reason is None:
+                for var in d.variables:
+                    got = _var_probes(var)
+                    if got is None:
+                        reason = W_INPUT
+                        break
+                    pr.extend(got)
+            value = None
+            if reason is None:
+                try:
+                    v = ob.path_resolve(fc.data_path)
+                    v = v[fc.array_index] if hasattr(v, "__len__") else v
+                    if type(v) not in (int, float) or not math.isfinite(v):
+                        raise ValueError
+                    value = float(v)
+                except Exception:
+                    reason = W_INPUT
+            if reason is not None:
+                why.setdefault(ob.name, reason)
+                continue
+            inject.setdefault(ob.name, []).append([fc.data_path, fc.array_index, value])
+            probes.update(pr)
+    return inject, sorted(probes), why
 
 
 def _parse(stdout):
@@ -149,7 +439,30 @@ def write_snapshot(path):
         raise RuntimeError("snapshot was not written")
 
 
-def evaluate(requests, timeout=TIMEOUT, runner=None):
+def _inject_holds(data, req, inject, probes):
+    """A reused session result stands only if the isolated Blender put every one in
+    place AND re-read every input with the session's own value in every scene."""
+    if not inject:
+        return True
+    if data.get("inject_fail"):
+        return False
+    allp = data.get("probes") if isinstance(data.get("probes"), dict) else {}
+    for s in req:
+        got = allp.get(s) if isinstance(allp.get(s), dict) else {}
+        for kind, on, path in probes:
+            v = got.get("%s|%s|%s" % (kind, on, path))
+            try:
+                mine = session_probe(kind, on, path)
+                if not isinstance(v, list) or len(v) != len(mine) or any(
+                        not isinstance(a, (int, float)) or abs(float(a) - b) > 1e-5
+                        for a, b in zip(v, mine)):
+                    return False
+            except Exception:
+                return False
+    return True
+
+
+def evaluate(requests, timeout=TIMEOUT, runner=None, trusted=None):
     """``requests``: ``{scene_name: [object, ...]}`` (original objects of scenes that
     are not open). Returns an EvalResult. Never raises; any failure leaves every
     requested object in ``unknown`` with a reason."""
@@ -163,6 +476,14 @@ def evaluate(requests, timeout=TIMEOUT, runner=None):
         for s, names in req.items():
             res.unknown.setdefault(s, {}).update({n: reason for n in names})
 
+    if trusted is None:
+        try:
+            scs = [bpy.data.scenes[s] for s in req]
+            trusted = trusted_driver_values(scs)
+        except Exception:
+            trusted = ({}, [], {})
+    inject, probes, why = trusted
+    skip = {(o, dp, ix) for o, items in inject.items() for dp, ix, _v in items}
     binary = getattr(bpy.app, "binary_path", "") or ""
     if runner is None and not os.path.isfile(binary):
         res.error = "no Blender executable to run the evaluation"
@@ -177,8 +498,10 @@ def evaluate(requests, timeout=TIMEOUT, runner=None):
             res.error = "snapshot failed: %s" % exc
             fail_all(R_FAILED)
             return res
-        argv = [binary, "-b", "--factory-startup", snap, "--python-expr", _CHILD,
-                "--", json.dumps(req, ensure_ascii=True)]
+        payload = {"req": req, "inject": inject, "probes": [list(p) for p in probes],
+                   "snap": snap}
+        argv = [binary, "-b", "--factory-startup", "--python-expr", _CHILD,
+                "--", json.dumps(payload, ensure_ascii=True)]
         try:
             if runner is not None:
                 stdout = runner(argv, timeout)
@@ -194,8 +517,14 @@ def evaluate(requests, timeout=TIMEOUT, runner=None):
             res.error = "evaluation returned no valid result"
             fail_all(R_FAILED)
             return res
-        blocked = bool(data.get("autoexec_fail"))
+        rem = data.get("remaining_py")
+        # Python drivers left in the isolated Blender were switched off (never run);
+        # anything they could affect is unverified. A missing count fails closed.
+        blocked = not (type(rem) is int and rem == 0) or bool(data.get("autoexec_fail"))
         scenes = data.get("scenes") if isinstance(data.get("scenes"), dict) else {}
+        inject_ok = _inject_holds(data, req, inject, probes)
+        if not inject_ok:
+            skip = set()
         for s, names in req.items():
             got = scenes.get(s) if isinstance(scenes.get(s), dict) else {}
             for n in names:
@@ -203,9 +532,12 @@ def evaluate(requests, timeout=TIMEOUT, runner=None):
                 ob = objs_by_name.get(n)
                 if not isinstance(v, dict):
                     res.unknown.setdefault(s, {})[n] = R_MISSING
-                elif (blocked and ob is not None and _needs_scripts(ob)) \
+                elif ob is not None and inject and not inject_ok and _needs_scripts(ob):
+                    res.unknown.setdefault(s, {})[n] = "%s; %s" % (R_PY_DRIVER, W_INPUT_DIFF)
+                elif (blocked and ob is not None and _needs_scripts(ob, skip)) \
                         or not v.get("drivers_ok", True):
-                    res.unknown.setdefault(s, {})[n] = R_PY_DRIVER
+                    res.unknown.setdefault(s, {})[n] = "%s; %s" % (
+                        R_PY_DRIVER, _why(ob, why) if ob is not None else W_NONE)
                 else:
                     try:
                         res.values.setdefault(s, {})[n] = {

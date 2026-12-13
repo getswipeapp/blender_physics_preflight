@@ -779,8 +779,9 @@ def c37_output_safety(ctx, mk):
     differ from the scene: a render region, resolution below 100%, Simplify, a
     Cycles time limit, a transparent film written to a format without alpha, the
     Video Sequencer replacing the 3D render (verified with a real render: an
-    enabled Sequencer with a strip outputs the strip, not the scene), and long
-    renders straight to a movie container (a crash loses the whole file)."""
+    enabled Sequencer with a strip outputs the strip, not the scene), long renders
+    straight to a movie container (a crash loses the whole file), and (INV-02) a
+    compositor set to the GPU, which crashed Blender 5.2.3 on a GPU-less machine."""
     if getattr(ctx, "role", "render") != "render":
         return []
     scene = ctx.scene
@@ -824,6 +825,16 @@ def c37_output_safety(ctx, mk):
                       "the 3D scene." % len(strips),
                       hint="Output Properties > Post Processing: turn off Sequencer to "
                            "render the scene."))
+    tree = _compositor_tree(scene)
+    if (r.use_compositing and tree is not None and len(tree.nodes) > 0
+            and getattr(r, "compositor_device", "CPU") == "GPU"):
+        out.append(mk(Status.WARNING, "The compositor is set to run on the GPU (the "
+                      "Blender 5.x default). On a render machine without a usable GPU, "
+                      "Blender can crash when the render starts (seen with Blender 5.2.3 "
+                      "on a GPU-less Windows machine; it renders fine on the CPU).",
+                      hint="Render Properties > Performance > Compositor: set Device to "
+                           "CPU for farm or GPU-less machines, or make sure every render "
+                           "machine has a working GPU."))
     n = len(range(scene.frame_start, scene.frame_end + 1, max(1, scene.frame_step)))
     if getattr(r, "is_movie_format", False) and n > _MOVIE_WARN_FRAMES:
         out.append(mk(Status.WARNING, "%d frames render straight into a movie file: a "

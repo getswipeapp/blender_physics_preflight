@@ -285,6 +285,25 @@ def c18_files_present(ctx, mk):
                 msg = ("%s cache is incomplete: %s."
                        % (e.system, v.note or "a required sub-cache is missing "
                           "frames"))
+            try:
+                start = min(v.required) if v.required else 0
+            except Exception:
+                start = 0
+            if start < 0 and v.missing and (start in v.missing or 0 in v.missing):
+                # INV-01, verified with a real bake: a cache starting on a negative
+                # frame is written without that frame and frame 0, and once the
+                # file is reopened Blender ignores the WHOLE bake ("0 frames on
+                # disk"), so the sim is at rest on every frame, not just those two.
+                out.append(mk(Status.FAIL,
+                              msg + " The cache starts on a negative frame (%d): "
+                              "Blender doesn't write that frame or frame 0, and once "
+                              "the file is reopened it ignores the whole bake, so "
+                              "the simulation stays at rest on EVERY frame (verified "
+                              "with Blender 5.2.3)." % start,
+                              object_name=name,
+                              hint="Start the cache at frame 0 or later (shift the "
+                                   "animation if needed), then re-bake."))
+                continue
             out.append(mk(Status.FAIL,
                           msg + " The render will freeze or re-simulate there.",
                           object_name=name,
