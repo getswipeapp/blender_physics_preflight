@@ -9042,7 +9042,10 @@ def output_physics_render_tests():
     fixtures.reset(); sc = bpy.context.scene; tiny(sc); sc.frame_start = sc.frame_end = 1
     ed = sc.sequence_editor_create()
     strips = ed.strips if hasattr(ed, "strips") else ed.sequences
-    stp = strips.new_effect("Red", "COLOR", channel=1, frame_start=1, length=5)
+    try:
+        stp = strips.new_effect("Red", "COLOR", channel=1, frame_start=1, length=5)
+    except TypeError:   # Blender 4.x: frame_end instead of length
+        stp = strips.new_effect("Red", "COLOR", channel=1, frame_start=1, frame_end=6)
     stp.color = (1.0, 0.0, 0.0)
     sc.render.use_sequencer = True
     sc.render.filepath = os.path.join(tmp, "vse.png")
@@ -9096,6 +9099,7 @@ def output_physics_render_tests():
         pc.use_disk_cache = True
         with bpy.context.temp_override(point_cache=pc, scene=sc, active_object=o, object=o):
             bpy.ops.ptcache.bake(bake=True)
+        flush_native_stdout()
         bpy.ops.wm.save_mainfile()
         sc.frame_set(40)
         sc.render.filepath = os.path.join(d, "r40.png")
@@ -9187,6 +9191,24 @@ EXPECTED_GROUP_COUNTS = {
     "render_basics_tests": 23,
     "output_physics_render_tests": 19,
 }  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 1178
+
+
+
+def flush_native_stdout():
+    """Flush Python AND the C runtime's stdio buffers. Blender's own C output (e.g.
+    point-cache bake progress) is fully buffered when stdout is a pipe and is
+    otherwise flushed only at exit, where it can land INSIDE a line Python wrote
+    (seen on Windows CI: the summary record became '... 1220 totalbake: frame 1 ::
+    40', which the gate correctly rejected as malformed)."""
+    import ctypes
+    sys.stdout.flush()
+    sys.stderr.flush()
+    libs = ("ucrtbase", "msvcrt") if os.name == "nt" else (None,)
+    for name in libs:
+        try:
+            ctypes.CDLL(name).fflush(None)
+        except Exception:
+            pass
 
 
 def main():
@@ -9364,8 +9386,9 @@ def main():
             fails.append("  FAIL  inventory (R18-1): %s" % "; ".join(inv_problems))
 
     print("\n%s" % ("=" * 60))
+    flush_native_stdout()
     print("Blender %s  |  %d passed, %d failed, %d total"
-          % (bpy.app.version_string, passed, failed, total))
+          % (bpy.app.version_string, passed, failed, total), flush=True)
     if fails:
         print("\nFAILURES:")
         for m in fails:
@@ -9396,10 +9419,12 @@ def main():
     # complete-but-short inventory (R18-1/R19-1) independently of this process's
     # own self-report.
     ok_overall = (failed == 0) and consistent and inventory_ok
+    flush_native_stdout()
     print("SUITE_DONE version=%s passed=%d failed=%d total=%d expected=%d "
           "consistent=%s ok=%s"
           % (ver_token, passed, failed, total, expected_total,
-             "yes" if consistent else "no", "yes" if ok_overall else "no"))
+             "yes" if consistent else "no", "yes" if ok_overall else "no"), flush=True)
+    flush_native_stdout()
     # Exit code for CI (belt-and-braces; the gates also parse SUITE_DONE above).
     sys.exit(0 if ok_overall else 1)
 
