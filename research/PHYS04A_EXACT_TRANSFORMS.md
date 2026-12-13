@@ -120,7 +120,8 @@ The object stays "Couldn't verify", never PASS, and the finding says why:
 ## What remains, tracked separately
 
 - **GUARD-01: implemented as a security restriction; owner approval pending** (rev 23 correction: revs 20–22 called it an owner decision in error). See above.
-- **GUARD-02: kept as a fail-closed safeguard** (relayed reviewer recommendation; owner confirmation pending). Reliability work is tracked separately as GUARD-02R in inventory §3a. Candidates: say why a run failed in the finding, scale the timeout to the snapshot size, retry once on a transient failure.
+- **GUARD-02: kept as a fail-closed safeguard** (relayed reviewer recommendation; owner confirmation pending).
+- **GUARD-02R: done (rev 23).** See below.
 
 ## Evidence (rev 19)
 
@@ -128,3 +129,17 @@ The object stays "Couldn't verify", never PASS, and the finding says why:
 - **CI on `2528e17`:** `stale_transform_tests` passed in all 12 jobs (Windows, macOS and Linux × 4.2.9/4.5.9/5.0.1/5.2.3). Runs `49081124015` and `49081128225`.
 
 **CI on `5c6c43a` (rev 20):** 1249/1249 in all 12 jobs (Windows, macOS and Linux × 4.2.9/4.5.9/5.0.1/5.2.3); acceptance 138/138 and real batch proof PASS on all three. Runs `49137845239` (macOS/Linux) and `49137857934` (Windows, temp branch `r6-win-ci`, deleted).
+
+## GUARD-02R: reliability of the isolated evaluation (rev 23)
+
+GUARD-02 stays the fail-closed fallback. GUARD-02R makes it fail less often and say why:
+
+| Failure | Before | Now |
+|---|---|---|
+| Any failure | "the isolated evaluation could not run" | The same text plus the cause: no Blender executable; session too large (size and limit); copy refused (with the error); could not start; did not finish within N seconds; stopped with exit code X; no valid result |
+| Slow evaluation of a large session | Fixed 120 s timeout | 120 s + 0.25 s per MB of snapshot, capped at 900 s |
+| Very large session | Copied and evaluated regardless | Past 4096 MB (judged from the saved file before copying, then from the copy) it is never copied or evaluated |
+| Crash, failure to start, or no result | One attempt | Retried once. A timeout is never retried, because that would only double the wait |
+
+A retry can only succeed through a complete result that passes the same strict ASCII-JSON parse, so it cannot produce a PASS that one attempt could not. Each failure is forced in `guard02r_tests` (13); a mutation run with no retry fails 4 of them and one with no scaling fails the timeout test.
+

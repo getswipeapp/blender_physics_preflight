@@ -8365,8 +8365,8 @@ def stale_transform_tests():
     # 22: GUARD-02 — a failed isolated run falls back to the guard (never a guess)
     r = scene_eval.evaluate({"Sim": [o]}, runner=lambda argv, t: (_ for _ in ()).throw(OSError("boom")))
     add("GUARD-02: a failed isolated evaluation leaves the object unverified (never a guess)",
-        r.unknown.get("Sim", {}).get("Edited") == scene_eval.R_FAILED and not r.values,
-        r.unknown, "R_FAILED")
+        str(r.unknown.get("Sim", {}).get("Edited", "")).startswith(scene_eval.R_FAILED)
+        and not r.values, r.unknown, "R_FAILED (+ cause)")
     real = scene_eval.evaluate
     scene_eval.evaluate = lambda req, **k: real(req, runner=lambda argv, t: "no markers")
     try:
@@ -9387,6 +9387,154 @@ def followup_tripwire_tests():
     return out
 
 
+def guard02r_tests():
+    """GUARD-02R: reliability of the isolated evaluation (PHYS-04a). GUARD-02 stays
+    the fail-closed fallback; these prove (1) the finding names the CAUSE of a
+    failure, (2) the timeout scales with the snapshot, (3) a session past the size
+    cap is never copied or evaluated, (4) a crash or a missing result is retried
+    exactly once, a timeout never is, and (5) a retry that succeeds gives the exact
+    result. Every failure here is forced, so none depends on a slow machine."""
+    import bmesh
+    import glob
+    import json
+    import subprocess
+    from failsafe import engine as eng, scene_eval as se
+    out = []
+
+    def add(label, ok, got, want):
+        out.append(("GUARD-02R " + label, bool(ok), got, want))
+
+    def scene_with_stale():
+        fixtures.reset()
+        sb = bpy.data.scenes.new("Sim")
+        me = bpy.data.meshes.new("R_m")
+        bm = bmesh.new(); bmesh.ops.create_grid(bm, x_segments=2, y_segments=2, size=1.0)
+        bm.to_mesh(me); bm.free()
+        o = bpy.data.objects.new("R", me)
+        o.modifiers.new("Cloth", "CLOTH")
+        sb.collection.objects.link(o)
+        o.scale = (-1.0, 1.0, 1.0); o.keyframe_insert("scale", frame=1)
+        o.scale = (1.0, 1.0, 1.0)
+        return o
+
+    def reason(r):
+        return str(r.unknown.get("Sim", {}).get("R", ""))
+
+    o = scene_with_stale()
+    req = {"Sim": [o]}
+    # 1: the scaled timeout
+    add("timeout = base + 0.25 s/MB, capped",
+        se.scaled_timeout(120, 0) == 120 and se.scaled_timeout(120, 400 * 1048576) == 220
+        and se.scaled_timeout(120, 10 ** 12) == se.MAX_TIMEOUT
+        and se.scaled_timeout(2000, 10 ** 12) == 2000,
+        [se.scaled_timeout(120, 0), se.scaled_timeout(120, 400 * 1048576),
+         se.scaled_timeout(120, 10 ** 12)], [120, 220, se.MAX_TIMEOUT])
+    seen = []
+
+    def spy(argv, t):
+        snap = json.loads(argv[-1])["snap"]
+        seen.append((t, os.path.getsize(snap)))
+        return se._default_runner(argv, t)
+    r = se.evaluate(req, runner=spy)
+    add("the runner gets the timeout scaled to the real snapshot size, and the exact "
+        "result comes back", len(seen) == 1 and seen[0][0] == se.scaled_timeout(se.TIMEOUT, seen[0][1])
+        and r.timeout == seen[0][0] and "R" in r.values.get("Sim", {}),
+        seen, "scaled, exact")
+    # 2: timeout -> no retry, cause named
+    calls = []
+
+    def slow(argv, t):
+        calls.append(t)
+        raise subprocess.TimeoutExpired(argv, t)
+    r = se.evaluate(req, runner=slow)
+    add("a timeout is NOT retried (it would double the wait)", len(calls) == 1 and r.attempts == 1,
+        len(calls), 1)
+    add("…and the finding names it: 'did not finish within N seconds'",
+        reason(r).startswith(se.R_FAILED) and ("did not finish within %d seconds" % calls[0]) in reason(r)
+        and not r.values, reason(r), "R_FAILED (it did not finish within N seconds)")
+    # 3: crash twice -> two attempts, exit code named
+    calls = []
+    r = se.evaluate(req, runner=lambda argv, t: (calls.append(1), ("Segmentation fault", -11))[1])
+    add("a crash is retried exactly once", len(calls) == 2 and r.attempts == 2, len(calls), 2)
+    add("…a persistent crash names the exit code", "exit code -11" in reason(r) and not r.values,
+        reason(r), "exit code -11")
+    # 4: missing result twice
+    calls = []
+    r = se.evaluate(req, runner=lambda argv, t: (calls.append(1), "no markers")[1])
+    add("a missing result is retried once, then named", len(calls) == 2
+        and se.C_NO_RESULT in reason(r), (len(calls), reason(r)), (2, se.C_NO_RESULT))
+    # 5: transient failure then success -> exact result
+    calls = []
+
+    def flaky(argv, t):
+        calls.append(1)
+        if len(calls) == 1:
+            return ("", 3221225477)
+        return se._default_runner(argv, t)
+    r = se.evaluate(req, runner=flaky)
+    v = r.values.get("Sim", {}).get("R")
+    add("a transient crash followed by a good run gives the EXACT result",
+        len(calls) == 2 and v is not None and abs(v["scale"][0] + 1.0) < 1e-6 and not r.unknown,
+        (len(calls), None if v is None else tuple(v["scale"])), (2, (-1.0, 1.0, 1.0)))
+    # 6: process could not start -> retried, cause named
+    calls = []
+
+    def nostart(argv, t):
+        calls.append(1)
+        raise OSError("exec format error")
+    r = se.evaluate(req, runner=nostart)
+    add("a process that cannot start is retried once and named",
+        len(calls) == 2 and "could not be started" in reason(r) and "OSError" in reason(r),
+        (len(calls), reason(r)), (2, "could not be started (OSError …)"))
+    # 7: snapshot refused -> no process at all, cause named
+    calls = []
+    real_ws = se.write_snapshot
+    se.write_snapshot = lambda path: (_ for _ in ()).throw(RuntimeError("disk full"))
+    try:
+        r = se.evaluate(req, runner=lambda argv, t: calls.append(1) or "")
+    finally:
+        se.write_snapshot = real_ws
+    add("a refused snapshot starts no process and names the cause",
+        calls == [] and "could not be copied to a temporary file" in reason(r)
+        and "disk full" in reason(r), (calls, reason(r)), ([], "could not be copied … disk full"))
+    # 8: size cap -> no evaluation, clear message, temp folder removed
+    calls = []
+    real_cap = se.MAX_SNAPSHOT_MB
+    import tempfile as _tf
+    before = set(glob.glob(os.path.join(_tf.gettempdir(), "failsafe_eval_*")))
+    se.MAX_SNAPSHOT_MB = 0
+    try:
+        r = se.evaluate(req, runner=lambda argv, t: calls.append(1) or "")
+    finally:
+        se.MAX_SNAPSHOT_MB = real_cap
+    after = set(glob.glob(os.path.join(_tf.gettempdir(), "failsafe_eval_*")))
+    add("a session past the size cap is not evaluated, says so, and leaves no temp copy",
+        calls == [] and "too large to evaluate in isolation" in reason(r) and after <= before,
+        (calls, reason(r)), ([], "too large … limit"))
+    # 9: no Blender executable
+    real_bin = se._binary
+    se._binary = lambda: "/nonexistent/blender"
+    try:
+        r = se.evaluate(req)
+    finally:
+        se._binary = real_bin
+    add("no Blender executable is named as the cause", se.C_NO_BINARY in reason(r),
+        reason(r), se.C_NO_BINARY)
+    # 10: end to end, the cause reaches the user's finding and it stays UNKNOWN
+    real_ev = se.evaluate
+    se.evaluate = lambda rq, **k: real_ev(rq, runner=slow)
+    try:
+        res = eng.run_all(bpy.context)
+    finally:
+        se.evaluate = real_ev
+    msgs = [x.message for x in res if x.object_name == "R" and x.status == Status.UNKNOWN]
+    add("end to end: the scan's Couldn't verify finding names the cause, never PASS",
+        msgs and all("did not finish within" in m for m in msgs)
+        and worst_for_check(res, 8) != Status.PASS, msgs[:1], "Couldn't verify (… did not finish …)")
+    fixtures.reset()
+    return out
+
+
 def render_readiness_tests():
     """RPF table stakes, checks #28-#32. Every rule is checked against a REAL render
     where it can be (tiny Cycles CPU frame): a check may FAIL only what actually
@@ -10139,13 +10287,14 @@ EXPECTED_GROUP_COUNTS = {
     "multi_scene_tests": 25,
     "stale_transform_tests": 24,
     "guard01_trusted_tests": 21,
+    "guard02r_tests": 13,
     "inv_findings_tests": 8,
     "manifest_tests": 23,
     "cache08_nonascii_tests": 4,
     "particle_render_tests": 13,
     "phys04d_tests": 10,
     "phys04c_tests": 4,
-    "followup_tripwire_tests": 3,
+    "followup_tripwire_tests": 4,
     "render_readiness_tests": 26,
     "render_basics_tests": 23,
     "output_physics_render_tests": 19,
@@ -10269,6 +10418,7 @@ def main():
         ("multi_scene_tests", multi_scene_tests),
         ("stale_transform_tests", stale_transform_tests),
         ("guard01_trusted_tests", guard01_trusted_tests),
+        ("guard02r_tests", guard02r_tests),
         ("inv_findings_tests", inv_findings_tests),
         ("manifest_tests", manifest_tests),
         ("cache08_nonascii_tests", cache08_nonascii_tests),

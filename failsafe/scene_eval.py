@@ -36,12 +36,56 @@ from mathutils import Matrix, Vector
 
 _START = "@@FAILSAFE_EVAL_START@@"
 _END = "@@FAILSAFE_EVAL_END@@"
-TIMEOUT = 120
+TIMEOUT = 120            # base seconds for the isolated evaluation
+# GUARD-02R (reliability of the isolated evaluation; GUARD-02 itself stays the
+# fail-closed fallback). The timeout grows with the snapshot, a session past the
+# size cap is not evaluated at all, a transient failure is retried once, and the
+# finding names the cause.
+SECS_PER_MB = 0.25       # extra seconds per MB of snapshot
+MAX_TIMEOUT = 900        # the scaled timeout never exceeds this (unless the base does)
+MAX_SNAPSHOT_MB = 4096   # larger sessions are left unverified, with a clear reason
+RETRIES = 1              # one retry after a crash or a missing result (not a timeout)
 
 # Reasons an object stays unverified (shown to the user).
 R_PY_DRIVER = ("its transform depends on a Python-expression driver or constraint "
                "chain, and Failsafe never runs a file's own scripts")
 R_FAILED = "the isolated evaluation could not run"
+# GUARD-02R: the cause, appended to R_FAILED in the finding.
+C_NO_BINARY = "no Blender executable was found to run it"
+C_TOO_LARGE = ("the session is too large to evaluate in isolation (%d MB; the limit "
+               "is %d MB)")
+C_SAVE = "the session could not be copied to a temporary file (%s)"
+C_START = "the isolated Blender could not be started (%s)"
+C_TIMEOUT = "it did not finish within %d seconds"
+C_CRASH = "the isolated Blender stopped without a result (exit code %s)"
+C_NO_RESULT = "the isolated Blender returned no valid result"
+
+
+def failed_reason(cause):
+    """The finding text for a failed isolated evaluation: R_FAILED plus the cause."""
+    return "%s (%s)" % (R_FAILED, cause) if cause else R_FAILED
+
+
+def scaled_timeout(base, nbytes):
+    """Seconds allowed for a snapshot of ``nbytes``: ``base`` plus SECS_PER_MB per
+    MB, capped at MAX_TIMEOUT (a base above the cap is kept as given)."""
+    mb = max(0, nbytes) / 1048576.0
+    return int(min(max(base, MAX_TIMEOUT), base + SECS_PER_MB * mb))
+
+
+def _short(exc):
+    msg = str(exc).strip().splitlines()[0] if str(exc).strip() else ""
+    msg = msg.encode("ascii", "replace").decode("ascii")
+    return (type(exc).__name__ + (": " + msg if msg else ""))[:160]
+
+
+def _binary():
+    return getattr(bpy.app, "binary_path", "") or ""
+
+
+def _default_runner(argv, timeout):
+    p = subprocess.run(argv, capture_output=True, timeout=timeout)
+    return p.stdout.decode("utf-8", errors="replace"), p.returncode
 # GUARD-01 (a security restriction; permanence awaits the owner's decision). Failsafe
 # never runs a file's scripts, but it may REUSE a Python driver's result that the
 # user's own session already computed, when that result provably applies to the
@@ -154,6 +198,8 @@ class EvalResult:
         self.values = {}
         self.unknown = {}
         self.error = None
+        self.attempts = 0
+        self.timeout = None
 
 
 def _chain(obj):
@@ -472,7 +518,9 @@ def evaluate(requests, timeout=TIMEOUT, runner=None, trusted=None):
         return res
     objs_by_name = {o.name: o for objs in requests.values() for o in objs}
 
-    def fail_all(reason):
+    def fail_all(cause):
+        res.error = cause
+        reason = failed_reason(cause)
         for s, names in req.items():
             res.unknown.setdefault(s, {}).update({n: reason for n in names})
 
@@ -484,38 +532,60 @@ def evaluate(requests, timeout=TIMEOUT, runner=None, trusted=None):
             trusted = ({}, [], {})
     inject, probes, why = trusted
     skip = {(o, dp, ix) for o, items in inject.items() for dp, ix, _v in items}
-    binary = getattr(bpy.app, "binary_path", "") or ""
+    binary = _binary()
     if runner is None and not os.path.isfile(binary):
-        res.error = "no Blender executable to run the evaluation"
-        fail_all(R_FAILED)
+        fail_all(C_NO_BINARY)
+        return res
+    cap = int(MAX_SNAPSHOT_MB) * 1048576
+    try:
+        on_disk = os.path.getsize(bpy.data.filepath) if bpy.data.filepath else 0
+    except OSError:
+        on_disk = 0
+    if on_disk > cap:
+        # The saved file alone is past the cap (a snapshot is uncompressed, so at
+        # least as large): don't write a copy of it at all.
+        fail_all(C_TOO_LARGE % (on_disk // 1048576, MAX_SNAPSHOT_MB))
         return res
     tmp = tempfile.mkdtemp(prefix="failsafe_eval_")
     try:
         snap = os.path.join(tmp, "snapshot.blend")
         try:
             write_snapshot(snap)
+            size = os.path.getsize(snap)
         except Exception as exc:
-            res.error = "snapshot failed: %s" % exc
-            fail_all(R_FAILED)
+            fail_all(C_SAVE % _short(exc))
             return res
+        if size > cap:
+            fail_all(C_TOO_LARGE % (size // 1048576, MAX_SNAPSHOT_MB))
+            return res
+        t = scaled_timeout(timeout, size)
+        res.timeout = t
         payload = {"req": req, "inject": inject, "probes": [list(p) for p in probes],
                    "snap": snap}
         argv = [binary, "-b", "--factory-startup", "--python-expr", _CHILD,
                 "--", json.dumps(payload, ensure_ascii=True)]
-        try:
-            if runner is not None:
-                stdout = runner(argv, timeout)
-            else:
-                p = subprocess.run(argv, capture_output=True, timeout=timeout)
-                stdout = p.stdout.decode("utf-8", errors="replace")
-        except Exception as exc:
-            res.error = "evaluation process failed: %s" % exc
-            fail_all(R_FAILED)
-            return res
-        data = _parse(stdout)
+        run = runner if runner is not None else _default_runner
+        data, cause = None, C_NO_RESULT
+        for _attempt in range(1 + max(0, int(RETRIES))):
+            res.attempts += 1
+            rc = None
+            try:
+                out = run(argv, t)
+            except subprocess.TimeoutExpired:
+                # Not transient: a retry would only double the wait.
+                cause = C_TIMEOUT % t
+                break
+            except Exception as exc:
+                cause = C_START % _short(exc)
+                continue
+            if isinstance(out, tuple):
+                out, rc = out[0], (out[1] if len(out) > 1 else None)
+            data = _parse(out if isinstance(out, str) else "")
+            if data is not None:
+                break
+            cause = C_CRASH % rc if rc not in (None, 0) else C_NO_RESULT
         if data is None:
-            res.error = "evaluation returned no valid result"
-            fail_all(R_FAILED)
+            fail_all(cause)
             return res
         rem = data.get("remaining_py")
         # Python drivers left in the isolated Blender were switched off (never run);
