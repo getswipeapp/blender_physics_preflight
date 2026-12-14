@@ -168,7 +168,7 @@ def build(d):
     register_addon()
     grey = (0.2, 0.2, 0.2, 1.0)
     for name in SCENARIOS:
-        sc = _base_scene("BLENDER_WORKBENCH" if name == "comp" else "CYCLES")
+        sc = _base_scene("CYCLES")   # Workbench/EEVEE need a GPU (Windows CI has none)
         if name == "eevee":
             sc.render.engine = ("BLENDER_EEVEE_NEXT" if "BLENDER_EEVEE_NEXT" in {
                 e.identifier for e in
@@ -218,7 +218,8 @@ def build(d):
             md = ob.modifiers.new("GN", "NODES")
             md.node_group = tree
         elif name == "comp":
-            _plane(sc, _emission_material("Mat", grey))
+            # dark, so the add-on's invert is unmistakable (about 0.15 -> 0.85)
+            _plane(sc, _emission_material("Mat", (0.02, 0.02, 0.02, 1.0)))
             if hasattr(sc, "compositing_node_group"):
                 t = bpy.data.node_groups.new("Comp", "CompositorNodeTree")
                 sc.compositing_node_group = t
@@ -254,6 +255,12 @@ def render(d, mode, out_json, only):
         sc.render.filepath = png
         sc.render.image_settings.file_format = "PNG"
         rec = {}
+        if mode == "without":
+            # #39 first, written before rendering: a render crash can't lose it.
+            res = engine.run_all(bpy.context)
+            rec["c39"] = [[r.status, r.message] for r in res if r.check_id == 39]
+            with open(out_json, "w", encoding="utf-8") as fh:
+                json.dump({name: rec}, fh)
         try:
             bpy.ops.render.render(write_still=True)
             img = bpy.data.images.load(png)
@@ -263,9 +270,6 @@ def render(d, mode, out_json, only):
             rec["pixel"] = [round(v, 3) for v in px[i:i + 3]]
         except Exception as exc:
             rec["render_error"] = str(exc)
-        if mode == "without":
-            res = engine.run_all(bpy.context)
-            rec["c39"] = [[r.status, r.message] for r in res if r.check_id == 39]
         result[name] = rec
     with open(out_json, "w", encoding="utf-8") as fh:
         json.dump(result, fh)

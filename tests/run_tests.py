@@ -10653,8 +10653,9 @@ def rpf07_addon_tests():
                     store.update(json.load(open(j, encoding="utf-8")))
                 except Exception:
                     diag["%s/%s" % (n, mode)] = (rc, tail)
-        win_eevee = sys.platform == "win32" and any(k.startswith("eevee/")
-                                                    for k in diag)
+        win_eevee = sys.platform == "win32" and (
+            any(k.startswith("eevee/") for k in diag)
+            or "pixel" not in w.get("eevee", {}) or "pixel" not in o.get("eevee", {}))
         bad = {k: v for k, v in diag.items()
                if not (win_eevee and k.startswith("eevee/"))}
         bad.update({k: v.get("render_error") for src in (w, o) for k, v in src.items()
