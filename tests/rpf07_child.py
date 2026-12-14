@@ -2,7 +2,7 @@
 """RPF-07 ground truth helper, run in child Blenders by run_tests.rpf07_addon_tests.
 
     blender -b --factory-startup -Y -P tests/rpf07_child.py -- build  <dir>
-    blender -b --factory-startup -Y -P tests/rpf07_child.py -- render <dir> with|without <out.json>
+    blender -b --factory-startup -Y -P tests/rpf07_child.py -- render <dir> with|without <out.json> <scenario>
 
 ``build`` registers a tiny stand-in "add-on" (custom shader, compositor and Geometry
 Nodes group nodes, a custom node tree type) and saves one .blend per scenario.
@@ -238,14 +238,15 @@ def build(d):
         bpy.ops.wm.save_as_mainfile(filepath=os.path.join(d, name + ".blend"))
 
 
-def render(d, mode, out_json):
+def render(d, mode, out_json, only):
+    """One scenario per process, so a crash in one can't hide the others."""
     if mode == "with":
         register_addon()
     else:
         sys.path.insert(0, ROOT)
         from failsafe import engine
     result = {}
-    for name in SCENARIOS:
+    for name in [only]:
         bpy.ops.wm.open_mainfile(filepath=os.path.join(d, name + ".blend"),
                                  load_ui=False, use_scripts=False)
         sc = bpy.context.scene
@@ -273,4 +274,4 @@ def render(d, mode, out_json):
 if ARGS[0] == "build":
     build(ARGS[1])
 elif ARGS[0] == "render":
-    render(ARGS[1], ARGS[2], ARGS[3])
+    render(ARGS[1], ARGS[2], ARGS[3], ARGS[4])

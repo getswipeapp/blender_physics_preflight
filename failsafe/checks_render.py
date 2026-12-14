@@ -1160,14 +1160,44 @@ def c38_physics_vs_render(ctx, mk):
 
 
 # ---- #39 add-on dependencies (RPF-07) ----------------------------------------
-# Ground truth (5.2.3, real renders; research/RPF_TABLE_STAKES.md "RPF-07"): a node
-# whose add-on isn't installed reloads as ``NodeUndefined`` and a node tree of an
-# add-on tree type as ``NodeTreeUndefined``.
-#   * in a material (Cycles and EEVEE) the node's contribution silently disappears;
-#   * in the compositor the output goes black;
-#   * a Geometry Nodes custom group still evaluates (the render is unchanged).
-# So an undefined node that FEEDS a material/world/light output or the compositor's
-# output is a FAIL; anything else is a dependency WARNING.
+# A node whose add-on isn't installed reloads as ``NodeUndefined`` and a node tree of
+# an add-on tree type as ``NodeTreeUndefined``. Whether such a node, when it feeds
+# what renders, CHANGES the render depends on the Blender version and the engine.
+# Real renders with and without a stand-in add-on (research/RPF_TABLE_STAKES.md
+# "RPF-07"; re-proved on every CI version by rpf07_addon_tests):
+#
+#   version   Cycles material   EEVEE material   compositor   Geometry Nodes group
+#   4.2       changes           unchanged        unchanged    object disappears
+#   4.5       changes           unchanged        changes      unchanged
+#   5.0       unchanged         unchanged        changes      unchanged
+#   5.2       changes           changes          changes      unchanged
+#
+# So: proven change -> FAIL; proven unchanged -> WARNING (a dependency); a Blender
+# version not in the table -> Couldn't verify. Never a PASS while such a node feeds
+# the render.
+_UNDEF_EFFECT = {
+    (4, 2): {"cycles": True, "eevee": False, "compositor": False, "geometry": True},
+    (4, 5): {"cycles": True, "eevee": False, "compositor": True, "geometry": False},
+    (5, 0): {"cycles": False, "eevee": False, "compositor": True, "geometry": False},
+    (5, 2): {"cycles": True, "eevee": True, "compositor": True, "geometry": False},
+}
+
+
+def undefined_effect(context, version=None):
+    """True: the render changes; False: it renders as made; None: not known for
+    this Blender version. ``context`` is cycles/eevee/compositor/geometry."""
+    v = tuple((version or bpy.app.version)[:2])
+    return _UNDEF_EFFECT.get(v, {}).get(context)
+
+
+def _engine_context(scene):
+    eng = scene.render.engine
+    if eng == "CYCLES":
+        return "cycles"
+    if eng.startswith("BLENDER_EEVEE"):
+        return "eevee"
+    return None    # Workbench and others don't render node materials
+
 
 _UNDEF_CAP = 20
 
@@ -1290,22 +1320,25 @@ def _names(items):
 
 
 @check(39, "Every node comes from Blender or an installed add-on", GROUP_RENDER,
-       name_bad="The render will lose a node from a missing add-on",
-       name_warn="The scene uses an add-on that isn't installed")
+       name_bad="The render will change: a node's add-on isn't installed",
+       name_warn="The scene uses an add-on that isn't installed",
+       name_unknown="A node from a missing add-on: its effect couldn't be verified")
 def c39_addon_dependencies(ctx, mk):
     if _role(ctx) != ROLE_RENDER:
         return []
     out = []
     scene = ctx.scene
+    ver = "%d.%d" % tuple(bpy.app.version[:2])
     layers = [v for v in scene.view_layers if getattr(v, "use", True)] or \
         list(scene.view_layers)[:1]
     lflags = [_layer_collection_flags(v) for v in layers]
     reported = set()   # trees already judged against a render output
-    checked = 0
-    walked = set()     # group trees inside those, already covered by a FAIL walk
+    walked = set()     # group trees inside those
     warn = []
+    checked = 0
+    shader_ctx = _engine_context(scene)
 
-    def fail_tree(kind, idb, tree, starts, obj=None):
+    def judge(kind, idb, tree, starts, context, obj=None):
         hit = undefined_feeding(tree, starts, trees=walked)
         reported.add(tree.as_pointer())
         if not hit:
@@ -1313,22 +1346,31 @@ def c39_addon_dependencies(ctx, mk):
             if idle:
                 warn.append("%s '%s' (%s, not connected to its output)" % (
                     kind.lower(), idb.name, _names(idle)))
-        if hit:
-            one = len(hit) == 1
-            what = ("node " if one else "nodes ") + _names(hit)
-            if kind == "Compositor":
-                why = ("The compositor can't run %s, so the composited frame comes "
-                       "out wrong (it rendered black in testing)." % (
-                           "it" if one else "them"))
-            else:
-                why = ("Blender can't run %s, so the %s renders differently "
-                       "from how it was made, with no error." % (
-                           "it" if one else "them", kind.lower()))
-            out.append(mk(Status.FAIL, "%s '%s' uses %s from an add-on that isn't "
-                          "installed. %s" % (kind, idb.name, what, why),
-                          object_name=obj,
-                          hint="Install and enable the add-on that provides it, or "
-                               "replace the node with built-in nodes."))
+            return
+        one = len(hit) == 1
+        what = ("node " if one else "nodes ") + _names(hit)
+        head = "%s '%s' uses %s from an add-on that isn't installed" % (
+            kind, idb.name, what)
+        hint = ("Install and enable the add-on that provides it, or replace it "
+                "with built-in nodes.")
+        effect = undefined_effect(context) if context else False
+        if effect is True:
+            out.append(mk(Status.FAIL, "%s. In Blender %s it doesn't render as made: "
+                          "%s, with no error." % (head, ver, {
+                              "geometry": "the geometry it makes is missing",
+                              "compositor": "the composited frame comes out wrong",
+                          }.get(context, "the %s renders without it" % kind.lower())),
+                          object_name=obj, hint=hint))
+        elif effect is False:
+            why = ("this engine doesn't render node materials" if context is None
+                   else "Blender %s still renders it as made" % ver)
+            warn.append("%s '%s' (%s; %s, but other Blender versions don't)" % (
+                kind.lower(), idb.name, _names(hit), why))
+        else:
+            out.append(mk(Status.UNKNOWN, "%s. Whether Blender %s renders it as made "
+                          "couldn't be verified: other versions either drop it "
+                          "silently or keep it." % (head, ver),
+                          object_name=obj, hint=hint))
 
     mats = {}
     for o in scene.objects:
@@ -1338,28 +1380,35 @@ def c39_addon_dependencies(ctx, mk):
         for md in o.modifiers:
             if md.type == "NODES" and md.show_render:
                 cands.extend(_modifier_materials(md))
+                g = md.node_group
+                if g is not None and g.as_pointer() not in reported:
+                    checked += 1
+                    judge("Geometry Nodes", g, g,
+                          [x for x in g.nodes if x.type == "GROUP_OUTPUT"],
+                          "geometry", o.name)
         for m in cands:
             if m is not None and m.use_nodes and m.node_tree is not None:
                 mats.setdefault(m.as_pointer(), (m, o.name))
         if o.type == "LIGHT" and getattr(o.data, "use_nodes", False) \
-                and o.data.node_tree is not None:
+                and o.data.node_tree is not None \
+                and o.data.node_tree.as_pointer() not in reported:
             checked += 1
-            if o.data.node_tree.as_pointer() not in reported:
-                fail_tree("Light", o.data, o.data.node_tree,
-                          _shader_outputs(o.data.node_tree), o.name)
+            judge("Light", o.data, o.data.node_tree,
+                  _shader_outputs(o.data.node_tree), shader_ctx, o.name)
     for m, oname in mats.values():
         checked += 1
-        fail_tree("Material", m, m.node_tree, _shader_outputs(m.node_tree), oname)
+        judge("Material", m, m.node_tree, _shader_outputs(m.node_tree), shader_ctx,
+              oname)
     w = scene.world
     if w is not None and getattr(w, "use_nodes", False) and w.node_tree is not None:
         checked += 1
-        fail_tree("World", w, w.node_tree, _shader_outputs(w.node_tree))
+        judge("World", w, w.node_tree, _shader_outputs(w.node_tree), shader_ctx)
     ct = _compositor_tree(scene)
     if ct is not None and getattr(scene.render, "use_compositing", True):
         checked += 1
-        fail_tree("Compositor", ct, ct, _compositor_outputs(ct))
+        judge("Compositor", ct, ct, _compositor_outputs(ct), "compositor")
 
-    # Everything else: a dependency, not a proven render break.
+    # Everything else: a dependency that doesn't feed this render.
     for t in bpy.data.node_groups:
         if t.bl_idname == "NodeTreeUndefined":
             warn.append("node tree '%s' (its add-on's tree type)" % t.name)
@@ -1368,22 +1417,22 @@ def c39_addon_dependencies(ctx, mk):
             continue
         hit = [x for x in _undefined_anywhere(t) if " > " not in x]
         if hit:
-            warn.append("node group '%s' (%s)" % (t.name, _names(hit)))
+            warn.append("node group '%s' (%s, not used by this render)" % (
+                t.name, _names(hit)))
     for coll, kind in ((bpy.data.materials, "material"), (bpy.data.worlds, "world"),
                        (bpy.data.lights, "light")):
         for idb in coll:
             tree = getattr(idb, "node_tree", None)
             if tree is None or tree.as_pointer() in reported:
                 continue
-            hit = undefined_feeding(tree, _shader_outputs(tree))
-            hit = hit or [x for x in _undefined_anywhere(tree) if " > " not in x]
+            hit = [x for x in _undefined_anywhere(tree) if " > " not in x] or \
+                undefined_feeding(tree, _shader_outputs(tree))
             if hit:
-                warn.append("%s '%s' (%s)" % (kind, idb.name, _names(hit)))
+                warn.append("%s '%s' (%s, not used by this render)" % (
+                    kind, idb.name, _names(hit)))
     if warn:
         out.append(mk(Status.WARNING, "This file uses data from an add-on that isn't "
-                      "installed: %s. None of it feeds a material, world, light or "
-                      "compositor output this render uses (Blender still evaluates "
-                      "Geometry Nodes groups from a missing add-on), but it can't be "
+                      "installed: %s. It doesn't change this render, but it can't be "
                       "edited, and anything the add-on drives won't update." % "; ".join(
                           warn[:_UNDEF_CAP]),
                       hint="Install and enable the add-on, or remove what depends "

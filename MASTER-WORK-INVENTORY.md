@@ -4,13 +4,17 @@
 > spend.** Planning/reconciliation document, not a release.
 >
 > **Rev 26 (2026-12-14): RPF-07 DONE (#39, add-on dependencies); SEC-01 fix built on its own frozen candidate.**
-> - **RPF-07, check #39.** A node whose add-on isn't installed reloads as `NodeUndefined`, and an add-on node tree type as `NodeTreeUndefined`. Real renders on 5.2.3 show what that does:
->   - in a Cycles or EEVEE material, the node's contribution silently disappears; inside a node group, the material renders black;
->   - a material assigned by Geometry Nodes behaves the same way;
->   - in the compositor, the frame renders black;
->   - a Geometry Nodes custom group **still evaluates**, and the render is unchanged.
+> - **RPF-07, check #39.** A node whose add-on isn't installed reloads as `NodeUndefined`. Whether it changes the render **depends on the Blender version and engine**, per real renders on all 4 CI versions (`research/RPF_TABLE_STAKES.md`):
+>   - **Cycles material:** changes, except on 5.0, where it renders unchanged.
+>   - **EEVEE material:** changes only on 5.2.
+>   - **Compositor:** changes, except on 4.2.
+>   - **Geometry Nodes group:** the object disappears on 4.2, and renders unchanged elsewhere.
 >
->   #39 therefore **FAILs** a missing-add-on node only when it feeds a material, world, light or compositor output that this render uses, looking inside node groups and following unmuted links. Everything else is a **WARNING**: a muted link, an unconnected node, a hidden object, a Geometry Nodes group, an add-on tree type. `rpf07_addon_tests` (24) re-proves each rule with real renders with and without a stand-in add-on, on every CI version. `REGISTERED_CHECKS` is 39 and the acceptance literals are 39: **a certification-layer change for the next frozen candidate.** Suite 1350 → 1374 on this branch. Render preflight 72.5 → 77.5% (+0.80). **Total 61.12%.**
+>   #39 uses that measured table: a proven change is a **FAIL**, a proven no-change is a **WARNING**, and an unmeasured version is **Couldn't verify**. A node that doesn't feed the render is a WARNING: muted, unconnected, hidden, unused, or an add-on tree type.
+>
+>   The first push assumed 5.2.3 behaviour everywhere. CI caught that, and it was corrected before any frozen candidate.
+>
+>   `rpf07_addon_tests` (24) re-proves the running version's row with real renders. `REGISTERED_CHECKS` is 39 and the acceptance literals are 39: **a certification-layer change for the next frozen candidate.** Suite 1350 → 1374 on this branch. Render preflight 72.5 → 77.5% (+0.80). **Total 61.12%.**
 > - **SEC-01.** Keith authorized the fix on 2026-12-14. It is built on `rpf-sec01-fix` as candidate **`6af944c`**, on top of `ebb820a`. Builder CI is 12/12 at 1315; that is builder-reported, **not** independent verification. Status: **frozen, pending independent review and later integration.** This branch keeps its audit tripwires until the fix is integrated. Not scored.
 >
 > **Rev 25 (2026-12-14): RPF-12b DONE, OpenVDB volumes in #28.** Before this, #28 did not check volumes at all: a missing `.vdb` passed. Now every volume file, and every frame of a volume sequence that the render reads, is verified. The frame rule is a port of Blender's `volume_sequence_frame` (the same in 4.2.9 and 5.2.3). It is proven against Blender's own evaluated `grids.frame` and the file it opens: 360 cases, 4 modes, including negative frames.
@@ -535,7 +539,7 @@ additions are **appended** as RPF-11..18 — no existing ID was reused for new w
 | RPF-04 | Meshes in a render-excluded/hidden collection | **DONE 2026-12-13** (#33, with RPF-19) | P1 | PHYS-04 | Renderable objects in excluded collections flagged | — | 0.5–1 |
 | RPF-05 | Absolute paths on images/libs/sounds/clips (extend #22) | **DONE 2026-12-13** (#34; sim caches stay with #22) | P1 | — | Portability beyond caches | `#22` | 1 |
 | RPF-06 | Unpacked external data warning | **DONE 2026-12-13** (#34 states external vs packed counts) | P1 | — | Packed-vs-unpacked status surfaced | — | 1 |
-| RPF-07 | Add-on dependency detection (nodes from non-built-in add-ons) | **DONE 2026-12-14** (#39. FAIL when a node from a missing add-on feeds a material, world, light or compositor output the render uses, including through node groups and Geometry Nodes-assigned materials; WARNING for muted, unconnected or hidden cases, Geometry Nodes custom groups, which still evaluate, and add-on tree types. Ground truth: real renders with and without a stand-in add-on, `rpf07_addon_tests` 24, on every CI version) | P2 | — | Scene depends on a non-shipped add-on → flagged | — | 2–3 |
+| RPF-07 | Add-on dependency detection (nodes from non-built-in add-ons) | **DONE 2026-12-14** (#39. A node from a missing add-on that feeds the render is judged with a per-version table measured by real renders: proven change → FAIL, proven unchanged → WARNING, unmeasured version → Couldn't verify. Not feeding the render → WARNING. `rpf07_addon_tests` 24 re-proves the running version's row on every CI version) | P2 | — | Scene depends on a non-shipped add-on → flagged | — | 2–3 |
 | RPF-08 | Material health (broken links, empty slots, colorspace) | OUTSTANDING | P2 | — | Broken/empty material + colorspace mismatches | — | 3–5 |
 | RPF-09 | Output/format/resolution safety (scope extended by COMP-04: alpha-in-format, video container, render region, res < 100%, Simplify, time limit, Sequencer override) | **DONE 2026-12-13** (#37: region, resolution %, Simplify, time limit, alpha vs format, the Sequencer replacing the render (real-render ground truth), long renders to a movie) | **P1** (was P2) | — | Risky format/resolution/compositor-output combos | — | 2–3 |
 | RPF-10 | Workflow profiles (Animation/Still/Game/ArchViz/3D-Print/Farm) | OUTSTANDING | P2 | RPF-01..09, RPF-11..18 | Named check-set presets gate differently | — | 3–4 |
