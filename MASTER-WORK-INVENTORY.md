@@ -3,6 +3,16 @@
 > **DRAFT for independent review. Nothing here authorizes a merge, publication, or
 > spend.** Planning/reconciliation document, not a release.
 >
+> **Rev 26 (2026-12-14): RPF-07 DONE (#39, add-on dependencies); SEC-01 fix built on its own frozen candidate.**
+> - **RPF-07, check #39.** A node whose add-on isn't installed reloads as `NodeUndefined`, and an add-on node tree type as `NodeTreeUndefined`. Real renders on 5.2.3 show what that does:
+>   - in a Cycles or EEVEE material, the node's contribution silently disappears; inside a node group, the material renders black;
+>   - a material assigned by Geometry Nodes behaves the same way;
+>   - in the compositor, the frame renders black;
+>   - a Geometry Nodes custom group **still evaluates**, and the render is unchanged.
+>
+>   #39 therefore **FAILs** a missing-add-on node only when it feeds a material, world, light or compositor output that this render uses, looking inside node groups and following unmuted links. Everything else is a **WARNING**: a muted link, an unconnected node, a hidden object, a Geometry Nodes group, an add-on tree type. `rpf07_addon_tests` (24) re-proves each rule with real renders with and without a stand-in add-on, on every CI version. `REGISTERED_CHECKS` is 39 and the acceptance literals are 39: **a certification-layer change for the next frozen candidate.** Suite 1350 → 1374 on this branch. Render preflight 72.5 → 77.5% (+0.80). **Total 61.12%.**
+> - **SEC-01.** Keith authorized the fix on 2026-12-14. It is built on `rpf-sec01-fix` as candidate **`6af944c`**, on top of `ebb820a`. Builder CI is 12/12 at 1315; that is builder-reported, **not** independent verification. Status: **frozen, pending independent review and later integration.** This branch keeps its audit tripwires until the fix is integrated. Not scored.
+>
 > **Rev 25 (2026-12-14): RPF-12b DONE, OpenVDB volumes in #28.** Before this, #28 did not check volumes at all: a missing `.vdb` passed. Now every volume file, and every frame of a volume sequence that the render reads, is verified. The frame rule is a port of Blender's `volume_sequence_frame` (the same in 4.2.9 and 5.2.3). It is proven against Blender's own evaluated `grids.frame` and the file it opens: 360 cases, 4 modes, including negative frames.
 >
 > Real Cycles renders show that a missing needed `.vdb` renders **no smoke, with exit code 0 and no message**, and that motion blur reads no neighbouring frame. Ping-pong over a 1-frame sequence is a **FAIL**: Blender divides by zero there and **crashes on x86-64** (Windows CI: `EXCEPTION_INT_DIVIDE_BY_ZERO`; a ground-truth child process records it per CPU). The upload manifest lists volume frames too. `rpf12b_volume_tests` +17; suite 1333 → 1350. CI on `8270474`: Windows `49315211352` 4/4; macOS/Linux `49315195134`: Linux 4/4, macOS 4.2.9 and 5.2.3 pass; every job that ran passed 1350/1350. **macOS 4.5.9 and 5.0.1 have not run yet:** GitHub could not assign a macOS runner ("not acquired … capacity") on 3 attempts, so 0 steps ran. The 12/12 is pending a re-run.
@@ -485,7 +495,7 @@ These are tracked separately from features. **None of them counts as feature com
 | GUARD-01 | PHYS-04a, `scene_eval` | A non-open scene's transform depends on a **Python-expression driver** whose result can't be reused from the user's own session (or a constraint or vertex parent while one is switched off) | "Couldn't verify", with the specific reason (not open in the session, different frame, impure expression, an input that can or does differ, errored in the session) | **Implemented as a security restriction on a reviewer recommendation relayed 2026-12-13. Not an explicit owner decision: whether it is permanent policy awaits Keith** (corrected rev 23; revs 20–22 recorded it as an owner decision in error). Reuse of trusted session results implemented (rev 20); the isolated Blender runs no Python at all (appends, never opens; every Python driver switched off) | **IMPLEMENTED — owner approval pending** (fails closed either way; `guard01_trusted_tests` 21, policy regression `POLICY GUARD-01`) |
 | GUARD-02 | PHYS-04a, `scene_eval` | The isolated evaluation can't run (no executable, save refused, timeout, invalid result) | "Couldn't verify" for the affected objects | Every failure mode enumerated and regression-covered (done). **Reviewer recommendation (relayed 2026-12-13, not an owner decision): keep as a fail-closed safeguard.** | KEPT (safeguard; owner confirmation pending) |
 | GUARD-02R | PHYS-04a, `scene_eval` | Reliability of the isolated evaluation (reviewer recommendation relayed 2026-12-13: "investigate reliability improvements separately") | The "Couldn't verify" finding names the cause: no Blender executable, session too large, copy refused, could not start, timed out after N s, stopped with exit code X, no valid result | **Done rev 23:** cause in the finding; timeout = 120 s + 0.25 s/MB of snapshot (cap 900 s); sessions past 4096 MB are never copied or evaluated; one retry after a crash, a failure to start or a missing result, never after a timeout. Every failure is forced in `guard02r_tests` (13), including a transient crash followed by an exact result, and mutation-checked (no retry, no scaling) | **CLOSED** (rev 23; GUARD-02 itself stays the fail-closed fallback) |
-| SEC-01 | Batch, `failsafe/batch.py` `build_child_argv`; **also (rev 24 audit) `failsafe/cli.py` `--in-process` `open_mainfile`, and the documented `blender -b f.blend --python-expr …` command** | A batch scan in the installed (render-farm) case of a `.blend` with auto-run scripts, when the user's preferences enable auto-run | **The scanned file's scripts run inside the worker** (runtime-confirmed on 5.2.3 with a registered text block; `-Y` stops it). Present since the batch isolation work (`d232345` has the same argv); found by the builder 2026-12-13 | The worker always passes `-Y`; the in-process open passes `use_scripts=False`; the docs add `-Y`; the 3 runtime tripwires in `sec01_audit_tests` flip to "nothing runs" regressions on every version and OS | **OPEN — P0 security.** `batch.py` is frozen under the AUTO-05 review; **owner decides** whether to fold it into AUTO-05 (restarts that review) or fix it right after |
+| SEC-01 | Batch, `failsafe/batch.py` `build_child_argv`; **also (rev 24 audit) `failsafe/cli.py` `--in-process` `open_mainfile`, and the documented `blender -b f.blend --python-expr …` command** | A batch scan in the installed (render-farm) case of a `.blend` with auto-run scripts, when the user's preferences enable auto-run | **The scanned file's scripts run inside the worker** (runtime-confirmed on 5.2.3 with a registered text block; `-Y` stops it). Present since the batch isolation work (`d232345` has the same argv); found by the builder 2026-12-13 | The worker always passes `-Y`; the in-process open passes `use_scripts=False`; the docs add `-Y`; the 3 runtime tripwires in `sec01_audit_tests` flip to "nothing runs" regressions on every version and OS | **FIX BUILT, PENDING REVIEW — P0 security.** Owner-authorized 2026-12-14. Frozen candidate `6af944c` on `rpf-sec01-fix` (on top of `ebb820a`): worker `-Y`, `use_scripts=False`, `-Y` in every documented command, `sec01_regression_tests` (14). Builder CI 12/12 (not independent). This branch keeps its tripwires until integration |
 | INV-01 | PHYS-05, #17/#18/#20 | Point cache with a **negative start frame**: Blender 5.2.3 writes no file for the start frame or for frame 0 | FAIL | **Resolved rev 20: a TRUE FAIL.** A fresh Blender reopening the file reports "0 frames on disk" and ignores the WHOLE bake (at rest on every frame, even frames whose files exist; also with negative frames enabled before loading). #18 now says so. `inv_findings_tests` re-checks the ground truth on every CI version, so a Blender that reads such a cache would fail the suite and reopen this | **CLOSED** |
 | INV-02 | RPF-16, #37 | Blender 5.x's compositor defaults to the **GPU**; rendering a scene with a compositor tree on a GPU-less machine **crashes Blender** (bisected on the Windows runner) | WARNING (#37) | **Resolved rev 20 as a check:** #37 warns when compositing is on, the tree has nodes and the device is GPU; not for CPU, an empty tree or compositing off | **CLOSED** (part of RPF-16) |
 
@@ -525,7 +535,7 @@ additions are **appended** as RPF-11..18 — no existing ID was reused for new w
 | RPF-04 | Meshes in a render-excluded/hidden collection | **DONE 2026-12-13** (#33, with RPF-19) | P1 | PHYS-04 | Renderable objects in excluded collections flagged | — | 0.5–1 |
 | RPF-05 | Absolute paths on images/libs/sounds/clips (extend #22) | **DONE 2026-12-13** (#34; sim caches stay with #22) | P1 | — | Portability beyond caches | `#22` | 1 |
 | RPF-06 | Unpacked external data warning | **DONE 2026-12-13** (#34 states external vs packed counts) | P1 | — | Packed-vs-unpacked status surfaced | — | 1 |
-| RPF-07 | Add-on dependency detection (nodes from non-built-in add-ons) | OUTSTANDING | P2 | — | Scene depends on a non-shipped add-on → flagged | — | 2–3 |
+| RPF-07 | Add-on dependency detection (nodes from non-built-in add-ons) | **DONE 2026-12-14** (#39. FAIL when a node from a missing add-on feeds a material, world, light or compositor output the render uses, including through node groups and Geometry Nodes-assigned materials; WARNING for muted, unconnected or hidden cases, Geometry Nodes custom groups, which still evaluate, and add-on tree types. Ground truth: real renders with and without a stand-in add-on, `rpf07_addon_tests` 24, on every CI version) | P2 | — | Scene depends on a non-shipped add-on → flagged | — | 2–3 |
 | RPF-08 | Material health (broken links, empty slots, colorspace) | OUTSTANDING | P2 | — | Broken/empty material + colorspace mismatches | — | 3–5 |
 | RPF-09 | Output/format/resolution safety (scope extended by COMP-04: alpha-in-format, video container, render region, res < 100%, Simplify, time limit, Sequencer override) | **DONE 2026-12-13** (#37: region, resolution %, Simplify, time limit, alpha vs format, the Sequencer replacing the render (real-render ground truth), long renders to a movie) | **P1** (was P2) | — | Risky format/resolution/compositor-output combos | — | 2–3 |
 | RPF-10 | Workflow profiles (Animation/Still/Game/ArchViz/3D-Print/Farm) | OUTSTANDING | P2 | RPF-01..09, RPF-11..18 | Named check-set presets gate differently | — | 3–4 |
@@ -605,7 +615,7 @@ main lever; the math is explicit and each workstream's % is rolled up from its t
 | Implemented physics+cache core (checks #1–27, cache_inspect/SHA/baseline) — **single, non-overlapping credit** | 20% | 100% | 20.00 |
 | Certification hardening | 7% | 100% | 7.00 |
 | Headless CLI / batch / pipeline core | 5% | 100% | 5.00 |
-| General render preflight (RPF-01..19, incl. new items) | 16% | 72.5% | 11.60 |
+| General render preflight (RPF-01..19, incl. new items) | 16% | 77.5% | 12.40 |
 | Optional repairs (REP-00..05, transactional) | 13% | 0% | 0.00 |
 | Deeper sim coverage (Dyn Paint/hair/multi-scene/Alembic/USD/payload; CACHE-08/09/10, PHYS-05 from COMP-04) | 9% | 50% | 4.50 |
 | Reporting (HTML/CSV/profiles/suppressions; OUT-06/07) | 6% | 28.6% | 1.71 |
@@ -614,7 +624,7 @@ main lever; the math is explicit and each workstream's % is rolled up from its t
 | Competitive research (feature-level, COMP-04) | 3% | 90% | 2.70 |
 | QA — cross-platform / upgrade-uninstall / benchmarks / post-render audit | 4% | 35.7% | 1.43 |
 | Docs / packaging / pricing / commercial | 5% | 33.3% | 1.67 |
-| **Total** | **100%** | — | **≈60.3% (rev 25: 60.32%, RPF-12b DONE; rev 23: 59.52%, PHYS-04a back to PARTIAL; rev 22: 59.82%; rev 21: 58.22%; rev 20: 56.42%, uniform rule everywhere; rev 19: 52.47%, which is 55.42% under the uniform rule; rev 18: 47.36%; rev 17: 43.36%; rev 16: 42.64%; rev 15 was 43.44%; reviewer-verified 42.46% before certification closure)** |
+| **Total** | **100%** | — | **≈61.1% (rev 26: 61.12%, RPF-07 DONE; rev 25: 60.32%, RPF-12b DONE; rev 23: 59.52%, PHYS-04a back to PARTIAL; rev 22: 59.82%; rev 21: 58.22%; rev 20: 56.42%, uniform rule everywhere; rev 19: 52.47%, which is 55.42% under the uniform rule; rev 18: 47.36%; rev 17: 43.36%; rev 16: 42.64%; rev 15 was 43.44%; reviewer-verified 42.46% before certification closure)** |
 
 **Overall completion against the expanded, category-leading directive: ~43% (range
 40–45%, provisional; 43.44% after certification closure, rev 15). The earlier
@@ -624,6 +634,8 @@ physics/sim-cache product it remains ~90%. The difference is the expanded scope:
 render preflight (RPF), transactional repairs (REP), deeper sim coverage, HTML/CSV +
 profiles + suppressions, render-manager integration, cross-platform QA, and commercial
 readiness.
+
+**Rev 26 recalibration.** RPF-07 DONE: render preflight (20 tasks) 72.5 → 77.5%, +0.80. **Total 61.12%.** Remaining P0–P2 effort ~**61–107.5 ideal days** (rev 25's 64–109.5 minus RPF-07, 2–3). The SEC-01 fix (`6af944c`) is not scored.
 
 **Rev 25 recalibration.** RPF-12b DONE: render preflight (20 tasks) 67.5 → 72.5%, +0.80. **Total 60.32%.** Remaining P0–P2 effort ~**64–109.5 ideal days** (rev 23's 65–110 minus RPF-12b, 0.5–1). The SEC-01 audit (rev 24) is not scored.
 
@@ -676,7 +688,7 @@ hand adjustments. This is the method behind §8's "Completion" column.
 | Implemented core | PHYS-01, CACHE-01/02/03 DONE (4/0/0) | 100% |
 | Certification | CERT-01..07 all DONE (7/0/0), closed 2026-12-11 on `d232345` | 100% |
 | CLI / pipeline core | AUTO-01, OUT-01 DONE (2/0/0) | 100% |
-| Render preflight | RPF-01..06/09/11..15/19 DONE, RPF-16 PARTIAL, RPF-07/08/10/12b/17/18 OUT (13/1/6) | 67.5% |
+| Render preflight | RPF-01..07/09/11..15/12b/19 DONE, RPF-16 PARTIAL, RPF-08/10/17/18 OUT (15/1/4) | 77.5% |
 | Repairs | REP-00..05 all OUT (0/0/6) | 0% |
 | Deeper sim | PHYS-05 DONE (rev 20); CACHE-08/09/10 DONE (rev 21); PHYS-04c/d DONE (rev 22); PHYS-04, PHYS-04a (rev 23 correction), CACHE-06 PARTIAL; PHYS-04b, PHYS-02/03, CACHE-04/05/07 OUT (6/3/6) | 50% |
 | Reporting | OUT-01/04 DONE, OUT-02/03/05/06/07 OUT (2/0/5) | 28.6% |
@@ -762,7 +774,7 @@ is scheduled below.
 - **Which render managers** first (AUTO-03).
 - **Priority** of Dynamic Paint / hair / Alembic / USD (P2/P3; owner may raise).
 - **GUARD-01 (rev 23):** should "never run a file's embedded Python; reuse only provably valid session results; otherwise Couldn't verify" be **permanent policy**? Implemented and fail-closed today, but recorded in revs 20–22 as an owner decision in error (it was a relayed reviewer recommendation). PHYS-04a stays PARTIAL until this is decided.
-- **SEC-01 timing (rev 23):** fold the batch worker's missing `-Y` into the AUTO-05 candidate (its review restarts) or fix it immediately after AUTO-05 closes.
+- **SEC-01 timing (rev 23):** *decided by Keith 2026-12-14:* build the fix on top of `ebb820a` (done: `6af944c`, pending independent review). Integration into the development line is still open.
 - **Rev-20 working rules (rev 23):** confirm or change keeping GUARD-02 as a safeguard and the single scoring rule (DONE 100 / PARTIAL 50 / OUT 0). Both came from the same relayed recommendation.
 
 *(Scope is expanded and owner-directed — not reopened here.)*

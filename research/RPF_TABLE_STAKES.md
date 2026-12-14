@@ -230,3 +230,44 @@ empty tree, or compositing off. Recorded under RPF-16 (PARTIAL).
 - Swapping C's `%` for Python's `%` is equivalent after Blender's own `< 0` fix-up, so it changes nothing.
 
 **Windows path bug found here (RPF-12-W):** `os.path.split` reads a Blender-relative `//dir\\file` as a UNC drive on Windows. That affected image sequences in `ebb820a` too: they had a false PASS for a missing frame stored one folder below the .blend. Paths are now split at the last `/` or `\\` on every OS, matching `BLI_path_basename`. The regression runs `ntpath` rules on every OS.
+
+## RPF-07: add-on dependencies, check #39 (rev 26, 2026-12-14)
+
+**How a missing add-on shows up in a file.** A stand-in add-on registered a custom shader group node, a compositor group node, a Geometry Nodes group node and a custom node tree type. The file was saved, then reopened in a Blender without that add-on (5.2.3):
+
+- each of its nodes reloads as `bl_idname == "NodeUndefined"` (`type == 'CUSTOM'`, `is_registered_node_type()` False);
+- its node tree reloads as `NodeTreeUndefined` (`type == 'UNDEFINED'`);
+- the original type name is gone, but the node's name (e.g. "FS Red") survives;
+- add-on RNA properties (`bpy.props` on `Object`) don't survive as ID properties, so they can't be detected.
+
+**Real renders, 16×16, with the add-on registered vs missing:**
+
+| Scenario | With add-on | Without | Render changes? | #39 |
+|---|---|---|---|---|
+| Custom shader node → Emission (Cycles) | red (0.86, 0.22, 0.13) | grey (0.49) | yes, silently | FAIL |
+| Same, EEVEE | red | grey | yes | FAIL |
+| Custom node inside a regular node group used by the material | red | **black** | yes | FAIL (names `Group > FS Red`) |
+| Material with the custom node, assigned by Geometry Nodes Set Material | red | grey | yes | FAIL (not in any material slot) |
+| Compositor custom group (invert) → output (Workbench) | 0.71 | **black** | yes | FAIL |
+| Custom node behind a **muted** link | grey | grey | no | WARNING |
+| Custom node unconnected, plus a custom tree type | grey | grey | no | WARNING |
+| Custom node in a material on an object hidden from render | grey | grey | no | WARNING |
+| **Geometry Nodes** custom group making the geometry | green cube | green cube | **no** (Blender still evaluates it) | WARNING |
+| Built-in nodes only | — | — | — | PASS |
+
+**Rule.** A node from a missing add-on is a FAIL only when it feeds, through unmuted links and looking inside node groups, one of these:
+- the active output of a material on an object that renders in any used view layer (material slots, or materials set by an enabled Geometry Nodes modifier);
+- the scene world;
+- a rendering light;
+- the compositor output (when compositing is on).
+
+Anything else is a WARNING: the file depends on an add-on that isn't installed. It can't be edited, and anything the add-on drives won't update.
+
+**Limits:**
+- Undefined nodes inside a group that is already walked for a FAIL, but that don't feed it, aren't listed separately.
+- The Geometry Nodes "still evaluates" finding is re-proved on every CI version by `rpf07_addon_tests`. If a version ever stops evaluating it, that test fails.
+- Nodes from a newer Blender version (also `NodeUndefined`) get the same treatment. That case was not ground-truthed, because it needs a file saved by a newer version.
+
+**Evidence:**
+- `tests/rpf07_child.py` builds 10 scenarios and renders each with and without the add-on; `rpf07_addon_tests` (24) checks every render pair and every #39 result.
+- Mutation checks: no group recursion → 2 cases fail; muted links counted → 1 case fails.

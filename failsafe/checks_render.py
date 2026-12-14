@@ -1157,3 +1157,238 @@ def c38_physics_vs_render(ctx, mk):
         return [mk(Status.PASS, "Simulations see the same input in the render as when "
                    "baked.")]
     return out
+
+
+# ---- #39 add-on dependencies (RPF-07) ----------------------------------------
+# Ground truth (5.2.3, real renders; research/RPF_TABLE_STAKES.md "RPF-07"): a node
+# whose add-on isn't installed reloads as ``NodeUndefined`` and a node tree of an
+# add-on tree type as ``NodeTreeUndefined``.
+#   * in a material (Cycles and EEVEE) the node's contribution silently disappears;
+#   * in the compositor the output goes black;
+#   * a Geometry Nodes custom group still evaluates (the render is unchanged).
+# So an undefined node that FEEDS a material/world/light output or the compositor's
+# output is a FAIL; anything else is a dependency WARNING.
+
+_UNDEF_CAP = 20
+
+
+def is_undefined_node(node):
+    if getattr(node, "bl_idname", "") == "NodeUndefined":
+        return True
+    try:
+        return not node.is_registered_node_type()
+    except Exception:
+        return False
+
+
+def _group_tree(node):
+    if getattr(node, "type", "") != "GROUP":
+        return None
+    return getattr(node, "node_tree", None)
+
+
+def undefined_feeding(tree, starts, _depth=0, trees=None):
+    """Names of undefined nodes that feed any of ``starts`` through unmuted links,
+    looking inside node groups. ``starts`` are nodes of ``tree``. Pointers of the
+    group trees walked into are added to ``trees`` when given."""
+    incoming = {}
+    for l in tree.links:
+        if getattr(l, "is_muted", False):
+            continue
+        incoming.setdefault(l.to_node.as_pointer(), []).append(l)
+    found, stack, seen = [], list(starts), set()
+    while stack:
+        n = stack.pop()
+        if n.as_pointer() in seen:
+            continue
+        seen.add(n.as_pointer())
+        for l in incoming.get(n.as_pointer(), []):
+            f = l.from_node
+            if is_undefined_node(f):
+                if f.name not in found:
+                    found.append(f.name)
+                continue
+            g = _group_tree(f)
+            if g is not None and _depth < 8:
+                if trees is not None:
+                    trees.add(g.as_pointer())
+                outs = [x for x in g.nodes if x.type == "GROUP_OUTPUT"]
+                for name in undefined_feeding(g, outs, _depth + 1, trees):
+                    label = "%s > %s" % (f.name, name)
+                    if label not in found:
+                        found.append(label)
+            stack.append(f)
+    return found
+
+
+def _undefined_anywhere(tree, _seen=None):
+    _seen = set() if _seen is None else _seen
+    if tree is None or tree.as_pointer() in _seen:
+        return []
+    _seen.add(tree.as_pointer())
+    out = []
+    for n in tree.nodes:
+        if is_undefined_node(n):
+            out.append(n.name)
+        g = _group_tree(n)
+        if g is not None:
+            out.extend("%s > %s" % (n.name, x) for x in _undefined_anywhere(g, _seen))
+    return out
+
+
+def _gn_materials(tree, _seen=None):
+    """Materials a Geometry Nodes tree can assign (material socket values, looking
+    inside groups): these render even though no material slot lists them."""
+    _seen = set() if _seen is None else _seen
+    if tree is None or tree.as_pointer() in _seen:
+        return []
+    _seen.add(tree.as_pointer())
+    out = []
+    for n in tree.nodes:
+        for sock in n.inputs:
+            v = getattr(sock, "default_value", None) if sock.type == "MATERIAL" else None
+            if v is not None:
+                out.append(v)
+        g = getattr(n, "node_tree", None)
+        if g is not None:
+            out.extend(_gn_materials(g, _seen))
+    return out
+
+
+def _modifier_materials(mod):
+    out = _gn_materials(getattr(mod, "node_group", None))
+    try:
+        for k in mod.keys():
+            v = mod[k]
+            if isinstance(v, bpy.types.Material):
+                out.append(v)
+    except Exception:
+        pass
+    return out
+
+
+_SHADER_OUTPUTS = ("OUTPUT_MATERIAL", "OUTPUT_WORLD", "OUTPUT_LIGHT")
+
+
+def _shader_outputs(tree):
+    outs = [n for n in tree.nodes if n.type in _SHADER_OUTPUTS and not n.mute]
+    active = [n for n in outs if getattr(n, "is_active_output", True)]
+    return active or outs
+
+
+def _compositor_outputs(tree):
+    return [n for n in tree.nodes if not n.mute and (
+        n.type in ("COMPOSITE", "GROUP_OUTPUT")
+        or n.bl_idname == "CompositorNodeOutputFile")]
+
+
+def _names(items):
+    shown = ", ".join("'%s'" % x for x in items[:_UNDEF_CAP])
+    if len(items) > _UNDEF_CAP:
+        shown += " and %d more" % (len(items) - _UNDEF_CAP)
+    return shown
+
+
+@check(39, "Every node comes from Blender or an installed add-on", GROUP_RENDER,
+       name_bad="The render will lose a node from a missing add-on",
+       name_warn="The scene uses an add-on that isn't installed")
+def c39_addon_dependencies(ctx, mk):
+    if _role(ctx) != ROLE_RENDER:
+        return []
+    out = []
+    scene = ctx.scene
+    layers = [v for v in scene.view_layers if getattr(v, "use", True)] or \
+        list(scene.view_layers)[:1]
+    lflags = [_layer_collection_flags(v) for v in layers]
+    reported = set()   # trees already judged against a render output
+    checked = 0
+    walked = set()     # group trees inside those, already covered by a FAIL walk
+    warn = []
+
+    def fail_tree(kind, idb, tree, starts, obj=None):
+        hit = undefined_feeding(tree, starts, trees=walked)
+        reported.add(tree.as_pointer())
+        if not hit:
+            idle = [x for x in _undefined_anywhere(tree) if " > " not in x]
+            if idle:
+                warn.append("%s '%s' (%s, not connected to its output)" % (
+                    kind.lower(), idb.name, _names(idle)))
+        if hit:
+            one = len(hit) == 1
+            what = ("node " if one else "nodes ") + _names(hit)
+            if kind == "Compositor":
+                why = ("The compositor can't run %s, so the composited frame comes "
+                       "out wrong (it rendered black in testing)." % (
+                           "it" if one else "them"))
+            else:
+                why = ("Blender can't run %s, so the %s renders differently "
+                       "from how it was made, with no error." % (
+                           "it" if one else "them", kind.lower()))
+            out.append(mk(Status.FAIL, "%s '%s' uses %s from an add-on that isn't "
+                          "installed. %s" % (kind, idb.name, what, why),
+                          object_name=obj,
+                          hint="Install and enable the add-on that provides it, or "
+                               "replace the node with built-in nodes."))
+
+    mats = {}
+    for o in scene.objects:
+        if not any(_object_renders(o, f) for f in lflags):
+            continue
+        cands = [slot.material for slot in getattr(o, "material_slots", [])]
+        for md in o.modifiers:
+            if md.type == "NODES" and md.show_render:
+                cands.extend(_modifier_materials(md))
+        for m in cands:
+            if m is not None and m.use_nodes and m.node_tree is not None:
+                mats.setdefault(m.as_pointer(), (m, o.name))
+        if o.type == "LIGHT" and getattr(o.data, "use_nodes", False) \
+                and o.data.node_tree is not None:
+            checked += 1
+            if o.data.node_tree.as_pointer() not in reported:
+                fail_tree("Light", o.data, o.data.node_tree,
+                          _shader_outputs(o.data.node_tree), o.name)
+    for m, oname in mats.values():
+        checked += 1
+        fail_tree("Material", m, m.node_tree, _shader_outputs(m.node_tree), oname)
+    w = scene.world
+    if w is not None and getattr(w, "use_nodes", False) and w.node_tree is not None:
+        checked += 1
+        fail_tree("World", w, w.node_tree, _shader_outputs(w.node_tree))
+    ct = _compositor_tree(scene)
+    if ct is not None and getattr(scene.render, "use_compositing", True):
+        checked += 1
+        fail_tree("Compositor", ct, ct, _compositor_outputs(ct))
+
+    # Everything else: a dependency, not a proven render break.
+    for t in bpy.data.node_groups:
+        if t.bl_idname == "NodeTreeUndefined":
+            warn.append("node tree '%s' (its add-on's tree type)" % t.name)
+            continue
+        if t.as_pointer() in reported or t.as_pointer() in walked:
+            continue
+        hit = [x for x in _undefined_anywhere(t) if " > " not in x]
+        if hit:
+            warn.append("node group '%s' (%s)" % (t.name, _names(hit)))
+    for coll, kind in ((bpy.data.materials, "material"), (bpy.data.worlds, "world"),
+                       (bpy.data.lights, "light")):
+        for idb in coll:
+            tree = getattr(idb, "node_tree", None)
+            if tree is None or tree.as_pointer() in reported:
+                continue
+            hit = undefined_feeding(tree, _shader_outputs(tree))
+            hit = hit or [x for x in _undefined_anywhere(tree) if " > " not in x]
+            if hit:
+                warn.append("%s '%s' (%s)" % (kind, idb.name, _names(hit)))
+    if warn:
+        out.append(mk(Status.WARNING, "This file uses data from an add-on that isn't "
+                      "installed: %s. None of it feeds a material, world, light or "
+                      "compositor output this render uses (Blender still evaluates "
+                      "Geometry Nodes groups from a missing add-on), but it can't be "
+                      "edited, and anything the add-on drives won't update." % "; ".join(
+                          warn[:_UNDEF_CAP]),
+                      hint="Install and enable the add-on, or remove what depends "
+                           "on it."))
+    if not out and (checked or bpy.data.node_groups):
+        return [mk(Status.PASS, "Every node comes from Blender or an installed "
+                   "add-on.")]
+    return out

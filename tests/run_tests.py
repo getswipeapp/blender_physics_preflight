@@ -4957,8 +4957,8 @@ def gate_selfcheck_tests():
     finally:
         gc.REGISTERED_CHECKS = real
     res.append(("gate_check: the declared complete-report count is restored to the "
-                "product's 38 after the 27-check self-test fixture",
-                gc.REGISTERED_CHECKS == 38 and real == 38, gc.REGISTERED_CHECKS, 38))
+                "product's 39 after the 27-check self-test fixture",
+                gc.REGISTERED_CHECKS == 39 and real == 39, gc.REGISTERED_CHECKS, 39))
     return res
 
 
@@ -10324,9 +10324,9 @@ def render_readiness_tests():
     # ---------------- registry / docs -----------------------------------------
     from failsafe import help_text
     ids = [m.id for m in eng.CHECKS if m.group == eng.GROUP_RENDER]
-    add("the Render Readiness group is #28-#38, each with a 'why' line",
-        ids == list(range(28, 39)) and all(i in help_text.HELP for i in ids), ids,
-        list(range(28, 39)))
+    add("the Render Readiness group is #28-#39, each with a 'why' line",
+        ids == list(range(28, 40)) and all(i in help_text.HELP for i in ids), ids,
+        list(range(28, 40)))
     return out
 
 
@@ -10609,6 +10609,104 @@ def render_basics_tests():
     return out
 
 
+def rpf07_addon_tests():
+    """RPF-07, check #39: nodes from an add-on that isn't installed. Every rule is
+    proved by REAL renders on every CI version. tests/rpf07_child.py builds each
+    scenario with a stand-in add-on, renders it with the add-on registered and
+    without it, and runs #39 in the add-on-less Blender. A render that changes must
+    be a FAIL; a render that doesn't change must never be a FAIL."""
+    import json
+    import shutil
+    import subprocess
+    import tempfile as _tf
+    out = []
+
+    def add(label, ok, got, want):
+        out.append(("RPF-07 " + label, bool(ok), got, want))
+
+    binary = bpy.app.binary_path
+    helper = os.path.join(HERE, "rpf07_child.py")
+    d = _tf.mkdtemp(prefix="fs_rpf07_")
+    try:
+        def child(*a):
+            return subprocess.run([binary, "-b", "--factory-startup", "-Y", "-P",
+                                   helper, "--"] + list(a), capture_output=True,
+                                  timeout=900)
+        child("build", d)
+        names = ["clean", "shader", "eevee", "nested", "muted", "idle", "hidden",
+                 "gnmat", "gn", "comp"]
+        built = [n for n in names if os.path.exists(os.path.join(d, n + ".blend"))]
+        add("setup: every scenario was built with the stand-in add-on",
+            built == names, built, names)
+        child("render", d, "with", os.path.join(d, "with.json"))
+        child("render", d, "without", os.path.join(d, "without.json"))
+        try:
+            w = json.load(open(os.path.join(d, "with.json"), encoding="utf-8"))
+            o = json.load(open(os.path.join(d, "without.json"), encoding="utf-8"))
+            jerr = None
+        except Exception as exc:
+            w, o, jerr = {}, {}, str(exc)
+        add("setup: both render passes produced results", jerr is None, jerr, None)
+        errs = [(k, v.get("render_error")) for src in (w, o) for k, v in src.items()
+                if "render_error" in v or "pixel" not in v]
+        add("every scenario rendered with and without the add-on", not errs and
+            len(w) == len(o) == len(names), errs, [])
+
+        def diff(n):
+            a, b = w.get(n, {}).get("pixel"), o.get(n, {}).get("pixel")
+            if not a or not b:
+                return None
+            return max(abs(x - y) for x, y in zip(a, b))
+
+        def c39(n):
+            rows = o.get(n, {}).get("c39") or []
+            return [r[0] for r in rows], " ".join(r[1] for r in rows)
+
+        def changes(n):
+            dv = diff(n)
+            return dv is not None and dv > 0.1, (w.get(n, {}).get("pixel"),
+                                                 o.get(n, {}).get("pixel"))
+
+        def same(n):
+            dv = diff(n)
+            return dv is not None and dv < 0.02, (w.get(n, {}).get("pixel"),
+                                                  o.get(n, {}).get("pixel"))
+
+        st, msg = c39("clean")
+        add("a file with only built-in nodes passes", st == ["PASS"], st, ["PASS"])
+        for n, what in (("shader", "a Cycles material"), ("eevee", "an EEVEE material"),
+                        ("nested", "a material, through a node group"),
+                        ("gnmat", "a material assigned by Geometry Nodes"),
+                        ("comp", "the compositor")):
+            ok, got = changes(n)
+            add("ground truth: a missing add-on node in %s CHANGES the render" % what,
+                ok, got, "pixels differ")
+            st, msg = c39(n)
+            add("#39 FAILs a missing add-on node in %s" % what, "FAIL" in st and (
+                "FS Comp" in msg if n == "comp" else "FS Red" in msg), (st, msg[:90]),
+                "FAIL naming the node")
+        st, msg = c39("nested")
+        add("#39 names the node group the missing node sits in",
+            "Group > FS Red" in msg, msg[:90], "Group > FS Red")
+        for n, what in (("muted", "behind a muted link"),
+                        ("idle", "left unconnected, plus a custom node tree"),
+                        ("hidden", "on an object hidden from render"),
+                        ("gn", "as a Geometry Nodes custom group")):
+            ok, got = same(n)
+            add("ground truth: a missing add-on node %s does NOT change the render"
+                % what, ok, got, "pixels equal")
+            st, msg = c39(n)
+            add("#39 only WARNs (never FAILs) for a missing add-on node %s" % what,
+                "WARNING" in st and "FAIL" not in st, (st, msg[:90]), "WARNING")
+        st, msg = c39("idle")
+        add("#39 lists an add-on node tree type and an unconnected node",
+            "CustomTree" in msg and "not connected" in msg, msg[:120],
+            "CustomTree, not connected")
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+    return out
+
+
 def output_physics_render_tests():
     """#37 output safety (RPF-09) and #38 physics vs render (PHYS-05), each rule that
     depends on Blender behaviour proved with a REAL render on every CI version."""
@@ -10825,6 +10923,7 @@ EXPECTED_GROUP_COUNTS = {
     "render_readiness_tests": 26,
     "render_basics_tests": 23,
     "output_physics_render_tests": 19,
+    "rpf07_addon_tests": 24,
 }  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 1178
 
 
@@ -10959,6 +11058,7 @@ def main():
         ("render_readiness_tests", render_readiness_tests),
         ("render_basics_tests", render_basics_tests),
         ("output_physics_render_tests", output_physics_render_tests),
+        ("rpf07_addon_tests", rpf07_addon_tests),
     ]
     unit_results = []
     group_counts = {}

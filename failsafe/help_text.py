@@ -141,4 +141,9 @@ HELP = {
          "the bake no longer fits and Blender silently ignores it, so the object "
          "renders unsimulated. Flow emitters also render as solid meshes unless "
          "hidden from render."),
+    39: ("Nodes added by an add-on only work while that add-on is installed. On a "
+         "machine without it, a material, world or light loses what the node "
+         "added, and a compositor node makes the frame come out wrong, with no "
+         "error. Geometry Nodes groups from a missing add-on still evaluate; "
+         "they're listed as a warning because they can't be edited."),
 }
