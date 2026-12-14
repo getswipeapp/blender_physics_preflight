@@ -3,6 +3,12 @@
 > **DRAFT for independent review. Nothing here authorizes a merge, publication, or
 > spend.** Planning/reconciliation document, not a release.
 >
+> **Rev 25 (2026-12-14): RPF-12b DONE, OpenVDB volumes in #28.** Before this, #28 did not check volumes at all: a missing `.vdb` passed. Now every volume file, and every frame of a volume sequence that the render reads, is verified. The frame rule is a port of Blender's `volume_sequence_frame` (the same in 4.2.9 and 5.2.3). It is proven against Blender's own evaluated `grids.frame` and the file it opens: 360 cases, 4 modes, including negative frames.
+>
+> Real Cycles renders show that a missing needed `.vdb` renders **no smoke, with exit code 0 and no message**, and that motion blur reads no neighbouring frame. Ping-pong over a 1-frame sequence is "Couldn't verify", because Blender divides by zero there. The upload manifest lists volume frames too. `rpf12b_volume_tests` +15; suite 1333 → 1348.
+>
+> **Score:** render preflight 67.5 → 72.5% (+0.80). **Total 60.32%.** SEC-01 is still not implemented: ChatGPT's 2026-12-14 message agrees with building the correction on `ebb820a`, but says the authorization is still pending Keith.
+>
 > **Rev 24 (2026-12-13): SEC-01 launch audit (read-only; no fix, no frozen candidate changed).** Runtime audit of every Blender launch and `.blend` load, with auto-run ON preferences (`research/SEC01_LAUNCH_AUDIT.md`, `sec01_audit_tests` +11, suite 1322 → 1333). **SEC-01 is wider than first reported:** besides the installed batch worker (`batch.py`), the `--in-process` batch (`cli.py` `open_mainfile`) and the documented single-file command (README / `--help`) also run a scanned file's scripts. The GUARD-01 child, the source-tree worker, the snapshot write and the driver-trust parser are safe. Fix mechanisms (`-Y`; `open_mainfile(use_scripts=False)`) proven. ChatGPT recommends a combined AUTO-05 + security candidate and a permanent GUARD-01; both are **reviewer recommendations pending Keith's approval**, not owner decisions. CI on `6898a7c`: `49204516993` (macOS/Linux) + `49204537417` (Windows, temp `r12-win-ci` @ `281d38f`, trigger line only, deleted): 12/12 green, every job 1333/1333, so the audit's results hold on 4.2.9, 4.5.9, 5.0.1 and 5.2.3 × 3 OS.
 >
 > **Rev 23 (2026-12-13): record correction (GUARD-01 owner approval); `ebb820a` frozen for review; SEC-01 found; GUARD-02R closed.**
@@ -520,7 +526,7 @@ additions are **appended** as RPF-11..18 — no existing ID was reused for new w
 | RPF-09 | Output/format/resolution safety (scope extended by COMP-04: alpha-in-format, video container, render region, res < 100%, Simplify, time limit, Sequencer override) | **DONE 2026-12-13** (#37: region, resolution %, Simplify, time limit, alpha vs format, the Sequencer replacing the render (real-render ground truth), long renders to a movie) | **P1** (was P2) | — | Risky format/resolution/compositor-output combos | — | 2–3 |
 | RPF-10 | Workflow profiles (Animation/Still/Game/ArchViz/3D-Print/Farm) | OUTSTANDING | P2 | RPF-01..09, RPF-11..18 | Named check-set presets gate differently | — | 3–4 |
 | RPF-11 | **Linked library dependencies** (missing/broken linked `.blend` libraries) *(new rev 2)* | **DONE 2026-12-13** (#32) | P1 | — | Every linked library resolvable; broken links flagged | — | 1–2 |
-| RPF-12b | **OpenVDB volume sequences** on disk (every frame the render reads) | OUTSTANDING | P2 | RPF-12 | Each required `.vdb` frame verified; a missing one is a FAIL | Gap left by RPF-12 | 0.5–1 |
+| RPF-12b | **OpenVDB volume sequences** on disk (every frame the render reads) | **DONE 2026-12-14** (#28 + upload manifest: single `.vdb` files and every sequence frame the render reads, via a port of Blender's `volume_sequence_frame` proven against Blender's evaluated grids (360 cases) and real renders; a missing needed frame renders no smoke, silently; ping-pong over 1 frame is "Couldn't verify"; `research/RPF_TABLE_STAKES.md`) | P2 | RPF-12 | Each required `.vdb` frame verified; a missing one is a FAIL | Gap left by RPF-12 | 0.5–1 |
 | RPF-12 | **Image sequences / UDIM tiles / fonts** on disk (not just single images) *(new rev 2)* | **DONE 2026-12-13** (#28: every sequence frame the render reads, via Blender's frame mapping proven against real renders; every UDIM tile; fonts, sounds and clips. A sequence used only by users Failsafe can't model is "Couldn't verify". OpenVDB volume sequences are not covered: tracked in RPF-12b) | P1 | RPF-01 | Each frame of a sequence, each UDIM tile, each non-default font verified | — | 1–2 |
 | RPF-13 | **Compositor outputs** (File Output / Composite nodes, "Use Nodes" on, output sockets) *(new rev 2)* | **DONE 2026-12-13** (#35: a path through a file is a silent failure, proven by a real render, so FAIL; Compositing off or nothing connected writes nothing) | P1 | — | Compositor output paths/sockets valid when compositing is on | — | 1–2 |
 | RPF-14 | **Disk space** available for output + bakes *(new rev 2)* | **DONE 2026-12-13** (#36: upper-bound estimate, multilayer passes counted; WARNING, never blocks) | P1 | RPF-03 | Free space vs estimated output/bake size; low-space warning | — | 0.5–1 |
@@ -595,7 +601,7 @@ main lever; the math is explicit and each workstream's % is rolled up from its t
 | Implemented physics+cache core (checks #1–27, cache_inspect/SHA/baseline) — **single, non-overlapping credit** | 20% | 100% | 20.00 |
 | Certification hardening | 7% | 100% | 7.00 |
 | Headless CLI / batch / pipeline core | 5% | 100% | 5.00 |
-| General render preflight (RPF-01..19, incl. new items) | 16% | 67.5% | 10.80 |
+| General render preflight (RPF-01..19, incl. new items) | 16% | 72.5% | 11.60 |
 | Optional repairs (REP-00..05, transactional) | 13% | 0% | 0.00 |
 | Deeper sim coverage (Dyn Paint/hair/multi-scene/Alembic/USD/payload; CACHE-08/09/10, PHYS-05 from COMP-04) | 9% | 50% | 4.50 |
 | Reporting (HTML/CSV/profiles/suppressions; OUT-06/07) | 6% | 28.6% | 1.71 |
@@ -604,7 +610,7 @@ main lever; the math is explicit and each workstream's % is rolled up from its t
 | Competitive research (feature-level, COMP-04) | 3% | 90% | 2.70 |
 | QA — cross-platform / upgrade-uninstall / benchmarks / post-render audit | 4% | 35.7% | 1.43 |
 | Docs / packaging / pricing / commercial | 5% | 33.3% | 1.67 |
-| **Total** | **100%** | — | **≈59.5% (rev 23: 59.52%, PHYS-04a back to PARTIAL; rev 22: 59.82%; rev 21: 58.22%; rev 20: 56.42%, uniform rule everywhere; rev 19: 52.47%, which is 55.42% under the uniform rule; rev 18: 47.36%; rev 17: 43.36%; rev 16: 42.64%; rev 15 was 43.44%; reviewer-verified 42.46% before certification closure)** |
+| **Total** | **100%** | — | **≈60.3% (rev 25: 60.32%, RPF-12b DONE; rev 23: 59.52%, PHYS-04a back to PARTIAL; rev 22: 59.82%; rev 21: 58.22%; rev 20: 56.42%, uniform rule everywhere; rev 19: 52.47%, which is 55.42% under the uniform rule; rev 18: 47.36%; rev 17: 43.36%; rev 16: 42.64%; rev 15 was 43.44%; reviewer-verified 42.46% before certification closure)** |
 
 **Overall completion against the expanded, category-leading directive: ~43% (range
 40–45%, provisional; 43.44% after certification closure, rev 15). The earlier
@@ -614,6 +620,8 @@ physics/sim-cache product it remains ~90%. The difference is the expanded scope:
 render preflight (RPF), transactional repairs (REP), deeper sim coverage, HTML/CSV +
 profiles + suppressions, render-manager integration, cross-platform QA, and commercial
 readiness.
+
+**Rev 25 recalibration.** RPF-12b DONE: render preflight (20 tasks) 67.5 → 72.5%, +0.80. **Total 60.32%.** Remaining P0–P2 effort ~**64–109.5 ideal days** (rev 23's 65–110 minus RPF-12b, 0.5–1). The SEC-01 audit (rev 24) is not scored.
 
 **Rev 23 recalibration (record correction).** PHYS-04a DONE → PARTIAL, because its DONE status rested on GUARD-01 being an owner decision, which it was not (§3a). Deeper sim (15 tasks) 53.3 → 50%, −0.30. **Total 59.52%.** GUARD-02R is done (not scored); RPF-16's device part is done (RPF-16 stays PARTIAL, so no score change). Remaining P0–P2 effort ~**65–110 ideal days** (rev 22's 67–112 minus GUARD-02R, 0.5–1, and the RPF-16 device part, 0.5–1); closing PHYS-04a now needs an owner decision on GUARD-01, not code.
 

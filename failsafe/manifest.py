@@ -205,7 +205,7 @@ def build(context=None, frame_start=None, frame_end=None):
                                 "reason": "relative path in an unsaved .blend"})
                 continue
             if seq_unknown:
-                unknown.append({"path": _key(p, blend_dir)[0], "kind": "image",
+                unknown.append({"path": _key(p, blend_dir)[0], "kind": kind.lower(),
                                 "owner": owner, "reason": "which sequence frames the "
                                 "render reads couldn't be determined"})
             add(kind.lower().replace(" ", "_"), owner, p)

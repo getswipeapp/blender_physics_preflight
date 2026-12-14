@@ -102,6 +102,82 @@ def sequence_frame_path(path, frame):
     return os.path.join(d, stem[:i] + num + ext)
 
 
+_INT_MAX = 2147483647
+
+
+def _c_mod(a, b):
+    """C's ``%`` (truncates toward zero), unlike Python's floor modulo."""
+    q = abs(a) // abs(b)
+    if (a < 0) != (b < 0):
+        q = -q
+    return a - b * q
+
+
+def volume_sequence_frame(cfra, duration, start, offset, mode):
+    """The OpenVDB file frame Blender reads at scene frame ``cfra``: a port of
+    ``volume_sequence_frame`` in Blender's volume.cc (identical in 4.2.9 and
+    5.2.3). Returns None when no file is read (CLIP outside the clip, or a zero
+    duration). Raises ValueError for PING_PONG with a 1-frame duration, where
+    Blender divides by zero and the result depends on the CPU. The suite proves
+    this against Blender's own ``grids.frame`` on every CI version, and with a real
+    render."""
+    if duration == 0:
+        return None
+    f = int(cfra) - start + 1
+    if mode == "CLIP":
+        if f < 1 or f > duration:
+            return None
+    elif mode == "EXTEND":
+        f = min(max(f, 1), duration)
+    elif mode == "REPEAT":
+        f = _c_mod(f, duration)
+        if f < 0:
+            f += duration
+        if f == 0:
+            f = duration
+    elif mode == "PING_PONG":
+        pp = duration * 2 - 2
+        if pp == 0:
+            raise ValueError("ping-pong over a 1-frame sequence")
+        f = _c_mod(f, pp)
+        if f < 0:
+            f += pp
+        if f == 0:
+            f = pp
+        if f > duration:
+            f = duration * 2 - f
+    return f + offset
+
+
+def volume_path_has_frame(path):
+    """Blender's ``BLI_path_frame_get``: a frame number is the run of digits that
+    ends the file name right before its extension, within the int range."""
+    stem = os.path.splitext(os.path.basename(path or ""))[0]
+    i = len(stem)
+    while i > 0 and stem[i - 1].isdigit():
+        i -= 1
+    digits = stem[i:]
+    return bool(digits) and int(digits) <= _INT_MAX
+
+
+def _volume_frames_needed(vol, ctx):
+    """Set of file frames the render reads, or None when that can't be known."""
+    scene = ctx.scene
+    rng = range(scene.frame_start, scene.frame_end + 1, max(1, scene.frame_step))
+    if len(rng) > _SEQ_CAP:
+        return None
+    frames = set()
+    try:
+        for f in rng:
+            fr = volume_sequence_frame(f, vol.frame_duration, vol.frame_start,
+                                       vol.frame_offset, vol.sequence_mode)
+            if fr is not None:
+                frames.add(fr)
+    except ValueError:
+        return None
+    return frames
+
+
 def _image_users(img):
     """Every ImageUser of ``img`` we can model: shader/world/compositor image
     nodes (incl. inside node groups), image textures, image empties and camera
@@ -161,9 +237,10 @@ def _sequence_frames_needed(img, ctx):
 def external_paths(ctx):
     """Every external file the render reads, as ``(kind, idb, label, raw_path,
     seq_unknown)``: images (every UDIM/UVTILE tile; for a sequence, every frame the
-    render reads), movie clips, sounds and fonts. Packed, generated and viewer data
-    and data kept only by a fake user are skipped. ``seq_unknown`` marks an image
-    sequence whose read frames can't be determined (only its referenced frame is
+    render reads), OpenVDB volumes (likewise), movie clips, sounds and fonts.
+    Packed, generated and viewer data and data kept only by a fake user are
+    skipped. ``seq_unknown`` marks an image or volume sequence whose read frames
+    can't be determined (only its referenced frame is
     listed). Shared by #28 and the upload manifest (CACHE-10)."""
     for img in bpy.data.images:
         if _users(img) <= 0 or img.source in ("GENERATED", "VIEWER"):
@@ -196,6 +273,22 @@ def external_paths(ctx):
                            sequence_frame_path(img.filepath, f), False)
         else:
             yield ("Image", img, "", img.filepath, False)
+    for vol in getattr(bpy.data, "volumes", []):
+        # RPF-12b: an OpenVDB file (or every sequence frame the render reads) that
+        # is missing renders as NO volume, with no message and exit code 0 (proven
+        # with a real render).
+        if _users(vol) <= 0 or getattr(vol, "packed_file", None) is not None:
+            continue
+        raw = vol.filepath
+        if not (vol.is_sequence and volume_path_has_frame(raw)):
+            yield ("Volume", vol, "", raw, False)
+            continue
+        frames = _volume_frames_needed(vol, ctx)
+        if frames is None:
+            yield ("Volume", vol, "", raw, True)
+            continue
+        for f in sorted(frames):
+            yield ("Volume", vol, " frame %d" % f, sequence_frame_path(raw, f), False)
     for clip in bpy.data.movieclips:
         if _users(clip) > 0:
             yield ("Movie clip", clip, "", clip.filepath, False)
@@ -214,8 +307,8 @@ def external_paths(ctx):
        name_bad="External files are missing",
        name_unknown="Some external files couldn't be checked")
 def c28_external_files(ctx, mk):
-    """Images (incl. every UDIM tile), movie clips, sounds and fonts the file uses
-    must exist on disk. A missing texture renders as solid magenta without stopping
+    """Images (incl. every UDIM tile), OpenVDB volumes (every sequence frame the
+    render reads), movie clips, sounds and fonts the file uses must exist on disk. A missing texture renders as solid magenta without stopping
     the render, so it is a FAIL, not a warning. Packed data is fine."""
     out = []
     checked = 0
@@ -245,9 +338,9 @@ def c28_external_files(ctx, mk):
             # know which frames the render reads -> the referenced frame only, and
             # say so.
             verify(kind, idb, [(label, raw)])
-            out.append(mk(Status.UNKNOWN, "Image sequence '%s': which of its frames "
+            out.append(mk(Status.UNKNOWN, "%s sequence '%s': which of its frames "
                           "the render reads couldn't be determined, so only the "
-                          "referenced frame was checked." % idb.name,
+                          "referenced frame was checked." % (kind, idb.name),
                           hint="Check the sequence's frames on disk."))
         else:
             verify(kind, idb, [(label, raw)])

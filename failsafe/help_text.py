@@ -97,10 +97,12 @@ HELP = {
          "(Cloth/Soft Body/Particles), Fluid (each Mantaflow stage — data, noise, "
          "mesh, particles, guiding, config — on its own), and Geometry Nodes disk "
          "bakes (packed GN bakes have no files, so they stay 'Couldn't verify')."),
-    28: ("Textures, UDIM tiles, movie clips, sounds and fonts live in separate "
-         "files. If one is missing, Blender still renders, but a missing texture "
+    28: ("Textures, UDIM tiles, OpenVDB volumes, movie clips, sounds and fonts live "
+         "in separate files. If one is missing, Blender still renders, but a missing texture "
          "shows up as solid magenta, which is easy to miss until a frame is "
-         "reviewed. Packed files are inside the .blend and are fine."),
+         "reviewed. A missing OpenVDB volume file (or one frame of a volume "
+         "sequence) renders as no smoke at all, with no message. Packed files are "
+         "inside the .blend and are fine."),
     29: ("A scene is rendered through its scene camera. Without one Blender stops "
          "with \"Cannot render, no camera\", even if camera objects exist. "
          "Timeline markers bound to cameras also count."),

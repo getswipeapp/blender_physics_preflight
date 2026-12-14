@@ -201,3 +201,30 @@ empty tree, or compositing off. Recorded under RPF-16 (PARTIAL).
 
 **Side observation (not a rule).** On the builder's Mac, one probe with Metal enabled failed with a Metal "Insufficient Memory" error while other Blender sessions were open. That is machine state; it is recorded here only as a reminder that GPU memory failures are real, and belong to the memory-headroom work.
 
+
+## RPF-12b: OpenVDB volumes (rev 25, 2026-12-14)
+
+**Gap closed.** #28 enumerated images, clips, sounds and fonts, but never `bpy.data.volumes`. A missing `.vdb` passed.
+
+**The rule, ported from Blender** (`volume_sequence_frame`, `source/blender/blenkernel/intern/volume.cc`; identical in v4.2.9 and v5.2.3):
+
+- **When the path counts as a sequence:** only if `is_sequence` is on and the file name ends in digits right before the extension (`BLI_path_frame_get`; the number must fit an int). Otherwise the raw path is read.
+- **Frame mapping:** `f = scene_frame - frame_start + 1`, then by mode:
+  - **CLIP:** outside 1..duration reads **no file**;
+  - **EXTEND:** clamp;
+  - **REPEAT:** wrap;
+  - **PING_PONG:** reflect over `2*duration - 2`;
+  - then add `frame_offset`.
+  A duration of 0 reads no file.
+- **File name:** the trailing digits are replaced with `%.*d` at the same width, so negative frames come out as `smoke_-0004.vdb`.
+- **Undefined case:** PING_PONG with duration 1 makes Blender divide by zero. On arm64 it read frame -1; on other CPUs the result is undefined. Failsafe reports "Couldn't verify".
+
+**Ground truth (every CI version, `rpf12b_volume_tests`):**
+
+- **Frame rule:** 360 cases (4 modes × 6 settings × frames -3..11) match Blender's evaluated `grids.frame` and the file it opens (`frame_filepath`, or the path in `error_message` when the file is absent).
+- **Missing frame:** a real Cycles render of a smoke `.vdb` (from a real gas bake) shows the smoke. With the needed frame missing, the render **still finishes with exit code 0 and renders no smoke**, and prints no message. So this is a FAIL.
+- **Motion blur:** with motion blur on, putting different `.vdb` files at frames f-1 and f+1 changes no pixel of frame f. Only the integer render frames are read.
+
+**Mutation checks:**
+- Making CLIP behave like EXTEND, or dropping ping-pong's reflection, fails the ground-truth case.
+- Swapping C's `%` for Python's `%` is equivalent after Blender's own `< 0` fix-up, so it changes nothing.

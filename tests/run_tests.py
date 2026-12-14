@@ -9767,6 +9767,243 @@ def render_device_tests():
     return out
 
 
+def rpf12b_volume_tests():
+    """RPF-12b: OpenVDB volumes in #28 (and the upload manifest). Ground truth on
+    every CI version: (1) the frame rule matches Blender's own evaluated
+    ``grids.frame`` and the file it opens, for every sequence mode; (2) a real
+    Cycles render with the needed .vdb missing finishes with exit code 0 and no
+    smoke; (3) motion blur reads no neighbouring .vdb frame. Real .vdb files come
+    from a tiny smoke bake in a separate Blender."""
+    import json
+    import shutil
+    import subprocess
+    from failsafe import engine as eng, checks_render as cr, manifest as mf
+    out = []
+
+    def add(label, ok, got, want):
+        out.append(("RPF-12b " + label, bool(ok), got, want))
+
+    binary = bpy.app.binary_path
+    tmpd = tempfile.mkdtemp(prefix="fs_rpf12b_")
+    try:
+        bake = os.path.join(tmpd, "bake")
+        expr = (
+            "import bpy\n"
+            "bpy.ops.wm.read_factory_settings(use_empty=True)\n"
+            "sc=bpy.context.scene; sc.frame_start, sc.frame_end = 1, 3\n"
+            "bpy.ops.mesh.primitive_cube_add(size=2); d=bpy.context.active_object\n"
+            "m=d.modifiers.new('F','FLUID'); m.fluid_type='DOMAIN'; s=m.domain_settings\n"
+            "s.domain_type='GAS'; s.resolution_max=16; s.cache_type='ALL'\n"
+            "s.cache_frame_start, s.cache_frame_end = 1, 3; s.cache_directory=%r\n"
+            "bpy.ops.mesh.primitive_uv_sphere_add(radius=0.4, location=(0,0,-0.4))\n"
+            "f=bpy.context.active_object.modifiers.new('F','FLUID'); f.fluid_type='FLOW'\n"
+            "f.flow_settings.flow_type='SMOKE'; f.flow_settings.flow_behavior='GEOMETRY'\n"
+            "f.flow_settings.density=5.0\n"
+            "with bpy.context.temp_override(scene=sc, active_object=d, object=d, "
+            "selected_objects=[d]):\n    bpy.ops.fluid.bake_all()\n" % bake)
+        subprocess.run([binary, "-b", "--factory-startup", "--python-expr", expr],
+                       capture_output=True, timeout=600)
+        data = os.path.join(bake, "data")
+        vdbs = sorted(f for f in os.listdir(data) if f.endswith(".vdb")) \
+            if os.path.isdir(data) else []
+        add("setup: a real smoke bake wrote .vdb files", len(vdbs) >= 2, vdbs, ">= 2")
+        src_a = os.path.join(data, vdbs[-1])
+        src_b = os.path.join(data, vdbs[0])
+        seq = os.path.join(tmpd, "seq")
+        os.makedirs(seq)
+        for k in range(1, 6):
+            shutil.copy(src_a, os.path.join(seq, "smoke_%04d.vdb" % k))
+
+        # (1) the frame rule vs Blender's evaluated grids, every mode
+        fixtures.reset()
+        sc = bpy.context.scene
+        v = bpy.data.volumes.new("GT")
+        v.filepath = os.path.join(seq, "smoke_0001.vdb")
+        v.is_sequence = True
+        ob = bpy.data.objects.new("GT", v)
+        sc.collection.objects.link(ob)
+        bad, n = [], 0
+        for mode in ("CLIP", "EXTEND", "REPEAT", "PING_PONG"):
+            for (fs, fd, fo) in ((1, 5, 0), (3, 4, 0), (1, 3, 2), (-2, 4, 0), (1, 2, 0),
+                                 (2, 3, -6)):
+                v.sequence_mode = mode
+                v.frame_start, v.frame_duration, v.frame_offset = fs, fd, fo
+                for f in range(-3, 12):
+                    sc.frame_set(f)
+                    g = ob.evaluated_get(bpy.context.evaluated_depsgraph_get()).data.grids
+                    try:
+                        g.load()
+                    except Exception:
+                        pass
+                    mine = cr.volume_sequence_frame(f, fd, fs, fo, mode)
+                    theirs = None if g.frame == 2147483647 else g.frame
+                    n += 1
+                    if mine != theirs:
+                        bad.append((mode, fs, fd, fo, f, mine, theirs))
+                        continue
+                    if mine is None:
+                        continue
+                    want = os.path.basename(cr.sequence_frame_path(v.filepath, mine))
+                    opened = os.path.basename(g.frame_filepath or "")
+                    err = getattr(g, "error_message", "") or ""
+                    if not (opened == want or (not opened and want in err)):
+                        bad.append((mode, fs, fd, fo, f, want, opened or err[:40]))
+        add("ground truth: the frame rule and file name match Blender's own evaluation "
+            "in every case (4 modes x 6 settings x 15 frames, incl. negative frames)",
+            not bad and n == 360, (n, bad[:3]), "360, no mismatch")
+        add("ping-pong over a 1-frame sequence is refused (Blender divides by zero)",
+            _raises(lambda: cr.volume_sequence_frame(3, 1, 1, 0, "PING_PONG")),
+            "raises", "ValueError")
+        add("a path without a trailing frame number is not a sequence (Blender's rule)",
+            cr.volume_path_has_frame("/a/smoke_0003.vdb")
+            and not cr.volume_path_has_frame("/a/smoke.vdb")
+            and not cr.volume_path_has_frame("/a/s_0003_final.vdb")
+            and not cr.volume_path_has_frame("/a/s_99999999999.vdb"),
+            "ok", "digits before the extension, within int range")
+
+        # (2)+(3) real renders
+        blend = os.path.join(tmpd, "render.blend")
+        mk = (
+            "import bpy\nbpy.ops.wm.read_factory_settings(use_empty=True)\n"
+            "sc=bpy.context.scene; sc.render.engine='CYCLES'; sc.cycles.samples=4\n"
+            "sc.cycles.device='CPU'; sc.render.resolution_x=sc.render.resolution_y=32\n"
+            "sc.render.resolution_percentage=100; sc.render.use_motion_blur=True\n"
+            "sc.frame_start, sc.frame_end = 1, 5\n"
+            "w=bpy.data.worlds.new('W'); w.color=(0,0,0); sc.world=w\n"
+            "c=bpy.data.objects.new('C', bpy.data.cameras.new('C')); "
+            "sc.collection.objects.link(c); sc.camera=c\n"
+            "c.location=(0,-6,0); c.rotation_euler=(1.5708,0,0)\n"
+            "L=bpy.data.objects.new('L', bpy.data.lights.new('L','SUN')); "
+            "L.data.energy=5; sc.collection.objects.link(L)\n"
+            "v=bpy.data.volumes.new('Smoke'); v.filepath=%r; v.is_sequence=True\n"
+            "v.sequence_mode='CLIP'; v.frame_start, v.frame_duration = 1, 5\n"
+            "m=bpy.data.materials.new('V'); m.use_nodes=True; nt=m.node_tree; nt.nodes.clear()\n"
+            "p=nt.nodes.new('ShaderNodeVolumePrincipled'); "
+            "p.inputs['Density'].default_value=20.0\n"
+            "o=nt.nodes.new('ShaderNodeOutputMaterial'); nt.links.new(p.outputs[0], "
+            "o.inputs['Volume'])\nv.materials.append(m)\n"
+            "ob=bpy.data.objects.new('Smoke', v); ob.scale=(2,2,2); "
+            "sc.collection.objects.link(ob)\n"
+            "bpy.ops.wm.save_as_mainfile(filepath=%r)\n"
+            % (os.path.join(tmpd, "rseq", "smoke_0001.vdb"), blend))
+        rseq = os.path.join(tmpd, "rseq")
+        os.makedirs(rseq)
+        subprocess.run([binary, "-b", "--factory-startup", "--python-expr", mk],
+                       capture_output=True, timeout=300)
+
+        def render(frame, tag):
+            p_ = subprocess.run([binary, "-b", "--factory-startup", blend, "-o",
+                                 os.path.join(tmpd, tag + "_####"), "-F", "PNG",
+                                 "-f", str(frame)], capture_output=True, timeout=600)
+            path = os.path.join(tmpd, "%s_%04d.png" % (tag, frame))
+            px = None
+            if os.path.isfile(path):
+                im = bpy.data.images.load(path)
+                px = list(im.pixels)
+                bpy.data.images.remove(im)
+            return p_.returncode, px
+
+        def spread(px):
+            return max(abs(px[i] - px[0]) for i in range(0, len(px), 4)) if px else -1
+
+        shutil.copy(src_a, os.path.join(rseq, "smoke_0003.vdb"))
+        rc3, px3 = render(3, "present")
+        rc4, px4 = render(4, "missing")
+        add("ground truth: with its .vdb on disk the smoke renders",
+            rc3 == 0 and spread(px3) > 0.15, (rc3, round(spread(px3), 3)), "rc 0, smoke")
+        add("ground truth: with the needed .vdb MISSING the render still finishes "
+            "(exit 0) and has no smoke at all",
+            rc4 == 0 and 0 <= spread(px4) < 0.05, (rc4, round(spread(px4), 3)),
+            "rc 0, empty")
+        shutil.copy(src_b, os.path.join(rseq, "smoke_0002.vdb"))
+        shutil.copy(src_b, os.path.join(rseq, "smoke_0004.vdb"))
+        rcm, pxm = render(3, "neighbours")
+        add("ground truth: motion blur reads no neighbouring .vdb frame (different "
+            "files at frames 2 and 4 change no pixel of frame 3)",
+            rcm == 0 and px3 is not None and pxm is not None
+            and max(abs(a - b) for a, b in zip(px3, pxm)) == 0.0,
+            rcm, "identical")
+
+        # (4) check #28 and the manifest
+        def scene_with(path, seq_on=True, mode="CLIP", start=1, dur=5, rng=(1, 5)):
+            fixtures.reset()
+            s = bpy.context.scene
+            s.frame_start, s.frame_end = rng
+            vol = bpy.data.volumes.new("Smoke")
+            vol.filepath = path
+            vol.is_sequence = seq_on
+            vol.sequence_mode = mode
+            vol.frame_start, vol.frame_duration = start, dur
+            o = bpy.data.objects.new("Smoke", vol)
+            s.collection.objects.link(o)
+            return vol
+
+        def r28():
+            res = eng.run_all(bpy.context)
+            return ([r for r in res if r.check_id == 28], worst_for_check(res, 28))
+
+        cs = os.path.join(tmpd, "cseq")
+        os.makedirs(cs)
+        for k in range(1, 6):
+            shutil.copy(src_a, os.path.join(cs, "smoke_%04d.vdb" % k))
+        scene_with(os.path.join(cs, "smoke_0001.vdb"))
+        rs, w = r28()
+        add("#28: every frame of a volume sequence on disk passes", w == Status.PASS,
+            w, Status.PASS)
+        os.remove(os.path.join(cs, "smoke_0004.vdb"))
+        rs, w = r28()
+        fails = [r.message for r in rs if r.status == Status.FAIL]
+        add("#28: one missing frame of a volume sequence is a FAIL naming that frame",
+            w == Status.FAIL and len(fails) == 1 and "Volume 'Smoke' frame 4" in fails[0]
+            and "smoke_0004.vdb" in fails[0], [m[:70] for m in fails], "FAIL frame 4")
+        scene_with(os.path.join(cs, "smoke_0001.vdb"), start=5, dur=3, rng=(1, 3))
+        rs, w = r28()
+        add("#28: CLIP frames outside the clip read no file (no FAIL for frame 4 "
+            "when the clip doesn't reach the range)", w != Status.FAIL, w, "no FAIL")
+        scene_with(os.path.join(cs, "smoke_0001.vdb"), mode="EXTEND", start=1, dur=4,
+                   rng=(1, 8))
+        rs, w = r28()
+        fails = [r.message for r in rs if r.status == Status.FAIL]
+        add("#28: EXTEND holds the last frame, so frames past the end need frame 4",
+            w == Status.FAIL and any("frame 4" in m for m in fails)
+            and not any("frame 5" in m for m in fails), [m[:60] for m in fails],
+            "FAIL frame 4 only")
+        scene_with(os.path.join(cs, "gone.vdb"), seq_on=False)
+        rs, w = r28()
+        add("#28: a missing single .vdb file is a FAIL", w == Status.FAIL
+            and any("gone.vdb" in r.message for r in rs), w, Status.FAIL)
+        scene_with(os.path.join(cs, "smoke_0001.vdb"), mode="PING_PONG", dur=1)
+        rs, w = r28()
+        add("#28: ping-pong over a 1-frame sequence is \"Couldn't verify\", not a guess",
+            any(r.status == Status.UNKNOWN and "Volume sequence 'Smoke'" in r.message
+                for r in rs), [r.status for r in rs], Status.UNKNOWN)
+        vol = scene_with(os.path.join(cs, "gone.vdb"), seq_on=False)
+        bpy.data.objects.remove(bpy.data.objects["Smoke"])
+        rs, w = r28()
+        add("#28: a volume nothing uses is not required",
+            not any("gone.vdb" in r.message for r in rs), w, "no FAIL")
+        scene_with(os.path.join(cs, "smoke_0001.vdb"))
+        bpy.ops.wm.save_as_mainfile(filepath=os.path.join(tmpd, "m.blend"))
+        man = mf.build(bpy.context)
+        vfiles = sorted(r["path"] for r in man["files"] if r["kind"] == "volume")
+        vmiss = [r["path"] for r in man["missing"] if r["kind"] == "volume"]
+        add("manifest: lists every volume frame the render reads, and the missing one",
+            len(vfiles) == 4 and len(vmiss) == 1 and vmiss[0].endswith("smoke_0004.vdb"),
+            (len(vfiles), vmiss), "4 files, smoke_0004 missing")
+    finally:
+        fixtures.reset()
+        shutil.rmtree(tmpd, ignore_errors=True)
+    return out
+
+
+def _raises(fn):
+    try:
+        fn()
+    except ValueError:
+        return True
+    return False
+
+
 def render_readiness_tests():
     """RPF table stakes, checks #28-#32. Every rule is checked against a REAL render
     where it can be (tiny Cycles CPU frame): a check may FAIL only what actually
@@ -10529,6 +10766,7 @@ EXPECTED_GROUP_COUNTS = {
     "phys04c_tests": 4,
     "followup_tripwire_tests": 4,
     "sec01_audit_tests": 11,
+    "rpf12b_volume_tests": 15,
     "render_readiness_tests": 26,
     "render_basics_tests": 23,
     "output_physics_render_tests": 19,
@@ -10654,6 +10892,7 @@ def main():
         ("guard01_trusted_tests", guard01_trusted_tests),
         ("guard02r_tests", guard02r_tests),
         ("render_device_tests", render_device_tests),
+        ("rpf12b_volume_tests", rpf12b_volume_tests),
         ("inv_findings_tests", inv_findings_tests),
         ("manifest_tests", manifest_tests),
         ("cache08_nonascii_tests", cache08_nonascii_tests),
