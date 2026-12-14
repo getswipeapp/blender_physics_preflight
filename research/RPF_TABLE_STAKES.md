@@ -276,3 +276,32 @@ Everything that doesn't feed this render is a **WARNING**: muted links, unconnec
 **Limits:**
 - Nodes from a newer Blender version (also `NodeUndefined`) get the same treatment. That case is not ground-truthed.
 - The table is per minor version (4.2, 4.5, 5.0, 5.2). Any other version is Couldn't verify.
+
+## RPF-08: material health, check #40 (rev 27, 2026-12-14)
+
+**Real Cycles renders** (5.2.3 locally; `rpf08_material_tests` re-proves each on every CI version). Setup: 16×16 frames, CPU, an emission plane with the world black.
+
+| Case | Render | #40 |
+|---|---|---|
+| Healthy emission material | lit (red) | PASS |
+| Material Output with nothing connected | **black** | FAIL |
+| Node material with no Material Output | **black** | FAIL |
+| Invalid (red) link, shader → colour | identical to the same material without that link (Blender ignores it) | WARNING |
+| Faces on an empty material slot | Blender's default surface, not the intended material | WARNING |
+| Empty slot that no face uses | — | PASS |
+| sRGB image → Emission Strength | 0.502, vs 0.667 with the image set to Non-Color (values decoded as colour) | WARNING |
+| Non-Color image → data input; colour image → colour input | — | PASS |
+| Volume-only material (Surface empty, Volume connected) | not "renders black" | PASS |
+| Broken material on an object hidden from render | — | not judged |
+| Workbench engine (no node materials) | — | not judged |
+
+**The colour-as-data rule:** an Image Texture's **Color** output, with a non-data colour space, feeding:
+- a value or vector socket, or
+- a Normal Map, Bump or Displacement node.
+
+**Not covered:**
+- **Colour-space names missing from the OCIO config.** Blender's API refuses unknown names, so such a file can't be built in a test.
+- **World and light node trees.** Only materials are judged.
+- **Material Output target per engine.** The output that fits the engine's target is used, but that choice is not ground-truthed.
+
+**Mutation check:** with `material_renders_black` always False, 3 cases fail.

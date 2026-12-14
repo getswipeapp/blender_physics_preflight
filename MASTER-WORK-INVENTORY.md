@@ -3,6 +3,17 @@
 > **DRAFT for independent review. Nothing here authorizes a merge, publication, or
 > spend.** Planning/reconciliation document, not a release.
 >
+> **Rev 27 (2026-12-14): RPF-08 DONE (#40, material health).** Each rule was checked against real Cycles renders, and `rpf08_material_tests` (18) re-proves them on every CI version:
+> - A material whose Material Output has nothing connected, or that has no output at all, renders **black**: **FAIL**.
+> - An invalid (red) link is ignored by the render: **WARNING**.
+> - Faces on an empty slot render the default surface: **WARNING**.
+> - A colour image feeding a data input changes value (0.50 vs 0.67): **WARNING**.
+> - Volume-only materials, hidden objects and Workbench aren't flagged.
+>
+> `REGISTERED_CHECKS` 39 → 40, acceptance literals 40: a certification-layer change for the next frozen candidate. Suite 1374 → 1392. Render preflight 77.5 → 82.5% (+0.80). **Total 61.92%.**
+>
+> **RPF-07 CI:** the per-version #39 table is confirmed on all 12 configurations (`c1d0af5` and `201586f`: Windows 4/4 and Linux 4/4 at 1374, macOS confirmed across both runs). The Windows-only test fixes were scenario-side: the Workbench and EEVEE renders crash without a GPU.
+>
 > **Rev 26 (2026-12-14): RPF-07 DONE (#39, add-on dependencies); SEC-01 fix built on its own frozen candidate.**
 > - **RPF-07, check #39.** A node whose add-on isn't installed reloads as `NodeUndefined`. Whether it changes the render **depends on the Blender version and engine**, per real renders on all 4 CI versions (`research/RPF_TABLE_STAKES.md`):
 >   - **Cycles material:** changes, except on 5.0, where it renders unchanged.
@@ -540,7 +551,7 @@ additions are **appended** as RPF-11..18 — no existing ID was reused for new w
 | RPF-05 | Absolute paths on images/libs/sounds/clips (extend #22) | **DONE 2026-12-13** (#34; sim caches stay with #22) | P1 | — | Portability beyond caches | `#22` | 1 |
 | RPF-06 | Unpacked external data warning | **DONE 2026-12-13** (#34 states external vs packed counts) | P1 | — | Packed-vs-unpacked status surfaced | — | 1 |
 | RPF-07 | Add-on dependency detection (nodes from non-built-in add-ons) | **DONE 2026-12-14** (#39. A node from a missing add-on that feeds the render is judged with a per-version table measured by real renders: proven change → FAIL, proven unchanged → WARNING, unmeasured version → Couldn't verify. Not feeding the render → WARNING. `rpf07_addon_tests` 24 re-proves the running version's row on every CI version) | P2 | — | Scene depends on a non-shipped add-on → flagged | — | 2–3 |
-| RPF-08 | Material health (broken links, empty slots, colorspace) | OUTSTANDING | P2 | — | Broken/empty material + colorspace mismatches | — | 3–5 |
+| RPF-08 | Material health (broken links, empty slots, colorspace) | **DONE 2026-12-14** (#40: no connected output = renders black, FAIL; invalid links, faces on empty slots, colour image into data input = WARNING; real Cycles renders, `rpf08_material_tests` 18. Colour-space names missing from the OCIO config are not testable through the API) | P2 | — | Broken/empty material + colorspace mismatches | — | 3–5 |
 | RPF-09 | Output/format/resolution safety (scope extended by COMP-04: alpha-in-format, video container, render region, res < 100%, Simplify, time limit, Sequencer override) | **DONE 2026-12-13** (#37: region, resolution %, Simplify, time limit, alpha vs format, the Sequencer replacing the render (real-render ground truth), long renders to a movie) | **P1** (was P2) | — | Risky format/resolution/compositor-output combos | — | 2–3 |
 | RPF-10 | Workflow profiles (Animation/Still/Game/ArchViz/3D-Print/Farm) | OUTSTANDING | P2 | RPF-01..09, RPF-11..18 | Named check-set presets gate differently | — | 3–4 |
 | RPF-11 | **Linked library dependencies** (missing/broken linked `.blend` libraries) *(new rev 2)* | **DONE 2026-12-13** (#32) | P1 | — | Every linked library resolvable; broken links flagged | — | 1–2 |
@@ -619,7 +630,7 @@ main lever; the math is explicit and each workstream's % is rolled up from its t
 | Implemented physics+cache core (checks #1–27, cache_inspect/SHA/baseline) — **single, non-overlapping credit** | 20% | 100% | 20.00 |
 | Certification hardening | 7% | 100% | 7.00 |
 | Headless CLI / batch / pipeline core | 5% | 100% | 5.00 |
-| General render preflight (RPF-01..19, incl. new items) | 16% | 77.5% | 12.40 |
+| General render preflight (RPF-01..19, incl. new items) | 16% | 82.5% | 13.20 |
 | Optional repairs (REP-00..05, transactional) | 13% | 0% | 0.00 |
 | Deeper sim coverage (Dyn Paint/hair/multi-scene/Alembic/USD/payload; CACHE-08/09/10, PHYS-05 from COMP-04) | 9% | 50% | 4.50 |
 | Reporting (HTML/CSV/profiles/suppressions; OUT-06/07) | 6% | 28.6% | 1.71 |
@@ -628,7 +639,7 @@ main lever; the math is explicit and each workstream's % is rolled up from its t
 | Competitive research (feature-level, COMP-04) | 3% | 90% | 2.70 |
 | QA — cross-platform / upgrade-uninstall / benchmarks / post-render audit | 4% | 35.7% | 1.43 |
 | Docs / packaging / pricing / commercial | 5% | 33.3% | 1.67 |
-| **Total** | **100%** | — | **≈61.1% (rev 26: 61.12%, RPF-07 DONE; rev 25: 60.32%, RPF-12b DONE; rev 23: 59.52%, PHYS-04a back to PARTIAL; rev 22: 59.82%; rev 21: 58.22%; rev 20: 56.42%, uniform rule everywhere; rev 19: 52.47%, which is 55.42% under the uniform rule; rev 18: 47.36%; rev 17: 43.36%; rev 16: 42.64%; rev 15 was 43.44%; reviewer-verified 42.46% before certification closure)** |
+| **Total** | **100%** | — | **≈61.9% (rev 27: 61.92%, RPF-08 DONE; rev 26: 61.12%, RPF-07 DONE; rev 25: 60.32%, RPF-12b DONE; rev 23: 59.52%, PHYS-04a back to PARTIAL; rev 22: 59.82%; rev 21: 58.22%; rev 20: 56.42%, uniform rule everywhere; rev 19: 52.47%, which is 55.42% under the uniform rule; rev 18: 47.36%; rev 17: 43.36%; rev 16: 42.64%; rev 15 was 43.44%; reviewer-verified 42.46% before certification closure)** |
 
 **Overall completion against the expanded, category-leading directive: ~43% (range
 40–45%, provisional; 43.44% after certification closure, rev 15). The earlier
@@ -638,6 +649,8 @@ physics/sim-cache product it remains ~90%. The difference is the expanded scope:
 render preflight (RPF), transactional repairs (REP), deeper sim coverage, HTML/CSV +
 profiles + suppressions, render-manager integration, cross-platform QA, and commercial
 readiness.
+
+**Rev 27 recalibration.** RPF-08 DONE: render preflight 77.5 → 82.5%, +0.80. **Total 61.92%.** Remaining P0–P2 effort ~**56–104.5 ideal days** (rev 26's 61–107.5 minus RPF-08, 3–5).
 
 **Rev 26 recalibration.** RPF-07 DONE: render preflight (20 tasks) 72.5 → 77.5%, +0.80. **Total 61.12%.** Remaining P0–P2 effort ~**61–107.5 ideal days** (rev 25's 64–109.5 minus RPF-07, 2–3). The SEC-01 fix (`6af944c`) is not scored.
 
@@ -692,7 +705,7 @@ hand adjustments. This is the method behind §8's "Completion" column.
 | Implemented core | PHYS-01, CACHE-01/02/03 DONE (4/0/0) | 100% |
 | Certification | CERT-01..07 all DONE (7/0/0), closed 2026-12-11 on `d232345` | 100% |
 | CLI / pipeline core | AUTO-01, OUT-01 DONE (2/0/0) | 100% |
-| Render preflight | RPF-01..07/09/11..15/12b/19 DONE, RPF-16 PARTIAL, RPF-08/10/17/18 OUT (15/1/4) | 77.5% |
+| Render preflight | RPF-01..09/11..15/12b/19 DONE, RPF-16 PARTIAL, RPF-10/17/18 OUT (16/1/3) | 82.5% |
 | Repairs | REP-00..05 all OUT (0/0/6) | 0% |
 | Deeper sim | PHYS-05 DONE (rev 20); CACHE-08/09/10 DONE (rev 21); PHYS-04c/d DONE (rev 22); PHYS-04, PHYS-04a (rev 23 correction), CACHE-06 PARTIAL; PHYS-04b, PHYS-02/03, CACHE-04/05/07 OUT (6/3/6) | 50% |
 | Reporting | OUT-01/04 DONE, OUT-02/03/05/06/07 OUT (2/0/5) | 28.6% |

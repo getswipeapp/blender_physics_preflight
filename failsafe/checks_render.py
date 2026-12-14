@@ -1441,3 +1441,134 @@ def c39_addon_dependencies(ctx, mk):
         return [mk(Status.PASS, "Every node comes from Blender or an installed "
                    "add-on.")]
     return out
+
+
+# ---- #40 material health (RPF-08) --------------------------------------------
+# Ground truth (real Cycles renders, research/RPF_TABLE_STAKES.md "RPF-08"; re-proved
+# on every CI version by rpf08_material_tests):
+#   * a node material with no active Material Output, or whose output has nothing
+#     connected, renders BLACK -> FAIL;
+#   * an invalid (red) link is ignored by the render: the input falls back to its
+#     own value -> WARNING;
+#   * faces assigned to an EMPTY material slot render with Blender's default
+#     surface -> WARNING;
+#   * an image texture's Color feeding a value/vector input (roughness, strength,
+#     normal ...) or a normal/bump/displacement node, with a colour colourspace, is decoded as colour, so the values change -> WARNING.
+
+_DATA_NODES = frozenset({"NORMAL_MAP", "BUMP", "DISPLACEMENT", "VECTOR_DISPLACEMENT"})
+
+
+def _active_output(tree, engine):
+    outs = [n for n in tree.nodes if n.type == "OUTPUT_MATERIAL" and not n.mute]
+    want = ("ALL", "CYCLES" if engine == "CYCLES" else "EEVEE")
+    fit = [n for n in outs if getattr(n, "target", "ALL") in want] or outs
+    act = [n for n in fit if getattr(n, "is_active_output", False)]
+    return (act or fit or [None])[0]
+
+
+def material_renders_black(mat, engine):
+    """True when the material's node tree gives the render nothing to shade."""
+    if not getattr(mat, "use_nodes", True) or mat.node_tree is None:
+        return False
+    out = _active_output(mat.node_tree, engine)
+    if out is None:
+        return True
+    return not any(s.is_linked for s in out.inputs
+                   if s.name in ("Surface", "Volume"))
+
+
+def _colour_image_into_data(tree):
+    hits = []
+    for l in tree.links:
+        f, to = l.from_node, l.to_node
+        if f.type != "TEX_IMAGE" or getattr(l, "is_muted", False):
+            continue
+        img = getattr(f, "image", None)
+        if img is None or getattr(img.colorspace_settings, "is_data", False):
+            continue
+        if l.from_socket.name != "Color":
+            continue
+        if to.type in _DATA_NODES or l.to_socket.type in ("VALUE", "VECTOR"):
+            hits.append("%s -> %s %s" % (img.name, to.name, l.to_socket.name))
+    return hits
+
+
+def _empty_slot_faces(o):
+    me = o.data if o.type == "MESH" else None
+    if me is None or not o.material_slots:
+        return []
+    empty = {i for i, s in enumerate(o.material_slots) if s.material is None}
+    if not empty:
+        return []
+    last = len(o.material_slots) - 1
+    used = set()
+    for p in me.polygons:
+        used.add(min(p.material_index, last))
+    return sorted(i + 1 for i in empty & used)
+
+
+@check(40, "Materials are wired to render as built", GROUP_RENDER,
+       name_bad="A material will render black",
+       name_warn="A material won't render as it's wired")
+def c40_material_health(ctx, mk):
+    if _role(ctx) != ROLE_RENDER:
+        return []
+    scene = ctx.scene
+    engine = scene.render.engine
+    if engine not in ("CYCLES",) and not engine.startswith("BLENDER_EEVEE"):
+        return []      # Workbench doesn't render node materials
+    layers = [v for v in scene.view_layers if getattr(v, "use", True)] or \
+        list(scene.view_layers)[:1]
+    lflags = [_layer_collection_flags(v) for v in layers]
+    out = []
+    mats = {}
+    checked = 0
+    for o in scene.objects:
+        if o.type not in _RENDERABLE or not any(_object_renders(o, f) for f in lflags):
+            continue
+        checked += 1
+        slots = _empty_slot_faces(o)
+        if slots:
+            out.append(mk(Status.WARNING, "Faces use empty material slot%s %s, so they "
+                          "render with Blender's default grey surface." % (
+                              "" if len(slots) == 1 else "s",
+                              ", ".join(str(s) for s in slots)), object_name=o.name,
+                          hint="Assign a material to the slot, or remove it."))
+        cands = [s.material for s in o.material_slots]
+        for md in o.modifiers:
+            if md.type == "NODES" and md.show_render:
+                cands.extend(_modifier_materials(md))
+        for m in cands:
+            if m is not None:
+                mats.setdefault(m.as_pointer(), (m, o.name))
+    for m, oname in mats.values():
+        if not getattr(m, "use_nodes", True) or m.node_tree is None:
+            continue
+        tree = m.node_tree
+        if material_renders_black(m, engine):
+            out.append(mk(Status.FAIL, "Material '%s' has no connected Material Output, "
+                          "so it renders black." % m.name, object_name=oname,
+                          hint="Connect a shader to the Surface (or Volume) of an "
+                               "active Material Output node."))
+            continue
+        bad = [l for l in tree.links if not l.is_valid and not getattr(l, "is_muted",
+                                                                       False)]
+        if bad:
+            out.append(mk(Status.WARNING, "Material '%s' has %d invalid (red) link%s, "
+                          "e.g. %s -> %s %s. The render ignores %s and uses the "
+                          "input's own value." % (
+                              m.name, len(bad), "" if len(bad) == 1 else "s",
+                              bad[0].from_node.name, bad[0].to_node.name,
+                              bad[0].to_socket.name, "it" if len(bad) == 1 else "them"),
+                          object_name=oname,
+                          hint="Reconnect it to a matching socket type."))
+        cs = _colour_image_into_data(tree)
+        if cs:
+            out.append(mk(Status.WARNING, "Material '%s' feeds a colour image into a "
+                          "data input (%s). Blender decodes it as colour, so the "
+                          "values aren't the ones in the file." % (
+                              m.name, "; ".join(cs[:5])), object_name=oname,
+                          hint="Set the image's Color Space to Non-Color."))
+    if not out and checked:
+        return [mk(Status.PASS, "Materials are wired to render as built.")]
+    return out

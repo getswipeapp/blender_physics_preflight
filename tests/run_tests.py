@@ -4957,8 +4957,8 @@ def gate_selfcheck_tests():
     finally:
         gc.REGISTERED_CHECKS = real
     res.append(("gate_check: the declared complete-report count is restored to the "
-                "product's 39 after the 27-check self-test fixture",
-                gc.REGISTERED_CHECKS == 39 and real == 39, gc.REGISTERED_CHECKS, 39))
+                "product's 40 after the 27-check self-test fixture",
+                gc.REGISTERED_CHECKS == 40 and real == 40, gc.REGISTERED_CHECKS, 40))
     return res
 
 
@@ -10324,9 +10324,9 @@ def render_readiness_tests():
     # ---------------- registry / docs -----------------------------------------
     from failsafe import help_text
     ids = [m.id for m in eng.CHECKS if m.group == eng.GROUP_RENDER]
-    add("the Render Readiness group is #28-#39, each with a 'why' line",
-        ids == list(range(28, 40)) and all(i in help_text.HELP for i in ids), ids,
-        list(range(28, 40)))
+    add("the Render Readiness group is #28-#40, each with a 'why' line",
+        ids == list(range(28, 41)) and all(i in help_text.HELP for i in ids), ids,
+        list(range(28, 41)))
     return out
 
 
@@ -10730,6 +10730,228 @@ def rpf07_addon_tests():
     return out
 
 
+def rpf08_material_tests():
+    """RPF-08, check #40: material health. Each rule is proved by a REAL Cycles render
+    (16x16, CPU) on every CI version: what renders black is a FAIL; what renders,
+    but not as wired, is a WARNING; what renders as built passes."""
+    import shutil
+    import tempfile as _tf
+    from failsafe import engine as eng, checks_render as cr
+    out = []
+
+    def add(label, ok, got, want):
+        out.append(("RPF-08 " + label, bool(ok), got, want))
+
+    d = _tf.mkdtemp(prefix="fs_rpf08_")
+    k = [0]
+
+    def scene():
+        fixtures.reset()
+        for o in list(bpy.data.objects):
+            bpy.data.objects.remove(o)
+        sc = bpy.context.scene
+        sc.render.engine = "CYCLES"
+        sc.cycles.samples = 1
+        sc.cycles.device = "CPU"
+        sc.render.resolution_x = sc.render.resolution_y = 16
+        sc.render.resolution_percentage = 100
+        w = bpy.data.worlds.new("W08")
+        w.color = (0.0, 0.0, 0.0)
+        if getattr(w, "use_nodes", False) and w.node_tree is not None:
+            for n in w.node_tree.nodes:
+                if n.type == "BACKGROUND":
+                    n.inputs[0].default_value = (0.0, 0.0, 0.0, 1.0)
+        sc.world = w
+        cd = bpy.data.cameras.new("C08")
+        cd.type = "ORTHO"
+        cd.ortho_scale = 2.0
+        cam = bpy.data.objects.new("Cam08", cd)
+        sc.collection.objects.link(cam)
+        cam.location = (0.0, 0.0, 5.0)
+        sc.camera = cam
+        me = bpy.data.meshes.new("P08")
+        me.from_pydata([(-2, -2, 0), (2, -2, 0), (2, 2, 0), (-2, 2, 0)], [],
+                       [(0, 1, 2, 3)])
+        ob = bpy.data.objects.new("P08", me)
+        sc.collection.objects.link(ob)
+        return sc, ob
+
+    def emission(color=(0.2, 0.2, 0.2, 1.0), name="M08"):
+        m = bpy.data.materials.new(name)
+        m.use_nodes = True
+        nt = m.node_tree
+        for n in list(nt.nodes):
+            nt.nodes.remove(n)
+        o = nt.nodes.new("ShaderNodeOutputMaterial")
+        e = nt.nodes.new("ShaderNodeEmission")
+        e.inputs[0].default_value = color
+        nt.links.new(e.outputs[0], o.inputs[0])
+        return m, nt, o, e
+
+    def render():
+        k[0] += 1
+        sc = bpy.context.scene
+        f = os.path.join(d, "r%d.png" % k[0])
+        sc.render.filepath = f
+        sc.render.image_settings.file_format = "PNG"
+        bpy.ops.render.render(write_still=True)
+        im = bpy.data.images.load(f)
+        px = list(im.pixels)
+        i = (8 * 16 + 8) * 4
+        v = [round(x, 3) for x in px[i:i + 3]]
+        bpy.data.images.remove(im)
+        return v
+
+    def res40():
+        res = eng.run_all(bpy.context)
+        return worst_for_check(res, 40), " ".join(r.message for r in res
+                                                  if r.check_id == 40)
+
+    def close(a, b):
+        return max(abs(x - y) for x, y in zip(a, b)) < 0.02
+
+    try:
+        # 1. a healthy material
+        sc, ob = scene()
+        m, nt, o, e = emission((1.0, 0.0, 0.0, 1.0))
+        ob.data.materials.append(m)
+        red = render()
+        st, msg = res40()
+        add("a healthy emission material renders and passes",
+            red[0] > 0.3 and st == Status.PASS, (red, st), "lit, PASS")
+
+        # 2. nothing connected to the output
+        for l in list(nt.links):
+            nt.links.remove(l)
+        px = render()
+        add("ground truth: a material whose output has nothing connected renders black",
+            max(px) < 0.02, px, "black")
+        st, msg = res40()
+        add("#40 FAILs a material whose output has nothing connected",
+            st == Status.FAIL and "M08" in msg, (st, msg[:80]), "FAIL")
+
+        # 3. no output node at all
+        sc, ob = scene()
+        m, nt, o, e = emission((1.0, 0.0, 0.0, 1.0))
+        nt.nodes.remove(o)
+        ob.data.materials.append(m)
+        px = render()
+        add("ground truth: a node material with no Material Output renders black",
+            max(px) < 0.02, px, "black")
+        st, msg = res40()
+        add("#40 FAILs a node material with no Material Output", st == Status.FAIL,
+            (st, msg[:80]), "FAIL")
+
+        # 4. an invalid (red) link is ignored by the render
+        sc, ob = scene()
+        m, nt, o, e = emission((1.0, 0.0, 0.0, 1.0))
+        e2 = nt.nodes.new("ShaderNodeEmission")
+        e2.inputs[0].default_value = (0.0, 1.0, 0.0, 1.0)
+        nt.links.new(e2.outputs[0], o.inputs[0])
+        bad = nt.links.new(e.outputs[0], e2.inputs[0])     # shader -> colour
+        ob.data.materials.append(m)
+        with_bad = render()
+        nt.links.remove(bad)
+        without = render()
+        add("ground truth: an invalid link renders exactly as if it weren't there "
+            "(Blender ignores it)", close(with_bad, without), (with_bad, without),
+            "equal")
+        bad = nt.links.new(e.outputs[0], e2.inputs[0])
+        st, msg = res40()
+        add("#40 WARNs about an invalid link (never a FAIL)",
+            st == Status.WARNING and "invalid" in msg and bad.is_valid is False,
+            (st, msg[:80]), "WARNING")
+
+        # 5. faces on an empty slot render with the default surface
+        sc, ob = scene()
+        m, nt, o, e = emission((1.0, 0.0, 0.0, 1.0))
+        ob.data.materials.append(None)
+        ob.data.materials.append(m)
+        for p_ in ob.data.polygons:
+            p_.material_index = 0
+        empty = render()
+        for p_ in ob.data.polygons:
+            p_.material_index = 1
+        assigned = render()
+        add("ground truth: faces on an empty slot don't render their intended material",
+            not close(empty, assigned), (empty, assigned), "different")
+        st, msg = res40()
+        add("guard: an empty slot that no face uses passes", st == Status.PASS,
+            (st, msg[:80]), "PASS")
+        for p_ in ob.data.polygons:
+            p_.material_index = 0
+        st, msg = res40()
+        add("#40 WARNs about faces on an empty material slot", st == Status.WARNING and
+            "slot 1" in msg, (st, msg[:80]), "WARNING slot 1")
+
+        # 6. a colour image into a data input
+        sc, ob = scene()
+        m, nt, o, e = emission((1.0, 1.0, 1.0, 1.0))
+        img = bpy.data.images.new("Data08", 4, 4)
+        img.pixels = [0.5, 0.5, 0.5, 1.0] * 16
+        img.filepath_raw = os.path.join(d, "data08.png")
+        img.file_format = "PNG"
+        img.save()
+        im = bpy.data.images.load(os.path.join(d, "data08.png"))
+        tex = nt.nodes.new("ShaderNodeTexImage")
+        tex.image = im
+        nt.links.new(tex.outputs["Color"], e.inputs["Strength"])
+        ob.data.materials.append(m)
+        im.colorspace_settings.name = "sRGB"
+        srgb = render()
+        im.colorspace_settings.name = "Non-Color"
+        data = render()
+        add("ground truth: the same image into Emission Strength renders differently as "
+            "sRGB vs Non-Color", not close(srgb, data), (srgb, data), "different")
+        st, msg = res40()
+        add("guard: a Non-Color image into a data input passes", st == Status.PASS,
+            (st, msg[:80]), "PASS")
+        im.colorspace_settings.name = "sRGB"
+        st, msg = res40()
+        add("#40 WARNs about a colour image into a data input",
+            st == Status.WARNING and "data08" in msg.lower(), (st, msg[:90]), "WARNING")
+        nt.links.remove(nt.links[-1])
+        nt.links.new(tex.outputs["Color"], e.inputs["Color"])
+        st, msg = res40()
+        add("guard: a colour image into a colour input passes", st == Status.PASS,
+            (st, msg[:80]), "PASS")
+
+        # 7. guards: volume-only material; hidden object; Workbench
+        sc, ob = scene()
+        mv = bpy.data.materials.new("Vol08")
+        mv.use_nodes = True
+        nv = mv.node_tree
+        for n in list(nv.nodes):
+            nv.nodes.remove(n)
+        ov = nv.nodes.new("ShaderNodeOutputMaterial")
+        pv = nv.nodes.new("ShaderNodeVolumePrincipled")
+        nv.links.new(pv.outputs[0], ov.inputs["Volume"])
+        ob.data.materials.append(mv)
+        st, msg = res40()
+        add("guard: a volume-only material is not 'renders black'", st == Status.PASS,
+            (st, msg[:80]), "PASS")
+        m, nt, o, e = emission()
+        nt.nodes.remove(o)
+        ob.data.materials[0] = m
+        ob.hide_render = True
+        st, msg = res40()
+        add("guard: a broken material on an object hidden from render isn't flagged",
+            st != Status.FAIL, (st, msg[:80]), "not FAIL")
+        ob.hide_render = False
+        sc.render.engine = "BLENDER_WORKBENCH"
+        st, msg = res40()
+        add("guard: Workbench (no node materials) doesn't judge materials",
+            st is None, st, None)
+        sc.render.engine = "CYCLES"
+        add("unit: material_renders_black matches the broken material",
+            cr.material_renders_black(m, "CYCLES") is True and
+            cr.material_renders_black(mv, "CYCLES") is False, None, True)
+    finally:
+        fixtures.reset()
+        shutil.rmtree(d, ignore_errors=True)
+    return out
+
+
 def output_physics_render_tests():
     """#37 output safety (RPF-09) and #38 physics vs render (PHYS-05), each rule that
     depends on Blender behaviour proved with a REAL render on every CI version."""
@@ -10947,6 +11169,7 @@ EXPECTED_GROUP_COUNTS = {
     "render_basics_tests": 23,
     "output_physics_render_tests": 19,
     "rpf07_addon_tests": 24,
+    "rpf08_material_tests": 18,
 }  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 1178
 
 
@@ -11082,6 +11305,7 @@ def main():
         ("render_basics_tests", render_basics_tests),
         ("output_physics_render_tests", output_physics_render_tests),
         ("rpf07_addon_tests", rpf07_addon_tests),
+        ("rpf08_material_tests", rpf08_material_tests),
     ]
     unit_results = []
     group_counts = {}

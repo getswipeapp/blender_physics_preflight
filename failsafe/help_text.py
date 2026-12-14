@@ -147,4 +147,10 @@ HELP = {
          "made. Failsafe fails it where this Blender version is proven to change "
          "the render, warns where it's proven not to, and says it couldn't verify "
          "on a version it hasn't measured."),
+    40: ("A material renders black if nothing is connected to its Material Output. "
+         "A red (invalid) link is ignored when rendering. Faces on an empty "
+         "material slot get Blender's default grey. An image used as data "
+         "(roughness, strength, normals) but set to a colour colour space is "
+         "decoded as colour, so its values change. Failsafe checks every material "
+         "that renders."),
 }

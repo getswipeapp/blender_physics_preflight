@@ -254,7 +254,7 @@ def main():
         _finish()
         return
     check("extension imports (installed+enabled)", installed, os.path.dirname(pkg.__file__))
-    check("39 checks registered", len(eng.CHECKS) == 39, len(eng.CHECKS))
+    check("40 checks registered", len(eng.CHECKS) == 40, len(eng.CHECKS))
     check("Save Baseline operator registered", hasattr(bpy.types, "FAILSAFE_OT_save_baseline"))
     check("Export JSON operator registered", hasattr(bpy.types, "FAILSAFE_OT_export_json"))
     check('label(UNKNOWN) == "Couldn\'t verify"',
@@ -351,7 +351,7 @@ def main():
           "UNKNOWN" in (jd.get("summary") or {}))
     check("Export JSON never emits the display word 'Couldn't verify'",
           "Couldn't verify" not in blob)
-    check("Export JSON has 39 checks", len(jd.get("checks", [])) == 39, len(jd.get("checks", [])))
+    check("Export JSON has 40 checks", len(jd.get("checks", [])) == 40, len(jd.get("checks", [])))
 
     # --- "Couldn't verify" carries reason + next action --------------------
     os.remove(bpath)  # no baseline -> #26 UNKNOWN with reason+hint
@@ -895,7 +895,7 @@ def main():
                 if isinstance(_chk, list) else set())
         _report_complete = (isinstance(_parsed, dict)
                             and _parsed.get("tool") == "failsafe"
-                            and isinstance(_chk, list) and len(_chk) == 39
+                            and isinstance(_chk, list) and len(_chk) == 40
                             and _ids == set(registry_ids)
                             and isinstance(_parsed.get("summary"), dict))
         # (4) all 27 invocation/findings evidence present.
@@ -2574,7 +2574,7 @@ def main():
     na_but_invoked = sorted(set(i for i in invoked if i not in produced))
     v_inv = gate_check.valid_invocations(invoked, expected_ids)
     check("scan INVOKED every registered check exactly once, incl. N/A ones (R23-1)",
-          scan_ok and v_inv.ok and len(expected_ids) == 39 and len(na_but_invoked) > 0,
+          scan_ok and v_inv.ok and len(expected_ids) == 40 and len(na_but_invoked) > 0,
           "invoked=%s unique=%s expected=%s na_but_invoked=%d; %s"
           % (v_inv.info.get("invoked"), v_inv.info.get("unique"),
              v_inv.info.get("expected"), len(na_but_invoked),
