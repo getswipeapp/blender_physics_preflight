@@ -9787,26 +9787,37 @@ def rpf12b_volume_tests():
     tmpd = tempfile.mkdtemp(prefix="fs_rpf12b_")
     try:
         bake = os.path.join(tmpd, "bake")
-        expr = (
-            "import bpy\n"
-            "bpy.ops.wm.read_factory_settings(use_empty=True)\n"
-            "sc=bpy.context.scene; sc.frame_start, sc.frame_end = 1, 3\n"
-            "bpy.ops.mesh.primitive_cube_add(size=2); d=bpy.context.active_object\n"
-            "m=d.modifiers.new('F','FLUID'); m.fluid_type='DOMAIN'; s=m.domain_settings\n"
-            "s.domain_type='GAS'; s.resolution_max=16; s.cache_type='ALL'\n"
-            "s.cache_frame_start, s.cache_frame_end = 1, 3; s.cache_directory=%r\n"
-            "bpy.ops.mesh.primitive_uv_sphere_add(radius=0.4, location=(0,0,-0.4))\n"
-            "f=bpy.context.active_object.modifiers.new('F','FLUID'); f.fluid_type='FLOW'\n"
-            "f.flow_settings.flow_type='SMOKE'; f.flow_settings.flow_behavior='GEOMETRY'\n"
-            "f.flow_settings.density=5.0\n"
-            "with bpy.context.temp_override(scene=sc, active_object=d, object=d, "
-            "selected_objects=[d]):\n    bpy.ops.fluid.bake_all()\n" % bake)
-        subprocess.run([binary, "-b", "--factory-startup", "--python-expr", expr],
-                       capture_output=True, timeout=600)
+        # In-process, like fixtures._make_fluid_blend (proven on every CI OS): save
+        # first, then bake.
+        fixtures.reset()
+        bsc = bpy.context.scene
+        bsc.frame_start, bsc.frame_end = 1, 3
+        bpy.ops.mesh.primitive_cube_add(size=2)
+        dom = bpy.context.active_object
+        fm = dom.modifiers.new("F", "FLUID")
+        fm.fluid_type = "DOMAIN"
+        dset = fm.domain_settings
+        dset.domain_type = "GAS"
+        dset.resolution_max = 16
+        dset.cache_type = "ALL"
+        dset.cache_frame_start, dset.cache_frame_end = 1, 3
+        dset.cache_directory = bake
+        bpy.ops.mesh.primitive_uv_sphere_add(radius=0.4, location=(0, 0, -0.4))
+        ff = bpy.context.active_object.modifiers.new("F", "FLUID")
+        ff.fluid_type = "FLOW"
+        ff.flow_settings.flow_type = "SMOKE"
+        ff.flow_settings.flow_behavior = "GEOMETRY"
+        ff.flow_settings.density = 5.0
+        fixtures._save_fluid_mainfile(os.path.join(tmpd, "bake.blend"))
+        with bpy.context.temp_override(scene=bsc, active_object=dom, object=dom,
+                                       selected_objects=[dom]):
+            bpy.ops.fluid.bake_all()
         data = os.path.join(bake, "data")
         vdbs = sorted(f for f in os.listdir(data) if f.endswith(".vdb")) \
             if os.path.isdir(data) else []
         add("setup: a real smoke bake wrote .vdb files", len(vdbs) >= 2, vdbs, ">= 2")
+        if len(vdbs) < 2:
+            return out
         src_a = os.path.join(data, vdbs[-1])
         src_b = os.path.join(data, vdbs[0])
         seq = os.path.join(tmpd, "seq")
@@ -9972,11 +9983,35 @@ def rpf12b_volume_tests():
         rs, w = r28()
         add("#28: a missing single .vdb file is a FAIL", w == Status.FAIL
             and any("gone.vdb" in r.message for r in rs), w, Status.FAIL)
-        scene_with(os.path.join(cs, "smoke_0001.vdb"), mode="PING_PONG", dur=1)
+        fixtures.reset()
+        pv = bpy.data.volumes.new("PP")
+        pv.filepath = os.path.join(cs, "smoke_0001.vdb")
+        pv.is_sequence = True
+        pv.sequence_mode = "PING_PONG"
+        pv.frame_duration = 1
+        bpy.data.objects.new("PP", pv)   # a user, but never evaluated here (x86 crash)
         rs, w = r28()
-        add("#28: ping-pong over a 1-frame sequence is \"Couldn't verify\", not a guess",
-            any(r.status == Status.UNKNOWN and "Volume sequence 'Smoke'" in r.message
-                for r in rs), [r.status for r in rs], Status.UNKNOWN)
+        add("#28: ping-pong over a 1-frame sequence is a FAIL naming the crash",
+            any(r.status == Status.FAIL and "Volume sequence 'PP'" in r.message
+                and "crashes" in r.message for r in rs), [r.status for r in rs],
+            Status.FAIL)
+        crash_expr = (
+            "import bpy\nbpy.ops.wm.read_factory_settings(use_empty=True)\n"
+            "v=bpy.data.volumes.new('PP'); v.filepath=%r; v.is_sequence=True\n"
+            "v.sequence_mode='PING_PONG'; v.frame_duration=1\n"
+            "o=bpy.data.objects.new('PP', v); bpy.context.scene.collection.objects.link(o)\n"
+            "bpy.context.scene.frame_set(3); bpy.context.evaluated_depsgraph_get()\n"
+            "print('@@SURVIVED@@')\n" % os.path.join(cs, "smoke_0001.vdb"))
+        pc = subprocess.run([binary, "-b", "--factory-startup", "--python-expr",
+                             crash_expr], capture_output=True, timeout=300)
+        survived = b"@@SURVIVED@@" in pc.stdout
+        import platform
+        x86 = platform.machine().lower() in ("x86_64", "amd64")
+        add("ground truth: evaluating that volume crashes Blender on x86-64 and "
+            "survives (undefined frame) on arm64",
+            (not survived and pc.returncode != 0) if x86 else survived,
+            (platform.machine(), pc.returncode, survived),
+            "x86-64: crash; arm64: survives")
         vol = scene_with(os.path.join(cs, "gone.vdb"), seq_on=False)
         bpy.data.objects.remove(bpy.data.objects["Smoke"])
         rs, w = r28()
@@ -10766,7 +10801,7 @@ EXPECTED_GROUP_COUNTS = {
     "phys04c_tests": 4,
     "followup_tripwire_tests": 4,
     "sec01_audit_tests": 11,
-    "rpf12b_volume_tests": 15,
+    "rpf12b_volume_tests": 16,
     "render_readiness_tests": 26,
     "render_basics_tests": 23,
     "output_physics_render_tests": 19,

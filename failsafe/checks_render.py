@@ -120,7 +120,8 @@ def volume_sequence_frame(cfra, duration, start, offset, mode):
     duration). Raises ValueError for PING_PONG with a 1-frame duration, where
     Blender divides by zero and the result depends on the CPU. The suite proves
     this against Blender's own ``grids.frame`` on every CI version, and with a real
-    render."""
+    render. Blender's divide by zero in that case CRASHES it on x86-64 (proven on
+    Windows CI: EXCEPTION_INT_DIVIDE_BY_ZERO), so #28 reports it as a FAIL."""
     if duration == 0:
         return None
     f = int(cfra) - start + 1
@@ -158,6 +159,15 @@ def volume_path_has_frame(path):
         i -= 1
     digits = stem[i:]
     return bool(digits) and int(digits) <= _INT_MAX
+
+
+def volume_pingpong_crash(vol):
+    """True when Blender divides by zero evaluating ``vol`` (ping-pong over a
+    1-frame sequence): a crash on x86-64, an undefined frame elsewhere."""
+    return bool(getattr(vol, "is_sequence", False)
+                and volume_path_has_frame(getattr(vol, "filepath", ""))
+                and getattr(vol, "sequence_mode", "") == "PING_PONG"
+                and getattr(vol, "frame_duration", 0) == 1)
 
 
 def _volume_frames_needed(vol, ctx):
@@ -333,7 +343,15 @@ def c28_external_files(ctx, mk):
                                    "Files) or pack it."))
 
     for kind, idb, label, raw, seq_unknown in external_paths(ctx):
-        if seq_unknown:
+        if seq_unknown and kind == "Volume" and volume_pingpong_crash(idb):
+            out.append(mk(Status.FAIL,
+                          "Volume sequence '%s' uses Ping-Pong over a 1-frame "
+                          "sequence. Blender divides by zero evaluating it: on "
+                          "Intel/AMD (x86-64) machines Blender crashes, and elsewhere "
+                          "it reads an undefined frame." % idb.name,
+                          hint="Set the sequence's Frames to 2 or more, or use "
+                               "another sequence mode."))
+        elif seq_unknown:
             # No user we can model (e.g. a Geometry Nodes image texture): we can't
             # know which frames the render reads -> the referenced frame only, and
             # say so.

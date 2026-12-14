@@ -217,7 +217,7 @@ empty tree, or compositing off. Recorded under RPF-16 (PARTIAL).
   - then add `frame_offset`.
   A duration of 0 reads no file.
 - **File name:** the trailing digits are replaced with `%.*d` at the same width, so negative frames come out as `smoke_-0004.vdb`.
-- **Undefined case:** PING_PONG with duration 1 makes Blender divide by zero. On arm64 it read frame -1; on other CPUs the result is undefined. Failsafe reports "Couldn't verify".
+- **Crash case:** PING_PONG with duration 1 makes Blender divide by zero. On x86-64 Blender **crashes** (first seen as `EXCEPTION_INT_DIVIDE_BY_ZERO` when CI on Windows evaluated it in-process). On arm64 it survives and reads frame -1. #28 reports a **FAIL**. The test never evaluates it in-process, and a child process records the outcome per CPU.
 
 **Ground truth (every CI version, `rpf12b_volume_tests`):**
 
