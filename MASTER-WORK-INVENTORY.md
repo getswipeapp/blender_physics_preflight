@@ -12,7 +12,9 @@
 >
 > `REGISTERED_CHECKS` 39 → 40, acceptance literals 40: a certification-layer change for the next frozen candidate. Suite 1374 → 1392. Render preflight 77.5 → 82.5% (+0.80). **Total 61.92%.**
 >
-> **RPF-07 CI:** the per-version #39 table is confirmed on all 12 configurations (`c1d0af5` and `201586f`: Windows 4/4 and Linux 4/4 at 1374, macOS confirmed across both runs). The Windows-only test fixes were scenario-side: the Workbench and EEVEE renders crash without a GPU.
+> **CI on `64ceee2` (#39 + #40):** 11/12. Windows 4/4 at 1392 with acceptance 144; Linux 4/4; macOS 4.2.9, 4.5.9 and 5.0.1 (runs `49401728704`, `49401723364`). macOS 5.2.3 got no GitHub runner in two attempts and is re-run again; the builder's local macOS 5.2.3 run passed 1392/1392.
+>
+> **RPF-07 CI:** the per-version #39 table is confirmed on 4 versions × 3 OS (`c1d0af5` and `201586f`: Windows 4/4 and Linux 4/4 at 1374, macOS confirmed across both runs). The Windows-only test fixes were scenario-side: the Workbench and EEVEE renders crash without a GPU.
 >
 > **Rev 26 (2026-12-14): RPF-07 DONE (#39, add-on dependencies); SEC-01 fix built on its own frozen candidate.**
 > - **RPF-07, check #39.** A node whose add-on isn't installed reloads as `NodeUndefined`. Whether it changes the render **depends on the Blender version and engine**, per real renders on all 4 CI versions (`research/RPF_TABLE_STAKES.md`):
