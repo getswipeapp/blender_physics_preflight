@@ -12,15 +12,19 @@ system can read:
 
 With ``--strict``, a WARNING also blocks (exit 1).
 
+Always pass ``-Y`` BEFORE the file. Blender opens the file before any Failsafe
+code runs, so only ``-Y`` stops the file's own Python (registered text blocks,
+Python drivers) from running when "Auto Run Python Scripts" is on.
+
 Example (extension installed and enabled):
 
-    blender -b shot.blend \\
+    blender -b -Y shot.blend \\
       --python-expr "import bl_ext.user_default.failsafe.cli as c; c.main()" \\
       -- --json --strict
 
 Example (running the source package directly, e.g. in tests/CI):
 
-    blender -b shot.blend --python-expr "import failsafe.cli as c; c.main()" -- --text
+    blender -b -Y shot.blend --python-expr "import failsafe.cli as c; c.main()" -- --text
 
 Everything here is read-only: it never writes to the scene or the .blend. It only
 prints a report to stdout and sets the exit code.
@@ -154,8 +158,11 @@ _HELP = (
     "  --root <folder|zip>  what to verify (default: the open .blend's folder)\n"
     "  --help            this message\n"
     "Exit codes: 0 clean, 1 blocking (FAIL), 2 unverified (UNKNOWN), 3 usage.\n"
+    "Pass -Y before the .blend, so the file's own scripts never run:\n"
+    "  blender -b -Y shot.blend --python-expr \"import bl_ext.user_default."
+    "failsafe.cli as c; c.main()\" -- --json\n"
     "Batch mode must be run WITHOUT a .blend on the command line, e.g.\n"
-    "  blender -b --python-expr \"import bl_ext.user_default.failsafe.cli as c; "
+    "  blender -b -Y --python-expr \"import bl_ext.user_default.failsafe.cli as c; "
     "c.main()\" -- --batch /shots --json\n"
 )
 
@@ -295,7 +302,11 @@ def run_batch(folder, opts):
     codes = []
     for f in files:
         try:
-            res = bpy.ops.wm.open_mainfile(filepath=f, load_ui=False)
+            # SEC-01: use_scripts=False, so opening a scanned file never runs its
+            # registered text blocks or Python drivers, whatever the user's
+            # "Auto Run Python Scripts" preference says.
+            res = bpy.ops.wm.open_mainfile(filepath=f, load_ui=False,
+                                           use_scripts=False)
             # Some failures report an error and return CANCELLED instead of
             # raising; treat anything but FINISHED as a failed open so a bad file
             # is never silently scanned as the previously-loaded scene.

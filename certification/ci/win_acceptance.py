@@ -429,7 +429,8 @@ def main():
                 pass
         cmd = [binp, "-b"]
         if open_blend:
-            cmd.append(open_blend)  # Blender opens it before --python-expr runs
+            # SEC-01: the documented single-file command passes -Y before the file.
+            cmd += ["-Y", open_blend]  # Blender opens it before --python-expr runs
         cmd += ["--python-expr", _CHILD_UTF8 + body_expr % jp]   # R53-2
         # R21-1: capture subprocess.run's REAL result. The parent used to discard
         # it and trust only the child-written sidecar, so a child that wrote code=0

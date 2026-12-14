@@ -41,9 +41,14 @@ targets).
 No window, no person — just an exit code a build system can read:
 
 ```bash
-blender -b shot.blend \
+blender -b -Y shot.blend \
   --python-expr "import bl_ext.user_default.failsafe.cli as c; c.main()" -- --json --strict
 ```
+
+Keep the `-Y` **before** the file name. Blender opens the file before Failsafe
+runs, and `-Y` is what stops the file's own Python (registered text blocks, Python
+drivers) from running if "Auto Run Python Scripts" is on in your preferences.
+`--batch` scans never run a scanned file's scripts, with or without `-Y`.
 
 Exit codes: `0` clean · `1` blocking (a FAIL) · `2` unverified (a "Couldn't
 verify") · `3` usage/internal. **`0` means no FAIL and nothing unverified — WARNINGs
