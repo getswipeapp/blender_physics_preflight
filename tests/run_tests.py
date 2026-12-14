@@ -9535,6 +9535,151 @@ def guard02r_tests():
     return out
 
 
+def sec01_audit_tests():
+    """SEC-01 audit (2026-12-13): every place Failsafe launches Blender or loads a
+    .blend, run for real with the user's "Auto Run Python Scripts" preference ON.
+    The scanned file carries a registered text block and a Python driver that each
+    write a marker file when they run. A positive control (-y) proves the payload is
+    live, so a "did not run" result is not vacuous.
+
+    TRIPWIRE results record gaps that are still open: the batch worker in the
+    installed case (batch.py, frozen under AUTO-05), the --in-process batch (cli.py)
+    and the documented single-file command. FIX-MECHANISM results show, on every
+    version, that the planned fixes (-Y; open_mainfile(use_scripts=False)) stop
+    both payloads. The owner decides when the fix lands; until then, these
+    tripwires must flip when it does."""
+    import json
+    import shutil
+    import subprocess
+    import tempfile as _tf
+    from failsafe import batch, scene_eval as se
+    out = []
+
+    def add(label, ok, got, want):
+        out.append(("SEC-01 " + label, bool(ok), got, want))
+
+    binary = bpy.app.binary_path
+    tmpd = _tf.mkdtemp(prefix="fs_sec01_")
+    try:
+        cfg = os.path.join(tmpd, "cfg_autorun_on")
+        os.makedirs(cfg)
+        env_base = dict(os.environ, BLENDER_USER_CONFIG=cfg)
+        env_base.pop("FS_MK", None)
+        subprocess.run([binary, "-b", "--python-expr",
+                        "import bpy; p=bpy.context.preferences; "
+                        "p.filepaths.use_scripts_auto_execute=True; p.is_dirty=True; "
+                        "bpy.ops.wm.save_userpref()"],
+                       env=env_base, capture_output=True, timeout=300)
+        chk = subprocess.run([binary, "-b", "--python-expr",
+                              "import bpy; print('@@AR@@%s' % bpy.context.preferences"
+                              ".filepaths.use_scripts_auto_execute)"],
+                             env=env_base, capture_output=True, timeout=300)
+        add("setup: the isolated user preferences have auto-run ON",
+            b"@@AR@@True" in chk.stdout,
+            [l for l in chk.stdout.decode("utf-8", "replace").splitlines()
+             if l.startswith("@@AR@@")], "@@AR@@True")
+
+        # The armed file: a registered text block and a Python driver, each writing
+        # <FS_MK>.text / <FS_MK>.drv when (and only when) they run.
+        fixtures.reset()
+        sc = bpy.context.scene
+        me = bpy.data.meshes.new("Sec01_m")
+        ob = bpy.data.objects.new("Sec01", me)
+        sc.collection.objects.link(ob)
+        t = bpy.data.texts.new("sec01_payload.py")
+        t.write("import os, pathlib\n_m = os.environ.get('FS_MK')\n"
+                "if _m:\n    pathlib.Path(_m + '.text').touch()\n")
+        t.use_module = True
+        d = ob.driver_add("location", 0).driver
+        d.type = "SCRIPTED"
+        d.expression = ("(__import__('os').environ.get('FS_MK') and __import__('pathlib')"
+                        ".Path(__import__('os').environ['FS_MK'] + '.drv').touch()) or 0.0")
+        folder = os.path.join(tmpd, "scan")
+        os.makedirs(folder)
+        armed = os.path.join(folder, "armed.blend")
+        bpy.ops.wm.save_as_mainfile(filepath=armed, copy=True)
+
+        n = [0]
+
+        def launch(args):
+            n[0] += 1
+            mk = os.path.join(tmpd, "mk%d" % n[0])
+            env = dict(env_base, FS_MK=mk)
+            subprocess.run([binary] + list(args), env=env, capture_output=True,
+                           timeout=600)
+            return {"text": os.path.exists(mk + ".text"),
+                    "driver": os.path.exists(mk + ".drv")}
+
+        none = {"text": False, "driver": False}
+        both = {"text": True, "driver": True}
+        cli_expr = ("import sys; sys.path.insert(0, %r); import failsafe.cli as c; "
+                    "c.main()" % ROOT)
+
+        got = launch(["-b", "-y", armed, "--python-expr", "pass"])
+        add("control: with -y the text block AND the driver run (the payload is live)",
+            got == both, got, both)
+
+        argv_inst = batch.build_child_argv(binary, armed)
+        got = launch(argv_inst[1:])
+        add("TRIPWIRE open: the installed-case batch worker (batch.build_child_argv) "
+            "runs the file's scripts when auto-run is ON", got == both, got, both)
+
+        argv_src = batch.build_child_argv(binary, armed, source_root=ROOT)
+        got = launch(argv_src[1:])
+        add("the source-tree batch worker (--factory-startup) runs nothing",
+            got == none, got, none)
+
+        got = launch(["-b", "--python-expr", cli_expr, "--", "--batch", folder,
+                      "--in-process"])
+        add("TRIPWIRE open: the --in-process batch (cli.py open_mainfile) runs the "
+            "file's scripts when auto-run is ON", got == both, got, both)
+
+        got = launch(["-b", armed, "--python-expr", cli_expr])
+        add("TRIPWIRE open: the documented single-file command (blender -b f.blend "
+            "--python-expr ...cli.main()) runs the file's scripts when auto-run is ON",
+            got == both, got, both)
+
+        got = launch(["-b", "-Y", armed, "--python-expr", "pass"])
+        add("FIX-MECHANISM: -Y before the file stops both", got == none, got, none)
+
+        got = launch(["-b", "-Y", "--python-expr", cli_expr, "--", "--batch", folder,
+                      "--in-process"])
+        add("FIX-MECHANISM: an in-process batch started with -Y runs nothing",
+            got == none, got, none)
+
+        got = launch(["-b", "--python-expr",
+                      "import bpy; bpy.ops.wm.open_mainfile(filepath=%r, load_ui=False, "
+                      "use_scripts=False); bpy.context.scene.frame_set(3)" % armed])
+        add("FIX-MECHANISM: open_mainfile(use_scripts=False) runs nothing, even with "
+            "auto-run ON", got == none, got, none)
+
+        # GUARD-01 child, through the REAL scene_eval.evaluate argv; only the
+        # environment is changed (auto-run ON preferences + marker path).
+        sb = bpy.data.scenes.new("Sec01Sim")
+        sb.collection.objects.link(ob)
+        mk = os.path.join(tmpd, "mk_guard01")
+        seen = []
+
+        def runner(argv, timeout):
+            seen.append(list(argv))
+            p_ = subprocess.run(argv, env=dict(env_base, FS_MK=mk), capture_output=True,
+                                timeout=timeout)
+            return p_.stdout.decode("utf-8", errors="replace"), p_.returncode
+        r = se.evaluate({"Sec01Sim": [ob]}, runner=runner)
+        got = {"text": os.path.exists(mk + ".text"), "driver": os.path.exists(mk + ".drv")}
+        add("the GUARD-01 isolated child (real evaluate argv) runs neither the text "
+            "block nor the driver, with auto-run ON", got == none and len(seen) >= 1,
+            got, none)
+        add("the GUARD-01 child did run and answered (the result above is not vacuous)",
+            r.error is None and "--factory-startup" in (seen[0] if seen else []),
+            (r.error, [a for a in (seen[0] if seen else []) if a.startswith("--f")]),
+            "no error, --factory-startup")
+    finally:
+        fixtures.reset()
+        shutil.rmtree(tmpd, ignore_errors=True)
+    return out
+
+
 def render_device_tests():
     """RPF-16 (device part): Cycles set to GPU on a machine whose Cycles preferences
     enable no GPU device renders on the CPU with no message. The rule follows
@@ -10383,6 +10528,7 @@ EXPECTED_GROUP_COUNTS = {
     "phys04d_tests": 10,
     "phys04c_tests": 4,
     "followup_tripwire_tests": 4,
+    "sec01_audit_tests": 11,
     "render_readiness_tests": 26,
     "render_basics_tests": 23,
     "output_physics_render_tests": 19,
@@ -10515,6 +10661,7 @@ def main():
         ("phys04d_tests", phys04d_tests),
         ("phys04c_tests", phys04c_tests),
         ("followup_tripwire_tests", followup_tripwire_tests),
+        ("sec01_audit_tests", sec01_audit_tests),
         ("render_readiness_tests", render_readiness_tests),
         ("render_basics_tests", render_basics_tests),
         ("output_physics_render_tests", output_physics_render_tests),
