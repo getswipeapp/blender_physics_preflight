@@ -228,3 +228,5 @@ empty tree, or compositing off. Recorded under RPF-16 (PARTIAL).
 **Mutation checks:**
 - Making CLIP behave like EXTEND, or dropping ping-pong's reflection, fails the ground-truth case.
 - Swapping C's `%` for Python's `%` is equivalent after Blender's own `< 0` fix-up, so it changes nothing.
+
+**Windows path bug found here (RPF-12-W):** `os.path.split` reads a Blender-relative `//dir\\file` as a UNC drive on Windows. That affected image sequences in `ebb820a` too: they had a false PASS for a missing frame stored one folder below the .blend. Paths are now split at the last `/` or `\\` on every OS, matching `BLI_path_basename`. The regression runs `ntpath` rules on every OS.

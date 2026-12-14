@@ -9865,6 +9865,26 @@ def rpf12b_volume_tests():
         add("ping-pong over a 1-frame sequence is refused (Blender divides by zero)",
             _raises(lambda: cr.volume_sequence_frame(3, 1, 1, 0, "PING_PONG")),
             "raises", "ValueError")
+        import ntpath
+        import unittest.mock as _um
+
+        def _win_paths():
+            # Windows path rules on every OS, so the case discriminates everywhere.
+            with _um.patch.object(cr.os, "path", ntpath):
+                return (cr.volume_path_has_frame("//cseq\\smoke_0001.vdb"),
+                        cr.sequence_frame_path("//cseq\\smoke_0001.vdb", 4),
+                        cr.sequence_frame_path("//seq\\img_0001.png", 12))
+        wp = _win_paths()
+        add("Windows-safe: a Blender-relative path one folder deep (//dir\\file, which "
+            "os.path reads as a UNC drive on Windows) keeps its frame, for volumes and "
+            "image sequences alike",
+            wp == (True, "//cseq\\smoke_0004.vdb", "//seq\\img_0012.png")
+            and cr.volume_path_has_frame("//cseq\\smoke_0001.vdb")
+            and cr.sequence_frame_path("//cseq\\smoke_0001.vdb", 4) == "//cseq\\smoke_0004.vdb"
+            and cr.sequence_frame_path("//seq\\img_0001.png", 12) == "//seq\\img_0012.png"
+            and cr.sequence_frame_path("//img_0001.png", -3) == "//img_-0003.png"
+            and cr.sequence_frame_path("/a/b/img_01.png", 7) == "/a/b/img_07.png",
+            wp, "(True, //cseq\\smoke_0004.vdb, //seq\\img_0012.png)")
         add("a path without a trailing frame number is not a sequence (Blender's rule)",
             cr.volume_path_has_frame("/a/smoke_0003.vdb")
             and not cr.volume_path_has_frame("/a/smoke.vdb")
@@ -10801,7 +10821,7 @@ EXPECTED_GROUP_COUNTS = {
     "phys04c_tests": 4,
     "followup_tripwire_tests": 4,
     "sec01_audit_tests": 11,
-    "rpf12b_volume_tests": 16,
+    "rpf12b_volume_tests": 17,
     "render_readiness_tests": 26,
     "render_basics_tests": 23,
     "output_physics_render_tests": 19,

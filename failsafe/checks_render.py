@@ -85,11 +85,20 @@ def image_user_frame(cfra, frames, sfra, offset, cyclic):
     return fr + offset
 
 
+def _split_name(path):
+    """(folder part, file name) split at the last ``/`` or ``\\`` on EVERY OS, as
+    Blender's ``BLI_path_basename`` does. ``os.path.split`` is wrong here: on
+    Windows it reads a Blender-relative ``//folder\\file`` as a UNC drive and
+    returns an empty file name."""
+    i = max(path.rfind("/"), path.rfind("\\"))
+    return path[:i + 1], path[i + 1:]
+
+
 def sequence_frame_path(path, frame):
     """``path`` with its frame number (the LAST run of digits in the file name)
     replaced by ``frame``, zero-padded to the same width (Blender's sequence
     naming)."""
-    d, name = os.path.split(path)
+    d, name = _split_name(path)
     stem, ext = os.path.splitext(name)
     i = len(stem)
     while i > 0 and stem[i - 1].isdigit():
@@ -99,7 +108,7 @@ def sequence_frame_path(path, frame):
         return path
     width = len(digits)
     num = ("-%0*d" % (width, -frame)) if frame < 0 else ("%0*d" % (width, frame))
-    return os.path.join(d, stem[:i] + num + ext)
+    return d + stem[:i] + num + ext
 
 
 _INT_MAX = 2147483647
@@ -153,7 +162,7 @@ def volume_sequence_frame(cfra, duration, start, offset, mode):
 def volume_path_has_frame(path):
     """Blender's ``BLI_path_frame_get``: a frame number is the run of digits that
     ends the file name right before its extension, within the int range."""
-    stem = os.path.splitext(os.path.basename(path or ""))[0]
+    stem = os.path.splitext(_split_name(path or "")[1])[0]
     i = len(stem)
     while i > 0 and stem[i - 1].isdigit():
         i -= 1
