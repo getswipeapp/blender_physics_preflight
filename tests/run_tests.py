@@ -11815,6 +11815,99 @@ def profiles_tests():
     return out
 
 
+def _tree_snapshot(p):
+    """{relative path: (size, sha256, mtime_ns)} for every file under ``p``."""
+    import hashlib
+    o = {}
+    for r_, _ds, fs in os.walk(p):
+        for f in fs:
+            fp = os.path.join(r_, f)
+            with open(fp, "rb") as fh:
+                h = hashlib.sha256(fh.read()).hexdigest()
+            st = os.stat(fp)
+            o[os.path.relpath(fp, p).replace(os.sep, "/")] = (st.st_size, h,
+                                                              st.st_mtime_ns)
+    return o
+
+
+def _tree_diff(a, b):
+    """{file: added | removed | content | mtime}"""
+    d = {}
+    for k in sorted(set(a) | set(b)):
+        if k not in a:
+            d[k] = "added"
+        elif k not in b:
+            d[k] = "removed"
+        elif a[k][1] != b[k][1]:
+            d[k] = "content"
+        elif a[k][2] != b[k][2]:
+            d[k] = "mtime"
+    return d
+
+
+AUDIT_OPS = ("none", "write_snapshot", "libraries_write", "run_all", "cli_json",
+             "render_check", "frame_set", "test_render")
+CRASH_VARIANTS = ("open_scene", "new_scene", "new_scene_layer", "new_scene_synced")
+
+
+def project_write_audit(ops=AUDIT_OPS):
+    """Run the project-write audit (tests/audit_child.py): every experiment on a
+    fresh copy of the project, in its own child Blender. Returns a dict."""
+    import json
+    import shutil
+    import subprocess
+    import tempfile as _tf
+    helper = os.path.join(HERE, "audit_child.py")
+    d = _tf.mkdtemp(prefix="fs_audit_")
+    base = os.path.join(d, "base")
+    os.makedirs(base)
+    out = {"version": list(bpy.app.version[:3]), "platform": sys.platform}
+
+    def child(*a):
+        p_ = subprocess.run([bpy.app.binary_path, "-b", "--factory-startup", "-P",
+                             helper, "--"] + list(a), capture_output=True,
+                            timeout=900)
+        return p_.returncode, (p_.stderr or p_.stdout or b"").decode(
+            "utf-8", "replace").strip().splitlines()[-4:]
+    try:
+        rc, tail = child("build", base)
+        out["built"] = sorted(os.listdir(base))
+        out["build_tail"] = tail
+        for op in ops:
+            pd = os.path.join(d, "p_" + op)
+            shutil.copytree(base, pd)
+            j = os.path.join(d, op + ".json")
+            rc, tail = child("exp", pd, op, j)
+            try:
+                r = json.load(open(j, encoding="utf-8"))
+            except Exception:
+                r = {"error": tail}
+            r["returncode"] = rc
+            out[op] = r
+        # the batch scan (default: one isolated child per file)
+        pd = os.path.join(d, "p_batch")
+        shutil.copytree(base, pd)
+        a = _tree_snapshot(pd)
+        expr = ("import sys; sys.path.insert(0, %r); import failsafe.cli as c; "
+                "c.main()" % ROOT)
+        p_ = subprocess.run([bpy.app.binary_path, "-b", "--factory-startup",
+                             "--python-expr", expr, "--", "--batch", pd, "--json"],
+                            capture_output=True, timeout=900)
+        out["batch"] = {"returncode": p_.returncode,
+                        "op_diff": _tree_diff(a, _tree_snapshot(pd))}
+        for variant in CRASH_VARIANTS:
+            j = os.path.join(d, "crash_%s.json" % variant)
+            rc, tail = child("crash", d, variant, j)
+            try:
+                st = json.load(open(j, encoding="utf-8")).get("stage")
+            except Exception:
+                st = None
+            out["crash_" + variant] = {"returncode": rc, "stage": st, "tail": tail}
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+    return out
+
+
 def output_physics_render_tests():
     """#37 output safety (RPF-09) and #38 physics vs render (PHYS-05), each rule that
     depends on Blender behaviour proved with a REAL render on every CI version."""
