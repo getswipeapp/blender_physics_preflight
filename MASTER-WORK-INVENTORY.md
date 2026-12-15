@@ -5,7 +5,7 @@
 >
 > **Rev 28 (2026-12-14): #39 made per kind of node; #40 gaps tracked by ID; CI executions tracked apart from passes.** No score change.
 > - **#39 table checked for overgeneralisation.** The rev 26 table came from one stand-in node per context, so six more node shapes were rendered with and without their add-on. Every add-on **group** shape agrees with the table: shader closure, pass-through, constant compositor, GN set-material and GN move. A **plain Python node** (not a group) does not: Cycles ignores it even with the add-on, so the old table would have given a **false FAIL**. EEVEE 5.2 renders its value, so there it changes. A compositor holding one crashes Blender 5.2 even with the add-on.
-> - #39 now tells the kinds apart after reload. The group node's inner group is still held by the tree's owner (`bpy.data.user_map`), and the table is looked up per kind. A plain node is measured on 5.2 only; elsewhere it is Couldn't verify, and CI records the renders as observations until the table is filled.
+> - #39 now tells the kinds apart after reload. The group node's inner group is still held by the tree's owner (`bpy.data.user_map`), and the table is looked up per kind. The plain-node rows were measured on 5.2.3 locally and on 4.2, 4.5 and 5.0 by CI run `49446048829`. They are now asserted on every CI version. A compositor holding a plain node is never judged.
 > - `rpf07_addon_tests` 24 → 37. Mutation: with plain detection off, 1 case fails.
 > - **#40 gaps, now each with its own ID (§ RPF rows):**
 >   - **RPF-08a**, world and light node trees. A real render shows a world with nothing connected renders black; #40 is silent, and tripwires pin that.
@@ -19,7 +19,8 @@
 > | Commit | Passed | Failed | Not executed (no runner) | Note |
 > |---|---|---|---|---|
 > | `64ceee2` (#39 + #40) | 12/12 after re-runs | 0 | 0 left: macOS 5.2.3 got no runner twice; it passed on the third attempt of run `49401723364` | builder-reported |
-> | `37226c2` (docs only) | 7/8 macOS + Linux | 0 | macOS 5.2.3 (run `49407740677`) | Windows not run for a docs-only commit |
+> | `0d29635` (#39 per kind) | Windows 4/4 (`49446051880`, 1408 each); Linux 4/4; macOS 4.2.9, 5.0.1, 5.2.3 (`49446048829`) | 0 | macOS 4.5.9 (no runner; re-run requested) | plain-node rows recorded as observations |
+| `37226c2` (docs only) | 7/8 macOS + Linux | 0 | macOS 5.2.3 (run `49407740677`) | Windows not run for a docs-only commit |
 >
 > **Consolidated candidate carry list.** The eventual consolidated candidate must contain all of these. None is merged; no merge is authorized.
 > - **SEC-01**: frozen `6af944c` on `rpf-sec01-fix`, pending independent review.

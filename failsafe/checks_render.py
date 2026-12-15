@@ -1177,10 +1177,11 @@ def c38_physics_vs_render(ctx, mk):
 #   5.0       unchanged         unchanged        changes      unchanged
 #   5.2       changes           changes          changes      unchanged
 #
-# "plain": a Python node that isn't a group. Cycles never evaluates one, but EEVEE
-# 5.2 renders its output value (so losing the add-on changes the EEVEE render), and a
-# compositor that holds one crashes Blender 5.2 even WITH the add-on. Measured on 5.2
-# only so far; every other version is Couldn't verify until CI measures it.
+# "plain": a Python node that isn't a group. Cycles never evaluates one. EEVEE
+# renders its output value; on 4.2-5.0 it keeps that value when the add-on is
+# missing, on 5.2 it loses it (so the EEVEE render changes). Geometry Nodes makes
+# nothing from one either way. A compositor that holds one crashes Blender 5.2 even
+# WITH the add-on, so it is never judged (None). Measured on CI (Linux, macOS).
 #
 # A reloaded undefined node doesn't expose its group, but the group survives in the
 # file, held by the tree the node is in (bpy.data.user_map). So: a tree that holds an
@@ -1198,6 +1199,9 @@ _UNDEF_EFFECT = {
         (5, 2): {"cycles": True, "eevee": True, "compositor": True, "geometry": False},
     },
     "plain": {
+        (4, 2): {"cycles": False, "eevee": False, "compositor": None, "geometry": False},
+        (4, 5): {"cycles": False, "eevee": False, "compositor": None, "geometry": False},
+        (5, 0): {"cycles": False, "eevee": False, "compositor": None, "geometry": False},
         (5, 2): {"cycles": False, "eevee": True, "compositor": None, "geometry": False},
     },
 }

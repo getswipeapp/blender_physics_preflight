@@ -300,7 +300,12 @@ So the rev 26 table was right for add-on **group** nodes, but it would have give
 - at least as many as undefined nodes → "group";
 - otherwise → either, and the table's answer stands only if both kinds agree; else Couldn't verify.
 
-**Table now:** `_UNDEF_EFFECT["group"]` is the rev 26 table; `_UNDEF_EFFECT["plain"]` has only 5.2 (Cycles unchanged, EEVEE changes, geometry unchanged, compositor None). On 4.2, 4.5 and 5.0 a plain node is **Couldn't verify** until CI measures it; `rpf07_addon_tests` records those renders as observations, not assertions.
+**Table now:** `_UNDEF_EFFECT["group"]` is the rev 26 table. `_UNDEF_EFFECT["plain"]` was first measured on 5.2.3 locally. CI run `49446048829` (`0d29635`, Linux 4.2.9 / 4.5.9 / 5.0.1, macOS 4.2.9 / 5.0.1) recorded the other versions as observations, and they are now asserted rows:
+
+| Version | Cycles | EEVEE | Compositor | Geometry Nodes |
+|---|---|---|---|---|
+| 4.2, 4.5, 5.0 | unchanged | unchanged (the red value stays without the add-on) | not judged | unchanged (nothing either way) |
+| 5.2 | unchanged | **changes** | not judged (crashes even with the add-on) | unchanged |
 
 **Evidence:** `rpf07_addon_tests` 24 → 37 (closure, pass-through, GN set-material, plain Cycles, plain EEVEE, plain GN, plus an ambiguity unit). **Mutation:** with plain detection off, the plain Cycles case fails.
 
