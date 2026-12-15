@@ -19,7 +19,8 @@
 > | Commit | Passed | Failed | Not executed (no runner) | Note |
 > |---|---|---|---|---|
 > | `64ceee2` (#39 + #40) | 12/12 after re-runs | 0 | 0 left: macOS 5.2.3 got no runner twice; it passed on the third attempt of run `49401723364` | builder-reported |
-> | `0d29635` (#39 per kind) | Windows 4/4 (`49446051880`, 1408 each); Linux 4/4; macOS 4.2.9, 5.0.1, 5.2.3 (`49446048829`) | 0 | macOS 4.5.9 (no runner; re-run requested) | plain-node rows recorded as observations |
+> | `cb573da` (plain-node rows asserted) | **12/12**: Windows 4/4 (`49448746288`), Linux 4/4 and macOS 4/4 (`49448743166`), all at 1408/1408 | 0 | 0 | first attempt; builder-reported |
+| `0d29635` (#39 per kind) | Windows 4/4 (`49446051880`, 1408 each); Linux 4/4; macOS 4.2.9, 5.0.1, 5.2.3 (`49446048829`) | 0 | 0 left: macOS 4.5.9 got no runner, passed on re-run | plain-node rows recorded as observations |
 | `37226c2` (docs only) | 7/8 macOS + Linux | 0 | macOS 5.2.3 (run `49407740677`) | Windows not run for a docs-only commit |
 >
 > **Consolidated candidate carry list.** The eventual consolidated candidate must contain all of these. None is merged; no merge is authorized.
