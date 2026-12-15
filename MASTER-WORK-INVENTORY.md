@@ -33,6 +33,7 @@
 > | Commit | Passed | Failed | Not executed (no runner) | Note |
 > |---|---|---|---|---|
 > | `64ceee2` (#39 + #40) | 12/12 after re-runs | 0 | 0 left: macOS 5.2.3 got no runner twice; it passed on the third attempt of run `49401723364` | builder-reported |
+> | `7b09460` (rev 29, muted-output fix) | **11/12** at 1469/1469: Windows 4/4 (`49563131542`), Linux 4/4, macOS 4.5.9, 5.0.1, 5.2.3 (`49563125690`) | 0 | **macOS 4.2.9**: no runner in 2 attempts; 4.2.9 passed on Linux and Windows | builder-reported |
 > | `d021d3f` (rev 29) | Linux 5.0.1, 5.2.3; Windows 5.0.1, 5.2.3 | **4.2.9 and 4.5.9 on Linux and Windows**, plus macOS 4.5.9: 1468/1469, the one muted-output case (false PASS, fixed next) | macOS 4.2.9, 5.0.1, 5.2.3 cancelled with no runner (run `49556718086`) | Windows `49556739510`; builder-reported |
 > | `cb573da` (plain-node rows asserted) | **12/12**: Windows 4/4 (`49448746288`), Linux 4/4 and macOS 4/4 (`49448743166`), all at 1408/1408 | 0 | 0 | first attempt; builder-reported |
 | `0d29635` (#39 per kind) | Windows 4/4 (`49446051880`, 1408 each); Linux 4/4; macOS 4.2.9, 5.0.1, 5.2.3 (`49446048829`) | 0 | 0 left: macOS 4.5.9 got no runner, passed on re-run | plain-node rows recorded as observations |
