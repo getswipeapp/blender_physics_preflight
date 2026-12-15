@@ -12,7 +12,8 @@ work, never what the checks measure:
 
 Nothing else is ever lowered: no profile turns a FAIL or WARNING into a PASS, and a
 FAIL only changes in a workflow the check is not part of. The default profile
-changes nothing.
+changes nothing. At render time (F12) only escalations apply: nothing is lowered,
+whatever the profile (see apply).
 """
 from .engine import Status, Result, GROUP_RENDER, SEVERITY
 
@@ -103,17 +104,22 @@ def _copy(r, status, message):
     return n
 
 
-def apply(results, name):
+def apply(results, name, at_render=False):
     """Results re-gated for the profile ``name``: a new list (the input is left as
-    it is). The default profile returns the results unchanged."""
+    it is). The default profile returns the results unchanged.
+
+    ``at_render``: the render-time check (F12 / a render job). A render IS happening
+    on this machine, so the "not part of this workflow" and "this machine only"
+    rules don't hold: only escalations apply, and no finding is ever lowered (a game
+    or 3D-print profile must not hide a render blocker when you press F12)."""
     key, prof = get(name)
     if key == "default":
         return list(results)
     label = prof["label"]
     esc = prof.get("escalate", {})
-    local = prof.get("local", {})
-    notp = dict(prof.get("not_part", {}))
-    groups = prof.get("not_part_groups", {})
+    local = {} if at_render else prof.get("local", {})
+    notp = {} if at_render else dict(prof.get("not_part", {}))
+    groups = {} if at_render else prof.get("not_part_groups", {})
     for r in results:
         if r.group in groups and r.check_id not in notp:
             notp[r.check_id] = groups[r.group]

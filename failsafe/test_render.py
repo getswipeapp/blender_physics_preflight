@@ -18,9 +18,10 @@ It is opt-in only: no scan, check or render handler ever starts it. Isolation:
     render doesn't run at all;
   * the child is crash-isolated and killed after ``timeout`` seconds.
 
-What it can't isolate: Python that the file itself runs (registered scripts,
-drivers, handlers) and add-ons that write files of their own. Those run only if
-Blender's own auto-run setting allows them, exactly as in a normal render.
+The file's own Python never runs (SEC-01): the child is started with -Y, whatever
+the user's auto-run preference. A frame that depends on a Python driver or a
+registered script may therefore differ from a real render; the result says when
+Blender blocked any. Add-ons the user has installed still load, as in any render.
 """
 import json
 import os
@@ -107,6 +108,7 @@ try:
     bpy.ops.render.render(write_still=True)
     res["seconds"] = round(time.perf_counter() - t0, 3)
     res["stage"] = "rendered"
+    res["scripts_blocked"] = bool(getattr(bpy.app, "autoexec_fail", False))
     written = []
     for root, _dirs, files in os.walk(out_dir):
         for f in files:
@@ -136,7 +138,7 @@ def _point_caches(objects):
 
 
 def start_test_render(frame=None, timeout=900, binary=None, extra_args=(), keep=False,
-                      _test_hook=""):
+                      _test_hook="", _allow_scripts=False):
     """Start rendering one frame of the CURRENT session in a separate Blender.
     Returns a TestRenderJob, or a result dict when it doesn't start ("not run").
 
@@ -204,7 +206,12 @@ def start_test_render(frame=None, timeout=900, binary=None, extra_args=(), keep=
                 "FS_TR_FRAME": str(int(frame if frame is not None
                                        else bpy.context.scene.frame_current)),
                 "FS_TR_TEST_HOOK": _test_hook})
-    cmd = [binary, "-b"] + list(extra_args) + [copy_path, "-P", script]
+    # SEC-01: a file's own Python never runs. -Y (disable auto-run) comes right
+    # before the file, after anything else, so nothing can re-enable it. The -P
+    # script below is Failsafe's own and still runs. ``_allow_scripts`` exists only
+    # for the regression's positive control.
+    guard = [] if _allow_scripts else ["-Y"]
+    cmd = [binary, "-b"] + list(extra_args) + guard + [copy_path, "-P", script]
     return TestRenderJob(cmd, env, work, result, timeout, keep, copied)
 
 
@@ -282,8 +289,12 @@ class TestRenderJob:
             out["message"] = "The test render was cancelled."
         elif res.get("stage") == "rendered" and res.get("ok"):
             out["status"] = "passed"
-            out["message"] = "Frame %s rendered in %.1f s." % (
-                res.get("frame"), res.get("seconds") or 0)
+            out["scripts_blocked"] = bool(res.get("scripts_blocked"))
+            out["message"] = "Frame %s rendered in %.1f s.%s" % (
+                res.get("frame"), res.get("seconds") or 0,
+                " The file's own Python (scripts, Python drivers) was not run, so "
+                "a frame that depends on it may differ." if res.get("scripts_blocked")
+                else "")
         elif res.get("stage") in (None, "opened", "rendering") and \
                 not res.get("error"):
             out["status"] = "crashed"
@@ -301,9 +312,10 @@ class TestRenderJob:
 
 
 def run_test_render(frame=None, timeout=900, binary=None, extra_args=(), keep=False,
-                    _test_hook=""):
+                    _test_hook="", _allow_scripts=False):
     """Start a test render and wait for it; see start_test_render."""
-    job = start_test_render(frame, timeout, binary, extra_args, keep, _test_hook)
+    job = start_test_render(frame, timeout, binary, extra_args, keep, _test_hook,
+                            _allow_scripts)
     return job if isinstance(job, dict) else job.wait()
 
 

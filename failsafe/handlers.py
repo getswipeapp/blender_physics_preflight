@@ -130,7 +130,7 @@ def run_render_check(scene, depsgraph=None, include_warnings=True, profile=None)
             profile = "default"
     from . import profiles
     try:
-        results = profiles.apply(results, profile)
+        results = profiles.apply(results, profile, at_render=True)
     except ValueError:
         pass                      # an unknown name: judge as the default profile
     counts = engine.summary_counts(results)
