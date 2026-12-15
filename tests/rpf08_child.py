@@ -3,6 +3,8 @@
 
     blender -b --factory-startup -P tests/rpf08_child.py -- <CYCLES|EEVEE> <out.json>
     blender -b --factory-startup -P tests/rpf08_child.py -- ocio <build|reopen> <dir> <out.json>
+    blender -b --factory-startup -P tests/rpf08_child.py -- mutedfix <dir> <out.json>
+    blender -b --factory-startup -P tests/rpf08_child.py -- mutedcheck <file.blend> <CYCLES|EEVEE> <out.json>
 
 Builds each scenario in memory, renders a 16x16 frame with the given engine and
 records the centre pixel, Failsafe's prediction (which output node the engine uses,
@@ -318,7 +320,60 @@ def ocio(mode, d):
         json.dump(rec, fh)
 
 
+# Muted outputs: Blender 4.2/4.5 keep mute on an output node, 5.x can't set it.
+# ``mutedfix`` saves these files with the running Blender (run on 4.x to make the
+# committed fixtures in tests/fixtures/rpf08_muted/); ``mutedcheck`` reopens one.
+MUTED_FIXTURES = {
+    "muted_cycles": [("CYCLES", "red", True, True), ("ALL", "green", False, False)],
+    "muted_eevee": [("EEVEE", "red", True, True), ("ALL", "green", False, False)],
+    "muted_all_only": [("ALL", "red", True, True)],
+}
+
+
+def mutedfix(d):
+    rec = {"version": list(bpy.app.version[:3])}
+    for name, outs in MUTED_FIXTURES.items():
+        sc, w = scene((0.0, 0.0, 0.3))
+        m = material(outs)
+        plane(sc, m)
+        rec[name] = [n.mute for n in m.node_tree.nodes if n.type == "OUTPUT_MATERIAL"]
+        bpy.ops.wm.save_as_mainfile(filepath=os.path.join(d, name + ".blend"),
+                                    compress=True)
+    with open(OUT, "w", encoding="utf-8") as fh:
+        json.dump(rec, fh)
+
+
+def mutedcheck(blend, eng):
+    bpy.ops.wm.open_mainfile(filepath=blend, load_ui=False)
+    sc = bpy.context.scene
+    sc.render.engine = "CYCLES" if eng == "CYCLES" else _eevee_id(sc)
+    if eng == "CYCLES":
+        sc.cycles.samples = 4
+        sc.cycles.device = "CPU"
+    m = bpy.data.materials["M"]
+    used = cr.render_output(m.node_tree, sc.render.engine)
+    rec = {"saved_by": list(bpy.data.version),
+           "muted": [n.mute for n in m.node_tree.nodes
+                     if n.type == "OUTPUT_MATERIAL"],
+           "predicted": ("black" if used is None or used.mute
+                         else used["fs_colour"]),
+           "c40": c40()}
+    with open(OUT, "w", encoding="utf-8") as fh:
+        json.dump(rec, fh)
+    try:
+        rec["pixel"] = render()
+    except Exception as exc:
+        rec["render_error"] = str(exc)
+    with open(OUT, "w", encoding="utf-8") as fh:
+        json.dump(rec, fh)
+
+
 if ARGS[0] == "ocio":
     ocio(ARGS[1], ARGS[2])
+elif ARGS[0] == "mutedfix":
+    mutedfix(ARGS[1])
+elif ARGS[0] == "mutedcheck":
+    ENG = ARGS[2]
+    mutedcheck(ARGS[1], ARGS[2])
 else:
     main()
