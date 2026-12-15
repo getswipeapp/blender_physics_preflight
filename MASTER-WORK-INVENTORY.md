@@ -3,6 +3,32 @@
 > **DRAFT for independent review. Nothing here authorizes a merge, publication, or
 > spend.** Planning/reconciliation document, not a release.
 >
+> **Rev 28 (2026-12-14): #39 made per kind of node; #40 gaps tracked by ID; CI executions tracked apart from passes.** No score change.
+> - **#39 table checked for overgeneralisation.** The rev 26 table came from one stand-in node per context, so six more node shapes were rendered with and without their add-on. Every add-on **group** shape agrees with the table: shader closure, pass-through, constant compositor, GN set-material and GN move. A **plain Python node** (not a group) does not: Cycles ignores it even with the add-on, so the old table would have given a **false FAIL**. EEVEE 5.2 renders its value, so there it changes. A compositor holding one crashes Blender 5.2 even with the add-on.
+> - #39 now tells the kinds apart after reload. The group node's inner group is still held by the tree's owner (`bpy.data.user_map`), and the table is looked up per kind. A plain node is measured on 5.2 only; elsewhere it is Couldn't verify, and CI records the renders as observations until the table is filled.
+> - `rpf07_addon_tests` 24 → 37. Mutation: with plain detection off, 1 case fails.
+> - **#40 gaps, now each with its own ID (§ RPF rows):**
+>   - **RPF-08a**, world and light node trees. A real render shows a world with nothing connected renders black; #40 is silent, and tripwires pin that.
+>   - **RPF-08b**, OCIO cases. Rev 27's "can't be built in a test" was too strong: a file can be saved under a custom `OCIO` config.
+>   - **RPF-08c**, Material Output target per engine.
+>   - `rpf08_material_tests` 18 → 21. RPF-08 stays DONE for materials. **Reviewer note:** if OCIO is judged inside RPF-08's "colorspace" scope, RPF-08 is PARTIAL (−0.40, total 61.52%).
+> - Suite 1392 → 1408.
+>
+> **CI executions vs results (rev 28 rule).** A job that never ran is "not executed", never folded into a pass count:
+>
+> | Commit | Passed | Failed | Not executed (no runner) | Note |
+> |---|---|---|---|---|
+> | `64ceee2` (#39 + #40) | 12/12 after re-runs | 0 | 0 left: macOS 5.2.3 got no runner twice; it passed on the third attempt of run `49401723364` | builder-reported |
+> | `37226c2` (docs only) | 7/8 macOS + Linux | 0 | macOS 5.2.3 (run `49407740677`) | Windows not run for a docs-only commit |
+>
+> **Consolidated candidate carry list.** The eventual consolidated candidate must contain all of these. None is merged; no merge is authorized.
+> - **SEC-01**: frozen `6af944c` on `rpf-sec01-fix`, pending independent review.
+> - **RPF-12-W**: `8270474` on this branch. It fixes a Windows false PASS in frozen `ebb820a`, which `6af944c` doesn't contain.
+> - **AUTO-05**: frozen `0493082`.
+> - **Foundations and expanded**: `ddfc1d7` and `ebb820a`.
+> - **Development since `ebb820a`**: this branch.
+> - **GUARD-01 permanence**: still Keith's decision.
+>
 > **Rev 27 (2026-12-14): RPF-08 DONE (#40, material health).** Each rule was checked against real Cycles renders, and `rpf08_material_tests` (18) re-proves them on every CI version:
 > - A material whose Material Output has nothing connected, or that has no output at all, renders **black**: **FAIL**.
 > - An invalid (red) link is ignored by the render: **WARNING**.
@@ -12,7 +38,7 @@
 >
 > `REGISTERED_CHECKS` 39 → 40, acceptance literals 40: a certification-layer change for the next frozen candidate. Suite 1374 → 1392. Render preflight 77.5 → 82.5% (+0.80). **Total 61.92%.**
 >
-> **CI on `64ceee2` (#39 + #40):** 11/12. Windows 4/4 at 1392 with acceptance 144; Linux 4/4; macOS 4.2.9, 4.5.9 and 5.0.1 (runs `49401728704`, `49401723364`). macOS 5.2.3 got no GitHub runner in two attempts and is re-run again; the builder's local macOS 5.2.3 run passed 1392/1392.
+> **CI on `64ceee2` (#39 + #40):** 11/12 at rev 27; **12/12 at rev 28** (macOS 5.2.3 passed on re-run, see the rev 28 table). Windows 4/4 at 1392 with acceptance 144; Linux 4/4; macOS 4.2.9, 4.5.9 and 5.0.1 (runs `49401728704`, `49401723364`). macOS 5.2.3 got no GitHub runner in two attempts and is re-run again; the builder's local macOS 5.2.3 run passed 1392/1392.
 >
 > **RPF-07 CI:** the per-version #39 table is confirmed on 4 versions × 3 OS (`c1d0af5` and `201586f`: Windows 4/4 and Linux 4/4 at 1374, macOS confirmed across both runs). The Windows-only test fixes were scenario-side: the Workbench and EEVEE renders crash without a GPU.
 >
@@ -552,8 +578,11 @@ additions are **appended** as RPF-11..18 — no existing ID was reused for new w
 | RPF-04 | Meshes in a render-excluded/hidden collection | **DONE 2026-12-13** (#33, with RPF-19) | P1 | PHYS-04 | Renderable objects in excluded collections flagged | — | 0.5–1 |
 | RPF-05 | Absolute paths on images/libs/sounds/clips (extend #22) | **DONE 2026-12-13** (#34; sim caches stay with #22) | P1 | — | Portability beyond caches | `#22` | 1 |
 | RPF-06 | Unpacked external data warning | **DONE 2026-12-13** (#34 states external vs packed counts) | P1 | — | Packed-vs-unpacked status surfaced | — | 1 |
-| RPF-07 | Add-on dependency detection (nodes from non-built-in add-ons) | **DONE 2026-12-14** (#39. A node from a missing add-on that feeds the render is judged with a per-version table measured by real renders: proven change → FAIL, proven unchanged → WARNING, unmeasured version → Couldn't verify. Not feeding the render → WARNING. `rpf07_addon_tests` 24 re-proves the running version's row on every CI version) | P2 | — | Scene depends on a non-shipped add-on → flagged | — | 2–3 |
-| RPF-08 | Material health (broken links, empty slots, colorspace) | **DONE 2026-12-14** (#40: no connected output = renders black, FAIL; invalid links, faces on empty slots, colour image into data input = WARNING; real Cycles renders, `rpf08_material_tests` 18. Colour-space names missing from the OCIO config are not testable through the API) | P2 | — | Broken/empty material + colorspace mismatches | — | 3–5 |
+| RPF-07 | Add-on dependency detection (nodes from non-built-in add-ons) | **DONE 2026-12-14** (#39. A node from a missing add-on that feeds the render is judged with a per-version table measured by real renders: proven change → FAIL, proven unchanged → WARNING, unmeasured version → Couldn't verify. Not feeding the render → WARNING. rev 28: per kind of node (add-on group vs plain Python node), told apart via `user_map`; `rpf07_addon_tests` 37 re-proves the running version's row on every CI version) | P2 | — | Scene depends on a non-shipped add-on → flagged | — | 2–3 |
+| RPF-08 | Material health (broken links, empty slots, colorspace) | **DONE 2026-12-14** (#40: no connected output = renders black, FAIL; invalid links, faces on empty slots, colour image into data input = WARNING; real Cycles renders, `rpf08_material_tests` 18. Not covered, tracked separately: RPF-08a world/light trees, RPF-08b OCIO, RPF-08c output target per engine) | P2 | — | Broken/empty material + colorspace mismatches | — | 3–5 |
+| RPF-08a | World and light node trees in #40 *(rev 28, split out)* | OUTSTANDING (ground truth: a world with nothing connected to its output renders black; #40 silent, pinned by tripwires) | P2 | RPF-08 | World/light that renders black or not as wired is flagged | `#40` | 1–2 |
+| RPF-08b | OCIO colour-space cases *(rev 28, split out)*: names missing from the active config, custom `OCIO` env, missing display/view | OUTSTANDING (buildable with a custom config; not measured) | P2 | RPF-08 | A file made under another OCIO config is flagged before it renders wrong | `#40` | 1–2 |
+| RPF-08c | Material Output target per engine *(rev 28, split out)* | OUTSTANDING (not ground-truthed) | P3 | RPF-08 | The output each engine uses is proved | `#40` | 0.5 |
 | RPF-09 | Output/format/resolution safety (scope extended by COMP-04: alpha-in-format, video container, render region, res < 100%, Simplify, time limit, Sequencer override) | **DONE 2026-12-13** (#37: region, resolution %, Simplify, time limit, alpha vs format, the Sequencer replacing the render (real-render ground truth), long renders to a movie) | **P1** (was P2) | — | Risky format/resolution/compositor-output combos | — | 2–3 |
 | RPF-10 | Workflow profiles (Animation/Still/Game/ArchViz/3D-Print/Farm) | OUTSTANDING | P2 | RPF-01..09, RPF-11..18 | Named check-set presets gate differently | — | 3–4 |
 | RPF-11 | **Linked library dependencies** (missing/broken linked `.blend` libraries) *(new rev 2)* | **DONE 2026-12-13** (#32) | P1 | — | Every linked library resolvable; broken links flagged | — | 1–2 |

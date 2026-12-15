@@ -10612,7 +10612,9 @@ def render_basics_tests():
 def rpf07_addon_tests():
     """RPF-07, check #39: nodes from an add-on that isn't installed. Whether such a
     node changes the render depends on the Blender version and the engine, so #39
-    uses a measured table (checks_render._UNDEF_EFFECT). Here every row of that table
+    uses a measured table (checks_render._UNDEF_EFFECT), per kind of add-on node
+    ("group" or "plain"), so it isn't generalised from one stand-in node: each
+    context is proved with more than one node shape. Here every row of that table
     for THIS version is re-proved with REAL renders: tests/rpf07_child.py builds each
     scenario with a stand-in add-on, then renders it with the add-on registered and
     without it, one process per scenario, and runs #39 in the add-on-less Blender.
@@ -10640,7 +10642,9 @@ def rpf07_addon_tests():
             return p_.returncode, tail.strip().splitlines()[-3:]
         child("build", d)
         names = ["clean", "shader", "eevee", "nested", "muted", "idle", "hidden",
-                 "gnmat", "gn", "comp"]
+                 "gnmat", "gn", "comp", "closure", "passthru", "gnset", "plain",
+                 "plaineevee", "plaingn"]
+        eevees = ("eevee", "plaineevee")
         built = [n for n in names if os.path.exists(os.path.join(d, n + ".blend"))]
         add("setup: every scenario was built with the stand-in add-on",
             built == names, built, names)
@@ -10654,12 +10658,13 @@ def rpf07_addon_tests():
                 except Exception:
                     diag["%s/%s" % (n, mode)] = (rc, tail)
         win_eevee = sys.platform == "win32" and (
-            any(k.startswith("eevee/") for k in diag)
-            or "pixel" not in w.get("eevee", {}) or "pixel" not in o.get("eevee", {}))
+            any(k.split("/")[0] in eevees for k in diag)
+            or any("pixel" not in w.get(e, {}) or "pixel" not in o.get(e, {})
+                   for e in eevees))
         bad = {k: v for k, v in diag.items()
-               if not (win_eevee and k.startswith("eevee/"))}
+               if not (win_eevee and k.split("/")[0] in eevees)}
         bad.update({k: v.get("render_error") for src in (w, o) for k, v in src.items()
-                    if "pixel" not in v and not (win_eevee and k == "eevee")})
+                    if "pixel" not in v and not (win_eevee and k in eevees)})
         add("every scenario rendered with and without the add-on (EEVEE excepted "
             "only on GPU-less Windows CI)", not bad, bad, {})
 
@@ -10681,31 +10686,58 @@ def rpf07_addon_tests():
         add("Failsafe's table has a row for this Blender version (%s)" % ver,
             all(cr.undefined_effect(k) is not None
                 for k in ("cycles", "eevee", "compositor", "geometry")),
-            cr._UNDEF_EFFECT.get(tuple(bpy.app.version[:2])), "a row")
-        for n, ctxk, node, what in (
-                ("shader", "cycles", "FS Red", "a Cycles material"),
-                ("eevee", "eevee", "FS Red", "an EEVEE material"),
-                ("nested", "cycles", "Group > FS Red", "a material, through a node group"),
-                ("gnmat", "cycles", "FS Red", "a material set by Geometry Nodes"),
-                ("comp", "compositor", "FS Comp", "the compositor"),
-                ("gn", "geometry", "FS Geo", "a Geometry Nodes modifier")):
-            want = cr.undefined_effect(ctxk)
+            cr._UNDEF_EFFECT["group"].get(tuple(bpy.app.version[:2])), "a row")
+        for n, ctxk, shape, node, what in (
+                ("shader", "cycles", "group", "FS Red", "a Cycles material"),
+                ("closure", "cycles", "group", "FS Closure",
+                 "a Cycles material (a shader output into the Surface)"),
+                ("passthru", "cycles", "group", "FS Pass",
+                 "a Cycles material (a pass-through with a linked input)"),
+                ("eevee", "eevee", "group", "FS Red", "an EEVEE material"),
+                ("nested", "cycles", "group", "Group > FS Red",
+                 "a material, through a node group"),
+                ("gnmat", "cycles", "group", "FS Red",
+                 "a material set by Geometry Nodes"),
+                ("comp", "compositor", "group", "FS Comp", "the compositor"),
+                ("gn", "geometry", "group", "FS Geo",
+                 "a Geometry Nodes modifier (makes geometry)"),
+                ("gnset", "geometry", "group", "FS GeoSet",
+                 "a Geometry Nodes modifier (changes the input geometry)"),
+                ("plain", "cycles", "plain", "FS Plain",
+                 "a Cycles material (a Python node that isn't a group)"),
+                ("plaineevee", "eevee", "plain", "FS Plain",
+                 "an EEVEE material (a Python node that isn't a group)"),
+                ("plaingn", "geometry", "plain", "FS Plain",
+                 "a Geometry Nodes modifier (a Python node that isn't a group)")):
+            want = cr.undefined_effect(ctxk, shape=shape)
             got = changed(n)
-            if n == "eevee" and win_eevee:
-                add("ground truth (%s): %s matches the table (EEVEE can't render on "
-                    "GPU-less Windows CI; proved on macOS and Linux)" % (ver, what),
+            st, msg = c39(n)
+            if n in eevees and win_eevee:
+                add("ground truth (%s): %s (EEVEE can't render on GPU-less Windows "
+                    "CI; proved on macOS and Linux)" % (ver, what),
                     got is None, pix(n), "no render here")
+            elif want is None:
+                # Not measured for this version yet: recorded, not asserted, and #39
+                # must say Couldn't verify.
+                add("observation (%s, not in the table yet): a missing add-on node in "
+                    "%s %s the render" % (ver, what, {True: "CHANGES", False:
+                                                    "does NOT change"}.get(got, "?")),
+                    True, (pix(n), got), "recorded")
             else:
                 add("ground truth (%s): a missing add-on node in %s %s the render, as "
                     "the table says" % (ver, what, "CHANGES" if want else "does NOT "
                                         "change"), got is want, (pix(n), want),
                     "changes" if want else "unchanged")
-            st, msg = c39(n)
-            ok = node in msg and (("FAIL" in st) if want else
-                                  ("WARNING" in st and "FAIL" not in st))
-            add("#39 %s a missing add-on node in %s (Blender %s)" % (
-                "FAILs" if want else "only WARNs for", what, ver), ok,
-                (st, msg[:100]), ("FAIL" if want else "WARNING") + " naming " + node)
+            if want is None:
+                ok = node in msg and "UNKNOWN" in st and "FAIL" not in st
+                wtxt = "Couldn't verify"
+            else:
+                ok = node in msg and (("FAIL" in st) if want else
+                                      ("WARNING" in st and "FAIL" not in st))
+                wtxt = "FAILs" if want else "only WARNs for"
+            add("#39 %s a missing add-on node in %s (Blender %s)" % (wtxt, what, ver),
+                ok, (st, msg[:100]), {"FAILs": "FAIL", "only WARNs for": "WARNING"}.get(
+                    wtxt, "UNKNOWN") + " naming " + node)
         for n, what in (("muted", "behind a muted link"),
                         ("idle", "left unconnected, plus a custom node tree"),
                         ("hidden", "on an object hidden from render")):
@@ -10725,6 +10757,20 @@ def rpf07_addon_tests():
             cr.undefined_effect("cycles", (4, 2)) is True, (
                 cr.undefined_effect("cycles", (9, 9)),
                 cr.undefined_effect("cycles", (4, 2))), (None, True))
+        # Unit: when the kind of node is ambiguous the answer stands only if both
+        # kinds agree; a compositor holding a plain Python node crashes Blender 5.2
+        # even with its add-on, so that is never judged.
+        both = {"group", "plain"}
+        add("an ambiguous node kind is judged only when both kinds agree",
+            cr.undefined_effect("cycles", (5, 2), both) is None and
+            cr.undefined_effect("geometry", (5, 2), both) is False and
+            cr.undefined_effect("eevee", (5, 2), both) is True and
+            cr.undefined_effect("compositor", (5, 2), "plain") is None, (
+                cr.undefined_effect("cycles", (5, 2), both),
+                cr.undefined_effect("geometry", (5, 2), both),
+                cr.undefined_effect("eevee", (5, 2), both),
+                cr.undefined_effect("compositor", (5, 2), "plain")),
+            (None, False, True, None))
     finally:
         shutil.rmtree(d, ignore_errors=True)
     return out
@@ -10943,9 +10989,49 @@ def rpf08_material_tests():
         add("guard: Workbench (no node materials) doesn't judge materials",
             st is None, st, None)
         sc.render.engine = "CYCLES"
+
         add("unit: material_renders_black matches the broken material",
             cr.material_renders_black(m, "CYCLES") is True and
             cr.material_renders_black(mv, "CYCLES") is False, None, True)
+
+        # 8. Tracked gaps, not judged by #40 yet (RPF-08a: world and light node
+        # trees). These rows record the ground truth and pin that #40 is silent, so
+        # the day the gap is closed they must be rewritten, not silently pass.
+        sc, ob = scene()
+        ob.hide_render = True               # the camera sees only the world
+        w = sc.world
+        try:
+            w.use_nodes = True
+        except Exception:
+            pass
+        wt = w.node_tree
+        bg = next((n for n in wt.nodes if n.type == "BACKGROUND"), None) or \
+            wt.nodes.new("ShaderNodeBackground")
+        wo = next((n for n in wt.nodes if n.type == "OUTPUT_WORLD"), None) or \
+            wt.nodes.new("ShaderNodeOutputWorld")
+        bg.inputs[0].default_value = (0.0, 0.0, 1.0, 1.0)
+        bg.inputs[1].default_value = 1.0
+        for lk in list(wt.links):
+            wt.links.remove(lk)
+        wt.links.new(bg.outputs[0], wo.inputs[0])
+        lit = render()
+        wt.links.remove(wt.links[0])
+        cut = render()
+        add("gap RPF-08a, recorded: a world whose output has nothing connected renders "
+            "%s" % ("differently from the wired world" if not close(lit, cut) else
+                    "the same as the wired world"), True, (lit, cut), "recorded")
+        st, msg = res40()
+        add("gap RPF-08a: #40 doesn't judge world node trees yet",
+            st != Status.FAIL and "W08" not in msg, (st, msg[:80]), "silent")
+        ld = bpy.data.lights.new("L08", "POINT")
+        ld.use_nodes = True
+        for lk in list(ld.node_tree.links):
+            ld.node_tree.links.remove(lk)
+        lo = bpy.data.objects.new("L08", ld)
+        sc.collection.objects.link(lo)
+        st, msg = res40()
+        add("gap RPF-08a: #40 doesn't judge light node trees yet",
+            st != Status.FAIL and "L08" not in msg, (st, msg[:80]), "silent")
     finally:
         fixtures.reset()
         shutil.rmtree(d, ignore_errors=True)
@@ -11168,8 +11254,8 @@ EXPECTED_GROUP_COUNTS = {
     "render_readiness_tests": 26,
     "render_basics_tests": 23,
     "output_physics_render_tests": 19,
-    "rpf07_addon_tests": 24,
-    "rpf08_material_tests": 18,
+    "rpf07_addon_tests": 37,
+    "rpf08_material_tests": 21,
 }  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 1178
 
 

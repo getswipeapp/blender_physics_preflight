@@ -1162,9 +1162,14 @@ def c38_physics_vs_render(ctx, mk):
 # ---- #39 add-on dependencies (RPF-07) ----------------------------------------
 # A node whose add-on isn't installed reloads as ``NodeUndefined`` and a node tree of
 # an add-on tree type as ``NodeTreeUndefined``. Whether such a node, when it feeds
-# what renders, CHANGES the render depends on the Blender version and the engine.
-# Real renders with and without a stand-in add-on (research/RPF_TABLE_STAKES.md
-# "RPF-07"; re-proved on every CI version by rpf07_addon_tests):
+# what renders, CHANGES the render depends on the Blender version, the engine AND the
+# kind of node. Real renders with and without a stand-in add-on (research/
+# RPF_TABLE_STAKES.md "RPF-07"; re-proved on every CI version by rpf07_addon_tests).
+#
+# "group": an add-on node built on a node group (ShaderNodeCustomGroup and friends),
+# which is how add-ons make nodes the renderers evaluate. Measured with a colour
+# output, a shader (closure) output, a pass-through with a linked input, a
+# compositor group and Geometry Nodes groups that make or change geometry:
 #
 #   version   Cycles material   EEVEE material   compositor   Geometry Nodes group
 #   4.2       changes           unchanged        unchanged    object disappears
@@ -1172,22 +1177,40 @@ def c38_physics_vs_render(ctx, mk):
 #   5.0       unchanged         unchanged        changes      unchanged
 #   5.2       changes           changes          changes      unchanged
 #
-# So: proven change -> FAIL; proven unchanged -> WARNING (a dependency); a Blender
-# version not in the table -> Couldn't verify. Never a PASS while such a node feeds
+# "plain": a Python node that isn't a group. Cycles never evaluates one, but EEVEE
+# 5.2 renders its output value (so losing the add-on changes the EEVEE render), and a
+# compositor that holds one crashes Blender 5.2 even WITH the add-on. Measured on 5.2
+# only so far; every other version is Couldn't verify until CI measures it.
+#
+# A reloaded undefined node doesn't expose its group, but the group survives in the
+# file, held by the tree the node is in (bpy.data.user_map). So: a tree that holds an
+# add-on group nothing else explains -> "group"; none -> "plain"; fewer such groups
+# than undefined nodes -> either, and the answer stands only if both shapes agree.
+#
+# So: proven change -> FAIL; proven unchanged -> WARNING (a dependency); not measured
+# for this version and kind -> Couldn't verify. Never a PASS while such a node feeds
 # the render.
 _UNDEF_EFFECT = {
-    (4, 2): {"cycles": True, "eevee": False, "compositor": False, "geometry": True},
-    (4, 5): {"cycles": True, "eevee": False, "compositor": True, "geometry": False},
-    (5, 0): {"cycles": False, "eevee": False, "compositor": True, "geometry": False},
-    (5, 2): {"cycles": True, "eevee": True, "compositor": True, "geometry": False},
+    "group": {
+        (4, 2): {"cycles": True, "eevee": False, "compositor": False, "geometry": True},
+        (4, 5): {"cycles": True, "eevee": False, "compositor": True, "geometry": False},
+        (5, 0): {"cycles": False, "eevee": False, "compositor": True, "geometry": False},
+        (5, 2): {"cycles": True, "eevee": True, "compositor": True, "geometry": False},
+    },
+    "plain": {
+        (5, 2): {"cycles": False, "eevee": True, "compositor": None, "geometry": False},
+    },
 }
 
 
-def undefined_effect(context, version=None):
+def undefined_effect(context, version=None, shape="group"):
     """True: the render changes; False: it renders as made; None: not known for
-    this Blender version. ``context`` is cycles/eevee/compositor/geometry."""
+    this Blender version. ``context`` is cycles/eevee/compositor/geometry; ``shape``
+    is "group" or "plain", or a set of them (the answer stands only if all agree)."""
     v = tuple((version or bpy.app.version)[:2])
-    return _UNDEF_EFFECT.get(v, {}).get(context)
+    shapes = [shape] if isinstance(shape, str) else sorted(shape)
+    got = {_UNDEF_EFFECT.get(s, {}).get(v, {}).get(context) for s in shapes}
+    return got.pop() if len(got) == 1 else None
 
 
 def _engine_context(scene):
@@ -1217,10 +1240,11 @@ def _group_tree(node):
     return getattr(node, "node_tree", None)
 
 
-def undefined_feeding(tree, starts, _depth=0, trees=None):
+def undefined_feeding(tree, starts, _depth=0, trees=None, holders=None):
     """Names of undefined nodes that feed any of ``starts`` through unmuted links,
     looking inside node groups. ``starts`` are nodes of ``tree``. Pointers of the
-    group trees walked into are added to ``trees`` when given."""
+    group trees walked into are added to ``trees`` when given; each tree that holds
+    a feeding undefined node is added to ``holders`` (pointer -> tree)."""
     incoming = {}
     for l in tree.links:
         if getattr(l, "is_muted", False):
@@ -1237,18 +1261,40 @@ def undefined_feeding(tree, starts, _depth=0, trees=None):
             if is_undefined_node(f):
                 if f.name not in found:
                     found.append(f.name)
+                if holders is not None:
+                    holders[tree.as_pointer()] = tree
                 continue
             g = _group_tree(f)
             if g is not None and _depth < 8:
                 if trees is not None:
                     trees.add(g.as_pointer())
                 outs = [x for x in g.nodes if x.type == "GROUP_OUTPUT"]
-                for name in undefined_feeding(g, outs, _depth + 1, trees):
+                for name in undefined_feeding(g, outs, _depth + 1, trees, holders):
                     label = "%s > %s" % (f.name, name)
                     if label not in found:
                         found.append(label)
             stack.append(f)
     return found
+
+
+def undefined_shape(tree, owner, umap):
+    """"group", "plain" or {"group", "plain"} for the undefined nodes in ``tree``.
+    ``owner`` is the ID that holds the tree (the material, world, light, scene for an
+    embedded compositor, or the node group itself); ``umap`` is bpy.data.user_map
+    over node groups. Groups the tree's own nodes reference are explained; any
+    other group the owner holds belongs to an undefined add-on group node."""
+    undef = sum(1 for n in tree.nodes if is_undefined_node(n))
+    known = {getattr(n, "node_tree", None).as_pointer() for n in tree.nodes
+             if getattr(n, "node_tree", None) is not None}
+    known.add(tree.as_pointer())
+    op = owner.as_pointer()
+    held = sum(1 for g, users in umap.items() if g.as_pointer() not in known
+               and any(u.as_pointer() == op for u in users))
+    if held == 0:
+        return "plain"
+    if held >= undef:
+        return "group"
+    return {"group", "plain"}
 
 
 def _undefined_anywhere(tree, _seen=None):
@@ -1338,8 +1384,25 @@ def c39_addon_dependencies(ctx, mk):
     checked = 0
     shader_ctx = _engine_context(scene)
 
-    def judge(kind, idb, tree, starts, context, obj=None):
-        hit = undefined_feeding(tree, starts, trees=walked)
+    umap = []
+
+    def owner_of(t, top, top_owner):
+        if t.as_pointer() == top.as_pointer():
+            return top_owner
+        return t    # a node group holds its own nodes' groups
+
+    def shapes_of(holders, top, top_owner):
+        if not umap:
+            umap.append(bpy.data.user_map(subset=list(bpy.data.node_groups)))
+        got = set()
+        for t in holders.values():
+            sh = undefined_shape(t, owner_of(t, top, top_owner), umap[0])
+            got.update([sh] if isinstance(sh, str) else sh)
+        return got or {"group"}
+
+    def judge(kind, idb, tree, starts, context, obj=None, owner=None):
+        holders = {}
+        hit = undefined_feeding(tree, starts, trees=walked, holders=holders)
         reported.add(tree.as_pointer())
         if not hit:
             idle = [x for x in _undefined_anywhere(tree) if " > " not in x]
@@ -1353,7 +1416,8 @@ def c39_addon_dependencies(ctx, mk):
             kind, idb.name, what)
         hint = ("Install and enable the add-on that provides it, or replace it "
                 "with built-in nodes.")
-        effect = undefined_effect(context) if context else False
+        shape = shapes_of(holders, tree, owner if owner is not None else idb)
+        effect = undefined_effect(context, shape=shape) if context else False
         if effect is True:
             out.append(mk(Status.FAIL, "%s. In Blender %s it doesn't render as made: "
                           "%s, with no error." % (head, ver, {
@@ -1364,12 +1428,13 @@ def c39_addon_dependencies(ctx, mk):
         elif effect is False:
             why = ("this engine doesn't render node materials" if context is None
                    else "Blender %s still renders it as made" % ver)
-            warn.append("%s '%s' (%s; %s, but other Blender versions don't)" % (
+            warn.append("%s '%s' (%s; %s, but other Blender versions may not)" % (
                 kind.lower(), idb.name, _names(hit), why))
         else:
             out.append(mk(Status.UNKNOWN, "%s. Whether Blender %s renders it as made "
-                          "couldn't be verified: other versions either drop it "
-                          "silently or keep it." % (head, ver),
+                          "couldn't be verified: depending on the Blender version "
+                          "and the kind of add-on node, it is either dropped silently "
+                          "or kept." % (head, ver),
                           object_name=obj, hint=hint))
 
     mats = {}
@@ -1406,7 +1471,10 @@ def c39_addon_dependencies(ctx, mk):
     ct = _compositor_tree(scene)
     if ct is not None and getattr(scene.render, "use_compositing", True):
         checked += 1
-        judge("Compositor", ct, ct, _compositor_outputs(ct), "compositor")
+        judge("Compositor", ct, ct, _compositor_outputs(ct), "compositor",
+              owner=ct if ct.as_pointer() in {g.as_pointer()
+                                              for g in bpy.data.node_groups}
+              else scene)
 
     # Everything else: a dependency that doesn't feed this render.
     for t in bpy.data.node_groups:

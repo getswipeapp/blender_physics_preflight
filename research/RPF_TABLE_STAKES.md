@@ -277,6 +277,35 @@ Everything that doesn't feed this render is a **WARNING**: muted links, unconnec
 - Nodes from a newer Blender version (also `NodeUndefined`) get the same treatment. That case is not ground-truthed.
 - The table is per minor version (4.2, 4.5, 5.0, 5.2). Any other version is Couldn't verify.
 
+### Rev 28: the table is per kind of node, not one stand-in per context
+
+The rev 26 table was measured with **one** stand-in node per context (a colour-output shader group, an invert compositor group, a geometry-making GN group). Rev 28 asked whether it generalises. Real renders, 5.2.3 locally, with and without the add-on:
+
+| Node shape | Context | 5.2.3 | Agrees with the group row? |
+|---|---|---|---|
+| shader group, shader (closure) output into Surface | Cycles / EEVEE | changes (black) | yes |
+| shader group, pass-through with a linked input | Cycles / EEVEE | changes | yes |
+| compositor group with no input (constant) | compositor | changes | yes |
+| GN group that changes input geometry (Set Material) | geometry | unchanged | yes |
+| GN group that moves input geometry | geometry | unchanged (the inner group is still evaluated) | yes |
+| **plain Python node** (`bpy.types.Node`, not a group) | Cycles | **unchanged**: Cycles ignores it even with the add-on | **no** (group row: changes) |
+| **plain Python node** | EEVEE | changes: EEVEE renders its output value with the add-on | yes |
+| **plain Python node** | Geometry Nodes | unchanged: no geometry either way | yes |
+| **plain Python node** | compositor | **Blender crashes rendering it even with the add-on** | not judgeable |
+
+So the rev 26 table was right for add-on **group** nodes, but it would have given a false FAIL for a plain Python node in a Cycles material.
+
+**How the kind is told apart after reload.** `NodeUndefined` exposes no `node_tree`, but a group node's inner group survives in the file. `bpy.data.user_map` shows it held by the tree's owner: the material, world, light, the scene for an embedded compositor, or the node group itself. A held group that none of the tree's own nodes reference is the add-on node's group. The result:
+- no such group → "plain";
+- at least as many as undefined nodes → "group";
+- otherwise → either, and the table's answer stands only if both kinds agree; else Couldn't verify.
+
+**Table now:** `_UNDEF_EFFECT["group"]` is the rev 26 table; `_UNDEF_EFFECT["plain"]` has only 5.2 (Cycles unchanged, EEVEE changes, geometry unchanged, compositor None). On 4.2, 4.5 and 5.0 a plain node is **Couldn't verify** until CI measures it; `rpf07_addon_tests` records those renders as observations, not assertions.
+
+**Evidence:** `rpf07_addon_tests` 24 → 37 (closure, pass-through, GN set-material, plain Cycles, plain EEVEE, plain GN, plus an ambiguity unit). **Mutation:** with plain detection off, the plain Cycles case fails.
+
+**Still not covered:** an add-on that shares one inner group across many nodes reads as "either" (Couldn't verify unless both kinds agree); nodes from a newer Blender; versions outside the table.
+
 ## RPF-08: material health, check #40 (rev 27, 2026-12-14)
 
 **Real Cycles renders** (5.2.3 locally; `rpf08_material_tests` re-proves each on every CI version). Setup: 16×16 frames, CPU, an emission plane with the world black.
@@ -299,9 +328,12 @@ Everything that doesn't feed this render is a **WARNING**: muted links, unconnec
 - a value or vector socket, or
 - a Normal Map, Bump or Displacement node.
 
-**Not covered:**
-- **Colour-space names missing from the OCIO config.** Blender's API refuses unknown names, so such a file can't be built in a test.
-- **World and light node trees.** Only materials are judged.
-- **Material Output target per engine.** The output that fits the engine's target is used, but that choice is not ground-truthed.
+**Not covered: tracked gaps (rev 28), each with its own ID in the inventory:**
+
+| ID | Gap | What is known | Test status |
+|---|---|---|---|
+| **RPF-08a** | **World and light node trees.** #40 judges materials only. | Real render (5.2.3): a world whose World Output has nothing connected renders **black** where the wired world rendered blue. #40 says nothing. | `rpf08_material_tests` pins that #40 is silent on a world and on a light node tree. When the gap is closed these rows must be rewritten. |
+| **RPF-08b** | **OCIO cases:** a colour-space name the active OCIO config doesn't have (a file made with a custom or studio config, or ACES, opened with the stock one), a custom `OCIO` environment variable, and display/view transforms that don't exist here. | Rev 27 said such a file "can't be built in a test". That was too strong: the API refuses unknown names, but a file can be saved under a custom config (`OCIO=…`) and reopened with the stock one. Not yet measured. | No test yet. |
+| **RPF-08c** | **Material Output target per engine.** | The output that fits the engine's target is used, but that choice is not ground-truthed. | No test yet. |
 
 **Mutation check:** with `material_renders_black` always False, 3 cases fail.

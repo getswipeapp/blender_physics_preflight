@@ -142,11 +142,11 @@ HELP = {
          "renders unsimulated. Flow emitters also render as solid meshes unless "
          "hidden from render."),
     39: ("Nodes added by an add-on need that add-on installed. Without it, what "
-         "happens depends on the Blender version: a material, the compositor or a "
+         "happens depends on the Blender version and the kind of node: a material, the compositor or a "
          "Geometry Nodes object may silently render differently, or render as "
          "made. Failsafe fails it where this Blender version is proven to change "
          "the render, warns where it's proven not to, and says it couldn't verify "
-         "on a version it hasn't measured."),
+         "on a version or kind of node it hasn't measured."),
     40: ("A material renders black if nothing is connected to its Material Output. "
          "A red (invalid) link is ignored when rendering. Faces on an empty "
          "material slot get Blender's default grey. An image used as data "
