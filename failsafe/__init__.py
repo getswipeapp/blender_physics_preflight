@@ -2,7 +2,7 @@
 """Failsafe — a read-only Blender extension that catches physics and
 simulation-cache problems before you render.
 
-40 checks in three groups (Physics Setup, Simulation Caches, Render Readiness). The cache checks
+42 checks in three groups (Physics Setup, Simulation Caches, Render Readiness). The cache checks
 verify the actual files on disk instead of trusting Blender's "baked" flags,
 which stay True after the cache files are gone.
 """

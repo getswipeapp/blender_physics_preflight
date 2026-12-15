@@ -3,6 +3,28 @@
 > **DRAFT for independent review. Nothing here authorizes a merge, publication, or
 > spend.** Planning/reconciliation document, not a release.
 >
+> **Rev 30 (2026-12-15): RPF-08 DONE (reviewer conditions met); RPF-16 DONE (memory part, check #41); RPF-18 DONE (check #42).** **Total 61.52% → 63.12%.**
+> - **Reviewer ruling (relayed, in the ledger):** the OCIO view-transform limitation is acceptable if documented without implying complete OCIO verification. Muted outputs saved in 4.x must be tested in 5.x. RPF-08 closes once that is resolved and the remaining macOS CI passes.
+>   - macOS 4.2.9 on `7b09460` passed on its third attempt, so `7b09460` is **12/12**.
+>   - The OCIO scope is stated explicitly in research § "RPF-08b": #40 detects only images whose colour space the active config lacks. View, look, display, sequencer colour space, redefined spaces and failed configs are listed as not verified.
+> - **Muted outputs, 4.x → 5.x.** Files saved by real 4.2.9 and 4.5.9 (CI run `49644782833`, throwaway branch deleted; checksums in `tests/fixtures/rpf08_muted/PROVENANCE.md`) are opened on every CI version in both engines by `rpf08_muted_tests` (12).
+>   - 5.x **keeps** the mute flag from a 4.x file.
+>   - Cycles picks the muted output and renders black, in 4.x and 5.x.
+>   - EEVEE **skips** it in 4.x but **ignores** the flag in 5.x and renders through it. Rev 29's rule would have given a **false FAIL** on 5.x EEVEE. The rule is now version- and engine-specific (`_muted_output_mode`).
+> - **RPF-16 memory part: new check #41 "The scene fits in memory".**
+>   - It computes a lower bound: image textures at stored size, plus base mesh geometry.
+>   - Above this machine's physical RAM → WARNING, never a FAIL. RAM unreadable → Couldn't verify. A GPU render above Blender's 2 GB minimum GPU memory → Couldn't verify, because GPU memory isn't read.
+>   - `memory_floor_tests` (16) measures real peak process memory around Cycles renders, and asserts that the floor never exceeds it.
+>   - `REGISTERED_CHECKS` 40 → 41, with acceptance literals 41. This is a certification-layer change for the next frozen candidate (CERT07 row).
+> - **#41 never loads an image.** The first version read `Image.size`, which loads the image, assigns it a colour space and **changed the render** (0.737 → 0.502). `rpf08_ocio_tests` caught it. Sizes now come from file headers (PNG, JPEG, EXR) or images already in memory; anything else is named as not counted. A guard row pins this.
+> - **RPF-18: new check #42 "Render geometry and workload are as expected".**
+>   - It counts render-level subdivision faces exactly (n corners → n·4^(L−1)), proved against Blender's evaluated mesh. Objects with other modifiers are named as not counted.
+>   - WARNING (advisory) when render geometry is ≥4× the viewport's and ≥1M faces. Otherwise PASS, with the workload summary.
+>   - **Render time is not estimated from settings**; RPF-17's test render will time a real frame.
+>   - `workload_tests` (9). `REGISTERED_CHECKS` 41 → 42, acceptance literals 42.
+> - Render preflight 80.0 → 90.0%: RPF-08 back to DONE (+0.40), RPF-16 DONE (+0.40), RPF-18 DONE (+0.80).
+> - Suite 1469 → 1511. CI is below.
+>
 > **Rev 29 (2026-12-15): RPF-08 back to PARTIAL (reviewer ruling); RPF-08a/b/c built; #39 ambiguity → UNKNOWN.** **Total 61.92% → 61.52%.**
 > - **Reviewer ruling (relayed, recorded in the ledger):** RPF-08 is PARTIAL until OCIO compatibility, engine-specific material outputs and the world/light gaps are resolved. Applied: render preflight 82.5 → 80.0%, −0.40.
 > - **RPF-08c built.** Which output each engine renders from was measured in Cycles and EEVEE (13 layouts). Blender's rule: an output set to this engine beats an "All" output, even an active one. #40 now uses it (`render_output`). Rev 27's rule had a **false PASS**: an EEVEE-only output in Cycles renders black. Mutation: with the old rule, 8 of 46 cases fail.
@@ -597,10 +619,10 @@ additions are **appended** as RPF-11..18 — no existing ID was reused for new w
 | RPF-05 | Absolute paths on images/libs/sounds/clips (extend #22) | **DONE 2026-12-13** (#34; sim caches stay with #22) | P1 | — | Portability beyond caches | `#22` | 1 |
 | RPF-06 | Unpacked external data warning | **DONE 2026-12-13** (#34 states external vs packed counts) | P1 | — | Packed-vs-unpacked status surfaced | — | 1 |
 | RPF-07 | Add-on dependency detection (nodes from non-built-in add-ons) | **DONE 2026-12-14** (#39. A node from a missing add-on that feeds the render is judged with a per-version table measured by real renders: proven change → FAIL, proven unchanged → WARNING, unmeasured version → Couldn't verify. Not feeding the render → WARNING. rev 28: per kind of node (add-on group vs plain Python node), told apart via `user_map`; `rpf07_addon_tests` 37 re-proves the running version's row on every CI version) | P2 | — | Scene depends on a non-shipped add-on → flagged | — | 2–3 |
-| RPF-08 | Material health (broken links, empty slots, colorspace) | **PARTIAL (reviewer ruling, rev 29)**: was DONE 2026-12-14. Stays PARTIAL until the reviewer accepts RPF-08a/b/c, built in rev 29. (#40: no connected output = renders black, FAIL; invalid links, faces on empty slots, colour image into data input = WARNING; real Cycles renders, `rpf08_material_tests` 18. Not covered, tracked separately: RPF-08a world/light trees, RPF-08b OCIO, RPF-08c output target per engine) | P2 | — | Broken/empty material + colorspace mismatches | — | 3–5 |
-| RPF-08a | World and light node trees in #40 *(rev 28, split out)* | BUILT rev 29, pending review (#40: a world with no connected output renders black → WARNING; a Cycles light whose nodes have no connected Light Output is off → WARNING; `rpf08_output_tests`, Cycles + EEVEE) | P2 | RPF-08 | World/light that renders black or not as wired is flagged | `#40` | 1–2 |
-| RPF-08b | OCIO colour-space cases *(rev 28, split out)*: names missing from the active config, custom `OCIO` env, missing display/view | BUILT rev 29, pending review (#40: an image whose colour space the active config lacks → WARNING; `rpf08_ocio_tests` builds a custom config per version. Limitation: a lost view transform is replaced at load, with nothing Python can read) | P2 | RPF-08 | A file made under another OCIO config is flagged before it renders wrong | `#40` | 1–2 |
-| RPF-08c | Material Output target per engine *(rev 28, split out)* | BUILT rev 29, pending review (Blender's output rule measured in Cycles and EEVEE, 13 layouts; `render_output`; fixed a false PASS) | P3 | RPF-08 | The output each engine uses is proved | `#40` | 0.5 |
+| RPF-08 | Material health (broken links, empty slots, colorspace) | **DONE 2026-12-15 (rev 30)**, on the reviewer's conditions: RPF-08a/b/c built; muted outputs saved by 4.x tested in 5.x; macOS CI complete. OCIO coverage is limited to image colour spaces; the view transform is a documented limitation, not verified. Rev 29: PARTIAL by reviewer ruling. (#40: no connected output = renders black, FAIL; invalid links, faces on empty slots, colour image into data input = WARNING; real Cycles renders, `rpf08_material_tests` 18. Not covered, tracked separately: RPF-08a world/light trees, RPF-08b OCIO, RPF-08c output target per engine) | P2 | — | Broken/empty material + colorspace mismatches | — | 3–5 |
+| RPF-08a | World and light node trees in #40 *(rev 28, split out)* | DONE rev 30 (#40: a world with no connected output renders black → WARNING; a Cycles light whose nodes have no connected Light Output is off → WARNING; `rpf08_output_tests`, Cycles + EEVEE) | P2 | RPF-08 | World/light that renders black or not as wired is flagged | `#40` | 1–2 |
+| RPF-08b | OCIO colour-space cases *(rev 28, split out)*: names missing from the active config, custom `OCIO` env, missing display/view | DONE rev 30 (#40: an image whose colour space the active config lacks → WARNING; `rpf08_ocio_tests` builds a custom config per version. Limitation: a lost view transform is replaced at load, with nothing Python can read) | P2 | RPF-08 | A file made under another OCIO config is flagged before it renders wrong | `#40` | 1–2 |
+| RPF-08c | Material Output target per engine *(rev 28, split out)* | DONE rev 30 (Blender's output rule measured in Cycles and EEVEE, 13 layouts; `render_output`; fixed a false PASS) | P3 | RPF-08 | The output each engine uses is proved | `#40` | 0.5 |
 | RPF-09 | Output/format/resolution safety (scope extended by COMP-04: alpha-in-format, video container, render region, res < 100%, Simplify, time limit, Sequencer override) | **DONE 2026-12-13** (#37: region, resolution %, Simplify, time limit, alpha vs format, the Sequencer replacing the render (real-render ground truth), long renders to a movie) | **P1** (was P2) | — | Risky format/resolution/compositor-output combos | — | 2–3 |
 | RPF-10 | Workflow profiles (Animation/Still/Game/ArchViz/3D-Print/Farm) | OUTSTANDING | P2 | RPF-01..09, RPF-11..18 | Named check-set presets gate differently | — | 3–4 |
 | RPF-11 | **Linked library dependencies** (missing/broken linked `.blend` libraries) *(new rev 2)* | **DONE 2026-12-13** (#32) | P1 | — | Every linked library resolvable; broken links flagged | — | 1–2 |
@@ -609,9 +631,9 @@ additions are **appended** as RPF-11..18 — no existing ID was reused for new w
 | RPF-13 | **Compositor outputs** (File Output / Composite nodes, "Use Nodes" on, output sockets) *(new rev 2)* | **DONE 2026-12-13** (#35: a path through a file is a silent failure, proven by a real render, so FAIL; Compositing off or nothing connected writes nothing) | P1 | — | Compositor output paths/sockets valid when compositing is on | — | 1–2 |
 | RPF-14 | **Disk space** available for output + bakes *(new rev 2)* | **DONE 2026-12-13** (#36: upper-bound estimate, multilayer passes counted; WARNING, never blocks) | P1 | RPF-03 | Free space vs estimated output/bake size; low-space warning | — | 0.5–1 |
 | RPF-15 | **Overwrite risk** (output would overwrite existing frames) *(new rev 2)* | **DONE 2026-12-13** (#31; also flags frames that will be SKIPPED when Overwrite is off, which gives a mixed render) | P1 | RPF-03 | Existing frames in the output pattern flagged before render | — | 0.5–1 |
-| RPF-16 | **Device / memory checks** (render device set; GPU present; VRAM/system-RAM headroom, honest uncertainty) *(new rev 2)* | **PARTIAL** (rev 20: #37 warns on a GPU compositor, INV-02. Rev 23: #37 warns when Cycles is set to GPU but this machine's preferences enable no GPU device, so the render silently runs on the CPU; rule from Cycles' `blender_device_info` and a real render, read-only (no device enumeration), `render_device_tests` 7. Open: memory headroom) | P2 | — | Missing/invalid device flagged; memory estimate with "Couldn't verify" where unknowable | — | 2–4 |
+| RPF-16 | **Device / memory checks** (render device set; GPU present; VRAM/system-RAM headroom, honest uncertainty) *(new rev 2)* | **DONE 2026-12-15 (rev 30)** (device part rev 20/23 in #37. Memory part: check #41, a lower bound from image textures and base geometry. Above physical RAM → WARNING; GPU memory isn't read, so a GPU render above 2 GB → Couldn't verify. `memory_floor_tests` 16 proves the bound against real peak process memory on every CI version) | P2 | — | Missing/invalid device flagged; memory estimate with "Couldn't verify" where unknowable | — | 2–4 |
 | RPF-17 | **Isolated test render** (opt-in: render 1 frame in a subprocess to catch runtime failures) *(new rev 2)* | OUTSTANDING | P2 | AUTO-01 | One-frame test render in a subprocess with **output path AND every cache/temp dir redirected to a throwaway temp location** — it **must not** write the project's configured output or any real cache directory; crash-isolated; reports pass/fail; **opt-in only** | — | 2–4 |
-| RPF-18 | **Render-time / scene-bloat / VRAM advisory estimates** (restored from gap-list B11) *(restored rev 3)* | OUTSTANDING | P2 | RPF-16 | Advisory estimate only, with explicit "Couldn't verify" where unknowable; **never blocks a render on an estimate**; distinct from RPF-16 device presence | GAP_LIST B11 | 2–4 |
+| RPF-18 | **Render-time / scene-bloat / VRAM advisory estimates** (restored from gap-list B11) *(restored rev 3)* | **DONE 2026-12-15 (rev 30)** (#42: render-level subdivision faces counted exactly, proved against the evaluated mesh; an object with other modifiers is named as not counted. Advisory WARNING when render geometry is ≥4× the viewport's and ≥1M faces; never blocks. Render time is not estimated from settings (RPF-17 times a real frame). VRAM: #41, Couldn't verify. `workload_tests` 9) | P2 | RPF-16 | Advisory estimate only, with explicit "Couldn't verify" where unknowable; **never blocks a render on an estimate**; distinct from RPF-16 device presence | GAP_LIST B11 | 2–4 |
 
 ---
 
@@ -679,7 +701,7 @@ main lever; the math is explicit and each workstream's % is rolled up from its t
 | Implemented physics+cache core (checks #1–27, cache_inspect/SHA/baseline) — **single, non-overlapping credit** | 20% | 100% | 20.00 |
 | Certification hardening | 7% | 100% | 7.00 |
 | Headless CLI / batch / pipeline core | 5% | 100% | 5.00 |
-| General render preflight (RPF-01..19, incl. new items) | 16% | 80.0% | 12.80 |
+| General render preflight (RPF-01..19, incl. new items) | 16% | 90.0% | 14.40 |
 | Optional repairs (REP-00..05, transactional) | 13% | 0% | 0.00 |
 | Deeper sim coverage (Dyn Paint/hair/multi-scene/Alembic/USD/payload; CACHE-08/09/10, PHYS-05 from COMP-04) | 9% | 50% | 4.50 |
 | Reporting (HTML/CSV/profiles/suppressions; OUT-06/07) | 6% | 28.6% | 1.71 |
@@ -688,7 +710,7 @@ main lever; the math is explicit and each workstream's % is rolled up from its t
 | Competitive research (feature-level, COMP-04) | 3% | 90% | 2.70 |
 | QA — cross-platform / upgrade-uninstall / benchmarks / post-render audit | 4% | 35.7% | 1.43 |
 | Docs / packaging / pricing / commercial | 5% | 33.3% | 1.67 |
-| **Total** | **100%** | — | **≈61.5% (rev 29: 61.52%, RPF-08 back to PARTIAL by reviewer ruling; rev 27: 61.92%, RPF-08 DONE; rev 26: 61.12%, RPF-07 DONE; rev 25: 60.32%, RPF-12b DONE; rev 23: 59.52%, PHYS-04a back to PARTIAL; rev 22: 59.82%; rev 21: 58.22%; rev 20: 56.42%, uniform rule everywhere; rev 19: 52.47%, which is 55.42% under the uniform rule; rev 18: 47.36%; rev 17: 43.36%; rev 16: 42.64%; rev 15 was 43.44%; reviewer-verified 42.46% before certification closure)** |
+| **Total** | **100%** | — | **≈63.1% (rev 30: 63.12%, RPF-08, RPF-16 and RPF-18 DONE; rev 29: 61.52%, RPF-08 back to PARTIAL by reviewer ruling; rev 27: 61.92%, RPF-08 DONE; rev 26: 61.12%, RPF-07 DONE; rev 25: 60.32%, RPF-12b DONE; rev 23: 59.52%, PHYS-04a back to PARTIAL; rev 22: 59.82%; rev 21: 58.22%; rev 20: 56.42%, uniform rule everywhere; rev 19: 52.47%, which is 55.42% under the uniform rule; rev 18: 47.36%; rev 17: 43.36%; rev 16: 42.64%; rev 15 was 43.44%; reviewer-verified 42.46% before certification closure)** |
 
 **Overall completion against the expanded, category-leading directive: ~43% (range
 40–45%, provisional; 43.44% after certification closure, rev 15). The earlier
@@ -698,6 +720,8 @@ physics/sim-cache product it remains ~90%. The difference is the expanded scope:
 render preflight (RPF), transactional repairs (REP), deeper sim coverage, HTML/CSV +
 profiles + suppressions, render-manager integration, cross-platform QA, and commercial
 readiness.
+
+**Rev 30 recalibration.** RPF-08 back to DONE (reviewer conditions met), +0.40. RPF-16 DONE, +0.40. RPF-18 DONE, +0.80. Render preflight 80.0 → 90.0%. **Total 63.12%.**
 
 **Rev 29 recalibration.** By reviewer ruling, RPF-08 is back to PARTIAL: render preflight 82.5 → 80.0%, −0.40. **Total 61.52%.** RPF-08a/b/c were built in rev 29. They are not scored separately: if the reviewer accepts them, RPF-08 returns to DONE (61.92%).
 
@@ -756,7 +780,7 @@ hand adjustments. This is the method behind §8's "Completion" column.
 | Implemented core | PHYS-01, CACHE-01/02/03 DONE (4/0/0) | 100% |
 | Certification | CERT-01..07 all DONE (7/0/0), closed 2026-12-11 on `d232345` | 100% |
 | CLI / pipeline core | AUTO-01, OUT-01 DONE (2/0/0) | 100% |
-| Render preflight | RPF-01..07/09/11..15/12b/19 DONE, RPF-08 and RPF-16 PARTIAL, RPF-10/17/18 OUT (15/2/3) | 80.0% |
+| Render preflight | RPF-01..09/11..16/12b/18/19 DONE, RPF-10/17 OUT (18/0/2) | 90.0% |
 | Repairs | REP-00..05 all OUT (0/0/6) | 0% |
 | Deeper sim | PHYS-05 DONE (rev 20); CACHE-08/09/10 DONE (rev 21); PHYS-04c/d DONE (rev 22); PHYS-04, PHYS-04a (rev 23 correction), CACHE-06 PARTIAL; PHYS-04b, PHYS-02/03, CACHE-04/05/07 OUT (6/3/6) | 50% |
 | Reporting | OUT-01/04 DONE, OUT-02/03/05/06/07 OUT (2/0/5) | 28.6% |

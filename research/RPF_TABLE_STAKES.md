@@ -370,14 +370,17 @@ Rev 27's `_active_output` got two of these wrong:
 
 Mutation: with the old rule back, 8 of 46 cases fail.
 
-**Muted outputs differ by version and engine.** This was found by CI (runs `49556718086` and `49556739510`, commit `d021d3f`) after the local 5.2.3 run had passed:
-- **Blender 4.2 and 4.5** keep `mute` on an output node.
-  - **Cycles** still picks the muted output and renders **black** from it.
-  - **EEVEE** skips it and falls back to the next output that fits.
-- **Blender 5.0 and 5.2** don't keep `mute` on outputs: setting it from Python leaves it False.
-- The first rev 29 rule skipped muted outputs in both engines. On 4.x that was a false PASS in Cycles, and CI caught it. The rule is now engine-specific.
-- The test records the mute flag each version keeps.
-- **Not measured:** a muted output saved by 4.x and opened in 5.x.
+**Muted outputs differ by version and engine (rev 30).** Blender 5.x can't set `mute` on an output from Python. A muted output can still reach 5.x in a file saved by 4.x, so the suite now carries files saved by real 4.2.9 and 4.5.9 (`tests/fixtures/rpf08_muted`, provenance in its `PROVENANCE.md`). `rpf08_muted_tests` opens each on every CI version in both engines.
+
+| Engine | Blender 4.2 / 4.5 | Blender 5.x opening a 4.x file (mute flag kept) |
+|---|---|---|
+| Cycles | picks the muted output and renders **black** | same: picks it and renders **black** |
+| EEVEE | **skips** it and uses the next output that fits | **ignores** the mute flag and renders through the output |
+
+How this was found:
+- The first rev 29 rule skipped muted outputs in both engines. CI on `d021d3f` caught the 4.x Cycles false PASS.
+- The 4.x-saved fixtures then showed that EEVEE in 5.2 ignores the flag. The rev 29 rule would have given a false FAIL there.
+- `_muted_output_mode` encodes the table. Its 5.0 row is proved by CI on that version.
 
 ### RPF-08a: world and light node trees
 
@@ -400,7 +403,14 @@ The test builds a custom config from the running Blender's own config, adding on
 
 Result on 5.2.3, re-proved on every CI version by `rpf08_ocio_tests`:
 - **Image colour space:** Blender prints a console warning ("not found, will use default instead") and decodes the image with the default space. The render changes, 0.502 → 0.737. The image's colour-space name is left **empty**, so #40 detects it, WARNs and names the image. Under the original config, #40 does not flag it.
-- **View transform:** Blender replaces the unknown view with "Standard" **while the file loads** and only logs it. Nothing in the loaded file shows the original view, so Python can't detect this. This is a **tracked limitation**, not a pass: the test pins that #40 makes no claim about the view. Detecting it would mean reading the `.blend` file's raw scene data before Blender rewrites it.
+- **View transform: not verified (documented limitation, accepted by the reviewer 2026-12-15).** Blender replaces an unknown view with "Standard" **while the file loads** and only logs it. Nothing in the loaded file shows the original view, so Python can't detect it. The test pins that #40 makes no claim about the view. Detecting it would mean reading the `.blend` file's raw scene data before Blender rewrites it.
+
+**Scope of the OCIO coverage. This is not complete OCIO verification.** #40 detects exactly one OCIO case: an image texture whose colour space the active config lacks. Not verified:
+- the scene's view transform, look and display device;
+- the sequencer colour space;
+- colour spaces that exist under the same name but are defined differently in another config;
+- OCIO configs that fail to load;
+- images used outside material and world node trees, such as compositor and sequencer images.
 
 ### #39: when the kind of node can't be told, UNKNOWN
 
@@ -420,3 +430,56 @@ The reviewer asked that ambiguous node ownership or shape detection give UNKNOWN
 - In every other case #39 says UNKNOWN: the counts don't match, a group the owner visibly uses has users nothing explains, a held group is explained by nothing, or `user_map` fails.
 
 `rpf07_addon_tests` grew 37 → 45. Mutation: with the ambiguity rules off, 2 cases fail.
+
+## RPF-16 memory part: check #41 (rev 30, 2026-12-15)
+
+**Rule.** #41 computes a **lower bound** on the memory a render needs:
+- each image texture the render uses, at width × height × channels, with 2 bytes per channel for float images and 1 otherwise;
+- mesh geometry, at 12 bytes per vertex and 12 per triangle, counted at render subdivision level when that count is exact (#42).
+
+**The scan never loads an image.** The first version read `Image.size`, which makes Blender load the image and give it a colour space. That **changed the render**: a file with a lost OCIO colour space rendered 0.502 instead of 0.737. `rpf08_ocio_tests` caught it. Now:
+- Sizes come from the file header (PNG, JPEG, OpenEXR; packed files too), or from an image Blender already has in memory.
+- Anything else (TGA and other formats, UDIM tiles, sequences, movies) is **named as not counted**, never guessed.
+- A guard row checks that a scan leaves `has_data` False and the colour space unchanged.
+
+Modifiers, Cycles' own structures and Blender's working copies are left out, so the real need is always higher.
+
+**Ground truth.** A child Blender per case measures its own peak memory around a real Cycles render: peak RSS on macOS and Linux, peak working set on Windows. On macOS 5.2.3 locally:
+
+| Case | Floor | Measured increase over an empty scene |
+|---|---|---|
+| 4096² 8-bit RGBA image | 64 MB | 512 MB |
+| 4096² float RGBA image | 128 MB | 1120 MB |
+| 1M-vertex grid | 34 MB | 1042 MB |
+
+`memory_floor_tests` asserts on every CI version that the floor never exceeds the measured increase.
+
+**Judgement.**
+- If the floor exceeds this machine's physical RAM, the scene is proven not to fit → **WARNING**. It is never a FAIL, because RPF-16 and RPF-18 never block on an estimate.
+- If RAM can't be read → Couldn't verify.
+- **GPU memory is not read**: that would mean starting the GPU, which Failsafe avoids, as with #37's device rule. A GPU render (EEVEE, or Cycles really on the GPU) whose floor exceeds Blender's minimum supported GPU memory (2 GB) is **Couldn't verify**.
+- Otherwise it passes, and the message says the figure is a lower bound.
+
+**Not verified:**
+- the actual VRAM of the user's GPU;
+- memory added by modifiers such as subdivision, displacement, particles or instances, and by volumes and hair;
+- whether the free RAM at render time (not the total) is enough.
+
+Render-time and scene-bloat estimates are RPF-18.
+
+## RPF-18: check #42, render geometry and workload (rev 30, 2026-12-15)
+
+**What is counted exactly.** A Subdivision Surface or Multires modifier at level L turns a face with n corners into n × 4^(L−1) quads. `workload_tests` proves this against Blender's evaluated mesh for quads, triangles, n-gons and mixed meshes, at levels 1–3, for both modifiers. Simplify's Max Subdivision caps the level, proved on the viewport evaluation.
+
+The count is exact only when subdivision modifiers are the **only** render modifiers. An object with any other render modifier (array, mirror, geometry nodes …) is **named as not counted**, never guessed.
+
+**Judgement (advisory, never blocks a render).**
+- **WARNING** when an object's render-level geometry is at least 4× its viewport geometry and at least 1M faces. That is a render level set far above what the user sees. Both thresholds are advisory and documented here.
+- Otherwise **PASS**, with the workload: frames, output size, samples (Cycles: samples, adaptive threshold, time limit; EEVEE: render samples) and the render-level face count.
+
+**Render time is not estimated from settings.** It depends on the hardware and scene content, and no settings-based formula can be proved. The message says so and points to the opt-in test render (RPF-17), which times a real frame.
+
+**Not verified:**
+- that the render engine uses the render level: this is Blender's documented modifier behaviour; the count was proved at equal viewport level;
+- Cycles adaptive subdivision;
+- geometry added by other modifiers, instancing, particles and hair.

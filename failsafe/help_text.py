@@ -159,4 +159,15 @@ HELP = {
          "isn't in this Blender's colour configuration (a file made with another "
          "OCIO config) is decoded with the default space. Failsafe checks every material "
          "that renders."),
+    41: ("The textures and geometry a render uses must fit in memory. Failsafe adds up "
+         "a lower bound (each image at its stored size, plus base mesh geometry) and "
+         "warns when even that is more than this machine's RAM. A real render needs "
+         "more. GPU memory isn't read, so a large scene rendered on the GPU is "
+         "reported as couldn't verify."),
+    42: ("A Subdivision Surface or Multires modifier can render far more geometry than "
+         "the viewport shows when its Render level is higher. Failsafe counts the "
+         "faces at render level exactly and warns when they are many times the "
+         "viewport's. It also sums up the workload (frames, resolution, samples). "
+         "Render time depends on the hardware, so it isn't estimated from settings: "
+         "the test render times a real frame."),
 }

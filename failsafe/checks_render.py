@@ -1662,20 +1662,31 @@ def _engine_target(engine):
     return None
 
 
+def _muted_output_mode(engine, version=None):
+    """How the engine treats an output node with ``mute`` set (measured with real
+    renders, research/RPF_TABLE_STAKES.md "RPF-08c"; 5.x can't set the flag, but
+    keeps it from a file saved by 4.x, tests/fixtures/rpf08_muted):
+    "pick_black": Cycles still picks it and renders nothing from it;
+    "skip": EEVEE before 5.0 passes over it;
+    "ignore": EEVEE from 5.0 uses it as if it weren't muted."""
+    if engine == "CYCLES":
+        return "pick_black"
+    v = tuple((version or bpy.app.version)[:2])
+    return "skip" if v < (5, 0) else "ignore"
+
+
 def render_output(tree, engine, kind="OUTPUT_MATERIAL"):
     """The output node the engine renders from, as Blender picks it (measured,
     research/RPF_TABLE_STAKES.md "RPF-08c"): an output targeted at this engine wins
     over an "All" output, even an active one; among outputs with the same target the
     active one wins, else the first. An output targeted only at the other engine is
-    never used. None: no output fits, so the tree renders nothing.
-
-    A muted output (Blender 4.2/4.5; 5.x doesn't keep mute on outputs) is skipped by
-    EEVEE, but Cycles still picks it and renders nothing from it (CI runs
-    49556718086 / 49556739510): see _output_empty."""
+    never used. None: no output fits, so the tree renders nothing. Muted outputs:
+    see _muted_output_mode."""
     tgt = _engine_target(engine)
+    skip_muted = _muted_output_mode(engine) == "skip"
     best = None
     for n in tree.nodes:
-        if n.type != kind or (n.mute and tgt != "CYCLES"):
+        if n.type != kind or (n.mute and skip_muted):
             continue
         t = getattr(n, "target", "ALL")
         if t not in ("ALL", tgt):
@@ -1694,7 +1705,9 @@ def render_output(tree, engine, kind="OUTPUT_MATERIAL"):
 
 def _output_empty(tree, engine, kind, sockets):
     out = render_output(tree, engine, kind)
-    if out is None or out.mute:
+    if out is None:
+        return True
+    if out.mute and _muted_output_mode(engine) == "pick_black":
         return True
     return not any(s.is_linked for s in out.inputs if s.name in sockets)
 
@@ -1889,3 +1902,367 @@ def c40_material_health(ctx, mk):
     if not out and checked:
         return [mk(Status.PASS, "Materials are wired to render as built.")]
     return out
+
+
+# ---- #41 memory floor (RPF-16 memory part) -----------------------------------
+# A LOWER bound on the memory a render needs: every image texture the render uses,
+# at its stored size (width x height x channels, 2 bytes per channel for float
+# images, 1 otherwise; read from the file header, never by loading the image), plus
+# mesh geometry (12 bytes per vertex position, 12 per triangle; at render
+# subdivision level when that count is exact, see #42). Real renders use more (research/RPF_TABLE_STAKES.md, "RPF-16
+# memory"; memory_floor_tests re-proves floor <= measured peak on every CI version).
+# Judged against this machine's physical RAM: a floor above it is proven not to
+# fit -> WARNING (never FAIL on an estimate). GPU memory isn't read (that would mean
+# starting the GPU), so a GPU render whose floor exceeds Blender's minimum supported
+# GPU memory is Couldn't verify.
+
+_MIN_GPU_BYTES = 2 * 1024 ** 3    # Blender's minimum supported GPU memory
+
+
+def total_ram():
+    """Physical RAM of this machine in bytes, or None when it can't be read."""
+    try:
+        if os.name == "nt":
+            import ctypes
+
+            class _MS(ctypes.Structure):
+                _fields_ = [("dwLength", ctypes.c_ulong),
+                            ("dwMemoryLoad", ctypes.c_ulong),
+                            ("ullTotalPhys", ctypes.c_ulonglong),
+                            ("ullAvailPhys", ctypes.c_ulonglong),
+                            ("ullTotalPageFile", ctypes.c_ulonglong),
+                            ("ullAvailPageFile", ctypes.c_ulonglong),
+                            ("ullTotalVirtual", ctypes.c_ulonglong),
+                            ("ullAvailVirtual", ctypes.c_ulonglong),
+                            ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+            st = _MS()
+            st.dwLength = ctypes.sizeof(_MS)
+            if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+                return None
+            return int(st.ullTotalPhys)
+        n = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+        return int(n) if n > 0 else None
+    except Exception:
+        return None
+
+
+def _tree_images(tree, out, _seen=None):
+    _seen = set() if _seen is None else _seen
+    if tree is None or tree.as_pointer() in _seen:
+        return
+    _seen.add(tree.as_pointer())
+    for n in tree.nodes:
+        img = getattr(n, "image", None) if n.type in ("TEX_IMAGE",
+                                                       "TEX_ENVIRONMENT") else None
+        if img is not None:
+            out[img.as_pointer()] = img
+        g = _group_tree(n)
+        if g is not None:
+            _tree_images(g, out, _seen)
+
+
+def _header_dims(data):
+    """(width, height, channels, bytes per channel at least) from the first bytes of
+    a PNG, JPEG or OpenEXR file, or None. Parsed here, so the image itself is never
+    loaded: loading an image through Blender (even reading ``Image.size``) assigns
+    it a colour space and can change the render (measured, RPF-16)."""
+    import struct
+    try:
+        if data[:8] == b"\x89PNG\r\n\x1a\n" and data[12:16] == b"IHDR":
+            w, h = struct.unpack(">II", data[16:24])
+            depth, ctype = data[24], data[25]
+            ch = {0: 1, 2: 3, 3: 3, 4: 2, 6: 4}.get(ctype)
+            return (w, h, ch, 2 if depth == 16 else 1) if ch else None
+        if data[:2] == b"\xff\xd8":
+            i = 2
+            while i + 9 < len(data):
+                if data[i] != 0xFF:
+                    i += 1
+                    continue
+                mk = data[i + 1]
+                if mk in (0xD8, 0x01) or 0xD0 <= mk <= 0xD7:
+                    i += 2
+                    continue
+                ln = struct.unpack(">H", data[i + 2:i + 4])[0]
+                if 0xC0 <= mk <= 0xCF and mk not in (0xC4, 0xC8, 0xCC):
+                    h, w = struct.unpack(">HH", data[i + 5:i + 9])
+                    return (w, h, data[i + 9], 1)
+                i += 2 + ln
+            return None
+        if data[:4] == b"\x76\x2f\x31\x01":
+            i, chans, win = 8, None, None
+            while i < len(data) and data[i] != 0:
+                e = data.index(b"\0", i)
+                name = data[i:e]
+                t = data.index(b"\0", e + 1)
+                size = struct.unpack("<i", data[t + 1:t + 5])[0]
+                val = data[t + 5:t + 5 + size]
+                if name == b"channels":
+                    chans, j = [], 0
+                    while j < len(val) and val[j] != 0:
+                        k = val.index(b"\0", j)
+                        chans.append(struct.unpack("<i", val[k + 1:k + 5])[0])
+                        j = k + 17
+                elif name == b"dataWindow":
+                    win = struct.unpack("<iiii", val[:16])
+                i = t + 5 + size
+            if chans and win:
+                per = 2 if all(c == 1 for c in chans) else 4
+                return (win[2] - win[0] + 1, win[3] - win[1] + 1, len(chans), per)
+    except Exception:
+        return None
+    return None
+
+
+def image_floor_bytes(img):
+    """Lower bound on the memory an image texture takes in the render, or None when
+    it can't be known without loading the image (which Failsafe never does)."""
+    try:
+        if getattr(img, "has_data", False) and img.source in ("FILE", "GENERATED"):
+            # already in memory: reading it loads nothing
+            per = img.channels * (2 if img.is_float else 1)
+            w, h = img.size[:]
+            return int(w) * int(h) * per
+        if img.source == "GENERATED":
+            fl = getattr(img, "use_generated_float",
+                         getattr(img, "generated_float", False))
+            return int(img.generated_width) * int(img.generated_height) * 4 * (
+                2 if fl else 1)
+        if img.source != "FILE":
+            return None        # tiles, sequences, movies: not read
+        if img.packed_file is not None:
+            data = bytes(img.packed_file.data[:1 << 20])
+        else:
+            path = bpy.path.abspath(img.filepath, library=img.library)
+            with open(path, "rb") as fh:
+                data = fh.read(1 << 20)
+    except Exception:
+        return None
+    dims = _header_dims(data)
+    if dims is None:
+        return None
+    w, h, ch, per = dims
+    return int(w) * int(h) * int(ch) * int(per)
+
+
+def memory_floor(scene):
+    """(bytes, images, mesh bytes): the lower bound and what it is made of. Images
+    are (bytes, name), largest first; an image whose size can't be read without
+    loading it comes last with 0 bytes and is not counted."""
+    layers = [v for v in scene.view_layers if getattr(v, "use", True)] or \
+        list(scene.view_layers)[:1]
+    lflags = [_layer_collection_flags(v) for v in layers]
+    imgs, meshes, mats = {}, {}, {}
+    for o in scene.objects:
+        if not any(_object_renders(o, f) for f in lflags):
+            continue
+        if o.type == "MESH" and o.data is not None:
+            # one per mesh, unless its modifiers differ (subdivision counts per object)
+            key = o.data.as_pointer() if not o.modifiers else o.as_pointer()
+            meshes[key] = o
+        for slot in getattr(o, "material_slots", []):
+            m = slot.material
+            if m is not None and getattr(m, "node_tree", None) is not None:
+                mats[m.as_pointer()] = m
+        for md in o.modifiers:
+            if md.type == "NODES" and md.show_render:
+                for m in _modifier_materials(md):
+                    if getattr(m, "node_tree", None) is not None:
+                        mats[m.as_pointer()] = m
+    objs = list(meshes.values())
+    for m in mats.values():
+        _tree_images(m.node_tree, imgs)
+    w = scene.world
+    if w is not None and getattr(w, "node_tree", None) is not None:
+        _tree_images(w.node_tree, imgs)
+    total = 0
+    img_rows, skipped = [], []
+    for img in imgs.values():
+        b = image_floor_bytes(img)
+        if b is None:
+            skipped.append((0, img.name))
+            continue
+        total += b
+        img_rows.append((b, img.name))
+    mesh_bytes = 0
+    for o in objs:
+        me = o.data
+        tris = max(0, len(me.loops) - 2 * len(me.polygons))
+        base = 12 * len(me.vertices) + 12 * tris
+        sub = subdivided_faces(o, scene, True)
+        # each subdivided face is a quad: two triangles of 12 bytes of indices
+        mesh_bytes += max(base, 24 * sub) if sub is not None else base
+    total += mesh_bytes
+    img_rows.sort(reverse=True)
+    return total, img_rows + skipped, mesh_bytes
+
+
+def _size(b):
+    gib = 1024.0 ** 3
+    return "%.2f GB" % (b / gib) if b >= gib else "%d MB" % round(b / 1024.0 ** 2)
+
+
+def _renders_on_gpu(scene):
+    eng = scene.render.engine
+    if eng.startswith("BLENDER_EEVEE"):
+        return True
+    if eng == "CYCLES":
+        cy = getattr(scene, "cycles", None)
+        return getattr(cy, "device", "CPU") == "GPU" and not gpu_request_falls_back(
+            scene)
+    return False
+
+
+@check(41, "The scene fits in memory", GROUP_RENDER,
+       name_warn="The scene won't fit in this machine's memory",
+       name_unknown="GPU memory couldn't be checked")
+def c41_memory_floor(ctx, mk):
+    if _role(ctx) != ROLE_RENDER:
+        return []
+    scene = ctx.scene
+    if scene.render.engine not in ("CYCLES",) and \
+            not scene.render.engine.startswith("BLENDER_EEVEE"):
+        return []
+    need, imgs, mesh_b = memory_floor(scene)
+    gib = 1024.0 ** 3
+    top = ", ".join("'%s' %s" % (n, _size(b)) for b, n in imgs[:3] if b)
+    skipped = [n for b, n in imgs if not b]
+    what = "image textures and geometry alone need at least %s%s%s" % (
+        _size(need), (" (largest: %s)" % top) if top else "",
+        ("; not counted: %s, whose size can't be read without loading it"
+         % _names(skipped)) if skipped else "")
+    ram = total_ram()
+    if ram is None:
+        return [mk(Status.UNKNOWN, "This machine's memory couldn't be read; the %s."
+                   % what)]
+    if need > ram:
+        return [mk(Status.WARNING, "The %s, more than this machine's %.1f GB of RAM. "
+                   "Real use is higher still, so the render will swap heavily or "
+                   "fail." % (what, ram / gib),
+                   hint="Use smaller or fewer textures (or Simplify > Texture Limit), "
+                        "or render on a machine with more memory.")]
+    if _renders_on_gpu(scene) and need > _MIN_GPU_BYTES:
+        return [mk(Status.UNKNOWN, "This render runs on the GPU and the %s. GPU memory "
+                   "isn't read (that would mean starting the GPU), so whether it fits "
+                   "couldn't be verified." % what,
+                   hint="Check your GPU's memory, or use Simplify > Texture Limit.")]
+    return [mk(Status.PASS, "No sign the scene is too big: the %s (a lower bound), "
+               "within this machine's %.1f GB of RAM%s." % (
+                   what, ram / gib, " and the smallest GPU Blender supports"
+                   if _renders_on_gpu(scene) else ""))]
+
+
+# ---- #42 render geometry and workload (RPF-18) -------------------------------
+# Advisory, never blocks a render (RPF-18). Render-level geometry is COUNTED, not
+# guessed: a Subdivision Surface or Multires modifier at level L turns a face with
+# n corners into n * 4^(L-1) faces (Catmull-Clark; exact for quads, triangles and
+# n-gons, proved against Blender's evaluated mesh by workload_tests). The count is
+# exact only when subdivision modifiers are the only render modifiers, so objects
+# with any other render modifier are reported as not counted, never guessed.
+# Render time is not estimated from settings (it depends on the hardware); the
+# opt-in test render (RPF-17) times a real frame.
+
+_BLOAT_RATIO = 4          # render geometry this many times the viewport's ...
+_BLOAT_FACES = 1000000    # ... and at least this many faces -> WARNING
+
+_SUBD = ("SUBSURF", "MULTIRES")
+
+
+def _subd_level(md, scene, render):
+    lv = md.render_levels if render else md.levels
+    if getattr(scene.render, "use_simplify", False):
+        cap = scene.render.simplify_subdivision_render if render else \
+            scene.render.simplify_subdivision
+        lv = min(lv, cap)
+    return max(0, int(lv))
+
+
+def subdivided_faces(o, scene, render=True):
+    """Faces of a mesh object after its subdivision modifiers at render (or
+    viewport) levels, or None when another modifier makes the count unknowable."""
+    me = o.data if o.type == "MESH" else None
+    if me is None:
+        return None
+    total = 0
+    for md in o.modifiers:
+        on = md.show_render if render else md.show_viewport
+        if not on:
+            continue
+        if md.type not in _SUBD:
+            return None
+        total += _subd_level(md, scene, render)
+    if total == 0:
+        return len(me.polygons)
+    corners = len(me.loops)
+    return corners * 4 ** (total - 1)
+
+
+def render_geometry(scene):
+    """[(object name, viewport faces, render faces)] for rendered meshes whose count
+    is exact, and the names of those that can't be counted."""
+    layers = [v for v in scene.view_layers if getattr(v, "use", True)] or \
+        list(scene.view_layers)[:1]
+    lflags = [_layer_collection_flags(v) for v in layers]
+    rows, unknown = [], []
+    for o in scene.objects:
+        if o.type != "MESH" or not any(_object_renders(o, f) for f in lflags):
+            continue
+        r = subdivided_faces(o, scene, True)
+        if r is None:
+            unknown.append(o.name)
+            continue
+        v = subdivided_faces(o, scene, False)
+        rows.append((o.name, v, r))
+    return rows, unknown
+
+
+def _samples(scene):
+    eng = scene.render.engine
+    if eng == "CYCLES":
+        cy = scene.cycles
+        txt = "%d samples" % cy.samples
+        if getattr(cy, "use_adaptive_sampling", False):
+            txt += " (adaptive, noise threshold %g)" % cy.adaptive_threshold
+        if getattr(cy, "time_limit", 0):
+            txt += ", time limit %gs" % cy.time_limit
+        return txt
+    ee = getattr(scene, "eevee", None)
+    n = getattr(ee, "taa_render_samples", None)
+    return ("%d samples" % n) if n else "samples not known"
+
+
+@check(42, "Render geometry and workload are as expected", GROUP_RENDER,
+       name_warn="The render has far more geometry than the viewport shows")
+def c42_workload(ctx, mk):
+    if _role(ctx) != ROLE_RENDER:
+        return []
+    scene = ctx.scene
+    if scene.render.engine not in ("CYCLES",) and \
+            not scene.render.engine.startswith("BLENDER_EEVEE"):
+        return []
+    rows, unknown = render_geometry(scene)
+    out = []
+    for name, v, r in rows:
+        if r >= _BLOAT_FACES and r >= _BLOAT_RATIO * max(v, 1):
+            out.append(mk(Status.WARNING, "'%s' renders %s faces, %d times what the "
+                          "viewport shows (%s): its subdivision render level is higher "
+                          "than its viewport level." % (
+                              name, "{:,}".format(r), r // max(v, 1),
+                              "{:,}".format(v)), object_name=name,
+                          hint="Lower the modifier's Render level, or use Simplify > "
+                               "Max Subdivision, if that detail isn't needed."))
+    if out:
+        return out
+    pct = scene.render.resolution_percentage / 100.0
+    w = int(scene.render.resolution_x * pct)
+    h = int(scene.render.resolution_y * pct)
+    n = len(range(scene.frame_start, scene.frame_end + 1, max(1, scene.frame_step)))
+    faces = sum(r for _n, _v, r in rows)
+    msg = ("Workload: %d frame%s at %dx%d, %s; %s faces at render level%s. Render "
+           "time isn't estimated from settings (it depends on the hardware): the "
+           "test render times a real frame." % (
+               n, "" if n == 1 else "s", w, h, _samples(scene),
+               "{:,}".format(faces),
+               (" (not counted, other modifiers: %s)" % _names(unknown))
+               if unknown else ""))
+    return [mk(Status.PASS, msg)]

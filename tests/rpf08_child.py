@@ -154,7 +154,7 @@ def main():
         m = material(outs)
         plane(sc, m)
         used = cr.render_output(m.node_tree, eng)
-        rec = {"predicted": ("black" if used is None or used.mute
+        rec = {"predicted": ("black" if cr.material_renders_black(m, eng)
                              else used["fs_colour"]),
                "muted": [n.mute for n in m.node_tree.nodes
                          if n.type == "OUTPUT_MATERIAL"],
@@ -355,7 +355,7 @@ def mutedcheck(blend, eng):
     rec = {"saved_by": list(bpy.data.version),
            "muted": [n.mute for n in m.node_tree.nodes
                      if n.type == "OUTPUT_MATERIAL"],
-           "predicted": ("black" if used is None or used.mute
+           "predicted": ("black" if cr.material_renders_black(m, sc.render.engine)
                          else used["fs_colour"]),
            "c40": c40()}
     with open(OUT, "w", encoding="utf-8") as fh:

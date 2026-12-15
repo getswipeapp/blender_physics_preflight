@@ -4957,8 +4957,8 @@ def gate_selfcheck_tests():
     finally:
         gc.REGISTERED_CHECKS = real
     res.append(("gate_check: the declared complete-report count is restored to the "
-                "product's 40 after the 27-check self-test fixture",
-                gc.REGISTERED_CHECKS == 40 and real == 40, gc.REGISTERED_CHECKS, 40))
+                "product's 42 after the 27-check self-test fixture",
+                gc.REGISTERED_CHECKS == 42 and real == 42, gc.REGISTERED_CHECKS, 42))
     return res
 
 
@@ -10324,9 +10324,9 @@ def render_readiness_tests():
     # ---------------- registry / docs -----------------------------------------
     from failsafe import help_text
     ids = [m.id for m in eng.CHECKS if m.group == eng.GROUP_RENDER]
-    add("the Render Readiness group is #28-#40, each with a 'why' line",
-        ids == list(range(28, 41)) and all(i in help_text.HELP for i in ids), ids,
-        list(range(28, 41)))
+    add("the Render Readiness group is #28-#42, each with a 'why' line",
+        ids == list(range(28, 43)) and all(i in help_text.HELP for i in ids), ids,
+        list(range(28, 43)))
     return out
 
 
@@ -11240,6 +11240,356 @@ def rpf08_ocio_tests():
     return out
 
 
+def memory_floor_tests():
+    """RPF-16 memory part, check #41. The memory floor is a LOWER bound: on every CI
+    version a child Blender per case measures its own peak memory around a real
+    Cycles render, and the floor must not exceed what the case added over an empty
+    scene. The judgement (RAM read, WARNING above RAM, Couldn't verify for a large
+    GPU render, never FAIL) is unit-tested in this process."""
+    import json
+    import shutil
+    import subprocess
+    import tempfile as _tf
+    from failsafe import engine as eng, checks_render as cr
+    out = []
+
+    def add(label, ok, got, want):
+        out.append(("RPF-16 " + label, bool(ok), got, want))
+
+    ver = "%d.%d" % tuple(bpy.app.version[:2])
+    gib = 1024.0 ** 3
+    helper = os.path.join(HERE, "rpf16_child.py")
+    d = _tf.mkdtemp(prefix="fs_rpf16_")
+    try:
+        ram = cr.total_ram()
+        add("this machine's RAM is read (%s)" % sys.platform,
+            ram is not None and gib <= ram <= 64 * 1024 * gib,
+            None if ram is None else round(ram / gib, 1), "1 GB .. 64 TB")
+        rec = {}
+        for case in ("empty", "byte", "float", "mesh"):
+            j = os.path.join(d, case + ".json")
+            pr = subprocess.run([bpy.app.binary_path, "-b", "--factory-startup",
+                                 "-P", helper, "--", case, d, j],
+                                capture_output=True, timeout=900)
+            try:
+                rec[case] = json.load(open(j, encoding="utf-8"))
+            except Exception:
+                rec[case] = {"error": (pr.stderr or pr.stdout or b"").decode(
+                    "utf-8", "replace").strip().splitlines()[-3:]}
+        base = rec["empty"].get("peak")
+        for case, what in (("byte", "a 4096x4096 8-bit RGBA image"),
+                           ("float", "a 4096x4096 float RGBA image"),
+                           ("mesh", "a 1M-vertex mesh")):
+            r = rec[case]
+            fl, pk = r.get("floor"), r.get("peak")
+            added = (pk - base) if (pk and base) else None
+            add("ground truth (%s): the floor for %s is a lower bound of what the "
+                "render really added" % (ver, what),
+                bool(fl) and added is not None and fl <= added,
+                (fl and round(fl / 2 ** 20), added and round(added / 2 ** 20)),
+                "floor MB <= added MB")
+            st = [x[0] for x in r.get("c41", [])]
+            add("#41 passes %s on this CI machine" % what, st == ["PASS"],
+                (st, (r.get("c41") or [["", ""]])[0][1][:90]), ["PASS"])
+        add("floor sizes: 8-bit RGBA = 4 B/px, float RGBA = 8 B/px (2 B per channel)",
+            rec["byte"].get("floor", 0) - rec["byte"].get("mesh_floor", 0) ==
+            4096 * 4096 * 4 and
+            rec["float"].get("floor", 0) - rec["float"].get("mesh_floor", 0) ==
+            4096 * 4096 * 8,
+            (rec["byte"].get("floor"), rec["float"].get("floor")), "exact")
+
+        # Units: the judgement, in this process.
+        fixtures.reset()
+        sc = bpy.context.scene
+        sc.render.engine = "CYCLES"
+        sc.cycles.device = "CPU"
+        img = bpy.data.images.new("FS41", 1024, 1024, float_buffer=True)
+        m = bpy.data.materials.new("M41")
+        m.use_nodes = True
+        t = m.node_tree.nodes.new("ShaderNodeTexImage")
+        t.image = img
+        me = bpy.data.meshes.new("P41")
+        me.from_pydata([(-1, -1, 0), (1, -1, 0), (1, 1, 0), (-1, 1, 0)], [],
+                       [(0, 1, 2, 3)])
+        ob = bpy.data.objects.new("P41", me)
+        sc.collection.objects.link(ob)
+        me.materials.append(m)
+        fl, imgs, _mb = cr.memory_floor(sc)
+        add("unit: the floor counts an image the render uses (1024^2 float RGBA)",
+            fl >= 1024 * 1024 * 4 * 2 and imgs and imgs[0][1] == "FS41", (fl, imgs[:1]),
+            ">= 8 MB, FS41")
+
+        def res41():
+            res = eng.run_all(bpy.context)
+            return worst_for_check(res, 41), " ".join(r.message for r in res
+                                                      if r.check_id == 41)
+
+        real_ram, real_min = cr.total_ram, cr._MIN_GPU_BYTES
+        try:
+            cr.total_ram = lambda: 1024 * 1024
+            st, msg = res41()
+            add("unit: a floor above this machine's RAM is a WARNING naming the image "
+                "(never a FAIL)", st == Status.WARNING and "FS41" in msg,
+                (st, msg[:90]), "WARNING")
+            cr.total_ram = lambda: None
+            st, msg = res41()
+            add("unit: RAM that can't be read is Couldn't verify", st == Status.UNKNOWN,
+                (st, msg[:80]), "UNKNOWN")
+            cr.total_ram = real_ram
+            cr._MIN_GPU_BYTES = 1024
+            st, msg = res41()
+            add("unit: a CPU render isn't judged against GPU memory", st == Status.PASS,
+                (st, msg[:80]), "PASS")
+            sc.render.engine = "BLENDER_EEVEE_NEXT" if "BLENDER_EEVEE_NEXT" in {
+                e.identifier for e in sc.render.bl_rna.properties[
+                    "engine"].enum_items} else "BLENDER_EEVEE"
+            st, msg = res41()
+            add("unit: an EEVEE render whose floor exceeds the minimum GPU is Couldn't "
+                "verify", st == Status.UNKNOWN and "GPU" in msg, (st, msg[:80]),
+                "UNKNOWN")
+            cr._MIN_GPU_BYTES = real_min
+            st, msg = res41()
+            add("unit: an EEVEE render under Blender's minimum GPU memory passes",
+                st == Status.PASS, (st, msg[:80]), "PASS")
+            sc.render.engine = "CYCLES"
+            ob.hide_render = True
+            fl2, imgs2, _ = cr.memory_floor(sc)
+            add("unit: textures of an object hidden from render aren't counted",
+                not imgs2, imgs2, [])
+            ob.hide_render = False
+            sc.render.engine = "BLENDER_WORKBENCH"
+            st, msg = res41()
+            add("unit: Workbench isn't judged", st is None, st, None)
+            sc.render.engine = "CYCLES"
+
+            # Sizes come from the file header: the scan never loads an image (loading
+            # one through Blender assigns it a colour space and can change the render;
+            # found when #41 first read Image.size and rpf08_ocio_tests caught it).
+            hdr = {}
+            for fmt, ext, depth, fl in (("PNG", "png", "8", False),
+                                        ("PNG", "png", "16", False),
+                                        ("JPEG", "jpg", "8", False),
+                                        ("OPEN_EXR", "exr", "16", True),
+                                        ("OPEN_EXR", "exr", "32", True),
+                                        ("TARGA", "tga", "8", False)):
+                src = bpy.data.images.new("h_%s_%s" % (ext, depth), 37, 23,
+                                          alpha=True, float_buffer=fl)
+                f = os.path.join(d, "h_%s_%s.%s" % (ext, depth, ext))
+                scn = bpy.context.scene
+                scn.render.image_settings.file_format = fmt
+                try:
+                    scn.render.image_settings.color_depth = depth
+                except Exception:
+                    pass
+                scn.render.image_settings.color_mode = "RGB" if fmt == "JPEG" else "RGBA"
+                src.save_render(f, scene=scn)
+                bpy.data.images.remove(src)
+                hdr[(ext, depth)] = cr._header_dims(open(f, "rb").read(1 << 20))
+            scn.render.image_settings.file_format = "PNG"
+            add("unit: header sizes read without loading: PNG 8/16-bit, JPEG, EXR "
+                "half/float (37x23)",
+                hdr[("png", "8")] == (37, 23, 4, 1) and
+                hdr[("png", "16")] == (37, 23, 4, 2) and
+                hdr[("jpg", "8")] == (37, 23, 3, 1) and
+                hdr[("exr", "16")] == (37, 23, 4, 2) and
+                hdr[("exr", "32")] == (37, 23, 4, 4), hdr, "exact")
+            add("unit: a format whose header isn't parsed (TGA) is not counted, never "
+                "guessed", hdr[("tga", "8")] is None, hdr[("tga", "8")], None)
+            ld = bpy.data.images.load(os.path.join(d, "h_png_8.png"))
+            tg = bpy.data.images.load(os.path.join(d, "h_tga_8.tga"))
+            t.image = ld
+            t2 = m.node_tree.nodes.new("ShaderNodeTexImage")
+            t2.image = tg
+            cs0 = ld.colorspace_settings.name
+            st, msg = res41()
+            add("guard: the scan loads no image (has_data stays False, colour space "
+                "unchanged)", not ld.has_data and not tg.has_data and
+                ld.colorspace_settings.name == cs0, (ld.has_data, tg.has_data,
+                                                     ld.colorspace_settings.name),
+                (False, False, cs0))
+            fl3, imgs3, _ = cr.memory_floor(sc)
+            add("unit: the PNG is counted from its header, the TGA is named as not "
+                "counted", (37 * 23 * 4, ld.name) in imgs3 and (0, tg.name) in imgs3
+                and "not counted" in msg and tg.name in msg, (imgs3, msg[-90:]),
+                "PNG counted, TGA named")
+            md = ob.modifiers.new("S", "SUBSURF")
+            md.levels, md.render_levels = 0, 3
+            fl4, _i, mb4 = cr.memory_floor(sc)
+            add("unit: the floor counts geometry at render subdivision level (4 corners "
+                "* 4^2 quads * 24 B)", mb4 == 24 * 4 * 16, mb4, 24 * 4 * 16)
+        finally:
+            cr.total_ram, cr._MIN_GPU_BYTES = real_ram, real_min
+            fixtures.reset()
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+    return out
+
+
+def rpf08_muted_tests():
+    """RPF-08c, check #40: a muted Material Output in a file saved by Blender 4.2.9
+    and 4.5.9 (tests/fixtures/rpf08_muted; 5.x can't set mute on an output, but
+    keeps it from such a file). Each fixture is opened on THIS version in Cycles and
+    EEVEE in a child Blender and rendered; the colour Failsafe predicts must be the
+    colour Blender renders, and #40 must FAIL exactly the black ones. EEVEE is
+    excepted only on GPU-less Windows CI."""
+    import json
+    import shutil
+    import subprocess
+    import tempfile as _tf
+    out = []
+
+    def add(label, ok, got, want):
+        out.append(("RPF-08c " + label, bool(ok), got, want))
+
+    ver = "%d.%d" % tuple(bpy.app.version[:2])
+    helper = os.path.join(HERE, "rpf08_child.py")
+    fx = os.path.join(HERE, "fixtures", "rpf08_muted")
+    d = _tf.mkdtemp(prefix="fs_rpf08m_")
+    win = sys.platform == "win32"
+
+    def colour(p):
+        if not p:
+            return None
+        if max(p) < 0.05:
+            return "black"
+        return "red" if p[0] > p[1] else "green"
+
+    try:
+        for saved in ("4.2.9", "4.5.9"):
+            for name in ("muted_cycles", "muted_eevee", "muted_all_only"):
+                src = os.path.join(fx, saved, name + ".blend")
+                for eng in ("CYCLES", "EEVEE"):
+                    blend = os.path.join(d, "%s_%s_%s.blend" % (saved, name, eng))
+                    shutil.copyfile(src, blend)     # never render from the fixture dir
+                    j = blend + ".json"
+                    try:
+                        subprocess.run([bpy.app.binary_path, "-b", "--factory-startup",
+                                        "-P", helper, "--", "mutedcheck", blend, eng, j],
+                                       capture_output=True, timeout=600)
+                        r = json.load(open(j, encoding="utf-8"))
+                    except Exception as exc:
+                        r = {"error": str(exc)}
+                    label = "%s-saved '%s' opened in %s, %s" % (saved, name, ver, eng)
+                    if eng == "EEVEE" and win and "pixel" not in r:
+                        add(label + ": EEVEE can't render on GPU-less Windows CI; "
+                            "proved on macOS and Linux", True, r.get("error") or
+                            r.get("render_error"), "no render here")
+                        continue
+                    got = colour(r.get("pixel"))
+                    st = [x[0] for x in r.get("c40", [])]
+                    black = got == "black"
+                    ok = got is not None and got == r.get("predicted") and \
+                        (("FAIL" in st) if black else ("FAIL" not in st))
+                    add("%s: Blender renders %s, Failsafe predicts %s; #40 %s" % (
+                        label, got, r.get("predicted"),
+                        "FAILs" if black else "doesn't FAIL"), ok,
+                        (r.get("pixel"), r.get("predicted"), st,
+                         "mute kept: %s" % r.get("muted")), got)
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+    return out
+
+
+def workload_tests():
+    """RPF-18, check #42: render-level geometry and workload. The face count at a
+    subdivision level is exact (n corners -> n * 4^(L-1) quads); here it is proved
+    against Blender's evaluated mesh for quads, triangles, n-gons and mixed meshes,
+    Subdivision Surface and Multires, levels 1-3. Advisory: never a FAIL."""
+    from failsafe import engine as eng, checks_render as cr
+    out = []
+
+    def add(label, ok, got, want):
+        out.append(("RPF-18 " + label, bool(ok), got, want))
+
+    def res42():
+        res = eng.run_all(bpy.context)
+        return worst_for_check(res, 42), " ".join(r.message for r in res
+                                                  if r.check_id == 42)
+
+    fixtures.reset()
+    sc = bpy.context.scene
+    sc.render.engine = "CYCLES"
+    try:
+        def make(kind):
+            for o in list(bpy.data.objects):
+                bpy.data.objects.remove(o)
+            if kind == "cube":
+                bpy.ops.mesh.primitive_cube_add()
+            elif kind == "ico":
+                bpy.ops.mesh.primitive_ico_sphere_add(subdivisions=1)
+            elif kind == "ngon":
+                bpy.ops.mesh.primitive_circle_add(vertices=7, fill_type="NGON")
+            else:
+                bpy.ops.mesh.primitive_cone_add(vertices=8)
+            return bpy.context.active_object
+
+        for mod in ("SUBSURF", "MULTIRES"):
+            bad = []
+            for kind in ("cube", "ico", "ngon", "cone"):
+                for lv in (1, 2, 3):
+                    ob = make(kind)
+                    if mod == "SUBSURF":
+                        md = ob.modifiers.new("S", "SUBSURF")
+                    else:
+                        md = ob.modifiers.new("M", "MULTIRES")
+                        bpy.context.view_layer.objects.active = ob
+                        for _ in range(lv):
+                            bpy.ops.object.multires_subdivide(modifier="M",
+                                                              mode="CATMULL_CLARK")
+                    md.levels = md.render_levels = lv
+                    ev = ob.evaluated_get(bpy.context.evaluated_depsgraph_get())
+                    real = len(ev.data.polygons)
+                    est = cr.subdivided_faces(ob, sc, render=True)
+                    if real != est:
+                        bad.append((kind, lv, real, est))
+            add("the render-level face count equals Blender's evaluated mesh (%s, "
+                "quads/tris/n-gons/mixed, levels 1-3)" % mod, not bad, bad, [])
+        ob = make("cube")
+        md = ob.modifiers.new("S", "SUBSURF")
+        md.levels = md.render_levels = 3
+        sc.render.use_simplify = True
+        sc.render.simplify_subdivision = 1
+        ev = ob.evaluated_get(bpy.context.evaluated_depsgraph_get())
+        add("Simplify's Max Subdivision caps the level (viewport, evaluated)",
+            len(ev.data.polygons) == cr.subdivided_faces(ob, sc, render=False) == 24,
+            (len(ev.data.polygons), cr.subdivided_faces(ob, sc, render=False)), 24)
+        sc.render.use_simplify = False
+        ob.modifiers.new("A", "ARRAY")
+        add("another render modifier makes the count unknown (None), never guessed",
+            cr.subdivided_faces(ob, sc) is None, cr.subdivided_faces(ob, sc), None)
+        st, msg = res42()
+        add("#42 names an object it couldn't count and still passes",
+            st == Status.PASS and "not counted" in msg and ob.name in msg,
+            (st, msg[-80:]), "PASS, named")
+        for o in list(bpy.data.objects):
+            bpy.data.objects.remove(o)
+        bpy.ops.mesh.primitive_grid_add(x_subdivisions=100, y_subdivisions=100)
+        g = bpy.context.active_object
+        md = g.modifiers.new("S", "SUBSURF")
+        md.levels, md.render_levels = 0, 4
+        st, msg = res42()
+        add("#42 WARNs (never FAILs) when render geometry is many times the "
+            "viewport's (2.56M faces vs 10k)", st == Status.WARNING and g.name in msg
+            and "2,560,000" in msg, (st, msg[:100]), "WARNING")
+        md.levels = 4
+        st, msg = res42()
+        add("#42 doesn't warn when the viewport shows the same level",
+            st == Status.PASS, (st, msg[:80]), "PASS")
+        sc.render.resolution_x, sc.render.resolution_y = 1920, 1080
+        sc.render.resolution_percentage = 50
+        sc.frame_start, sc.frame_end = 1, 10
+        st, msg = res42()
+        add("#42 reports the workload and says render time isn't estimated",
+            "10 frames at 960x540" in msg and "isn't estimated" in msg, msg[:140],
+            "frames, size, not estimated")
+        sc.render.engine = "BLENDER_WORKBENCH"
+        st, msg = res42()
+        add("Workbench isn't judged", st is None, st, None)
+    finally:
+        fixtures.reset()
+    return out
+
+
 def output_physics_render_tests():
     """#37 output safety (RPF-09) and #38 physics vs render (PHYS-05), each rule that
     depends on Blender behaviour proved with a REAL render on every CI version."""
@@ -11460,6 +11810,9 @@ EXPECTED_GROUP_COUNTS = {
     "rpf08_material_tests": 22,
     "rpf08_output_tests": 46,
     "rpf08_ocio_tests": 6,
+    "rpf08_muted_tests": 12,
+    "memory_floor_tests": 21,
+    "workload_tests": 9,
 }  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 1178
 
 
@@ -11598,6 +11951,9 @@ def main():
         ("rpf08_material_tests", rpf08_material_tests),
         ("rpf08_output_tests", rpf08_output_tests),
         ("rpf08_ocio_tests", rpf08_ocio_tests),
+        ("rpf08_muted_tests", rpf08_muted_tests),
+        ("memory_floor_tests", memory_floor_tests),
+        ("workload_tests", workload_tests),
     ]
     unit_results = []
     group_counts = {}
