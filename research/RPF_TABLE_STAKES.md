@@ -483,3 +483,60 @@ The count is exact only when subdivision modifiers are the **only** render modif
 - that the render engine uses the render level: this is Blender's documented modifier behaviour; the count was proved at equal viewport level;
 - Cycles adaptive subdivision;
 - geometry added by other modifiers, instancing, particles and hair.
+
+## RPF-17: the opt-in isolated test render (rev 30, 2026-12-15)
+
+`failsafe/test_render.py`, the **Test Render One Frame** button. It renders one frame in a separate Blender, to catch what a read-only scan can't (crashes, engine errors, add-ons that break during a render) and to time a real frame. Nothing starts it but the user; the test pins that a scan starts no process.
+
+**Isolation, and how it was found.** Each step below was measured on a test project whose render output, compositor File Output and two particle disk caches (one baked, one unbaked) all live inside the project folder. Without Failsafe, a plain render of that project writes its frame and File Output into the folder and rewrites the unbaked cache.
+
+1. **First design:** open the user's `.blend` in the child, switch disk caches to memory, redirect outputs.
+   - **Result: 20 cache files deleted.** Switching a cache from disk to memory deletes its files.
+2. **Second design:** the child saves itself into a throwaway folder before doing anything else.
+   - **Result: 19 files still deleted.** Merely **opening** a `.blend` with an unbaked disk cache resets it and deletes later frames, before any script runs.
+3. **Third design:** the parent saves a copy of the session (`save_as_mainfile(copy=True)`) and the child opens only the copy.
+   - **Result: 1 file rewritten.** **Any save of the session, even a copy, rewrites the current frame** of an unbaked disk cache.
+4. **Final design:** the parent writes the session's scenes and text blocks with `bpy.data.libraries.write(..., path_remap="ABSOLUTE")`. That is not a save.
+   - The copy lives in a throwaway folder, so disk caches resolve there.
+   - Baked cache files are copied next to it, to be read.
+   - The child redirects the render output, File Output nodes, the temp directory and unbaked fluid caches.
+   - An unbaked cache with an External path can't be redirected safely, so the test render **refuses to run**.
+   - **Result: the project folder is byte-identical afterwards** (every file's size, SHA-256 and mtime).
+
+**`test_render_tests` (13), re-proved on every CI version with real child Blenders:**
+- the plain-render ground truth above;
+- a pass at frame 10, and its frame equals a plain render of the original (pixel difference 0.0 locally);
+- the project byte-identical afterwards, with the outputs in the throwaway folder;
+- a real render error (no camera) reported as failed;
+- a crash in the child reported as crashed, with the parent still running;
+- a hang stopped at the timeout;
+- a movie output rendered as one PNG frame;
+- an unbaked External cache refused;
+- a scan never starts a process;
+- the render-time extrapolation.
+
+**Render time (closes the RPF-18 time question honestly).** A passed test render reports the frame's real time. The panel extrapolates frames × that time, labelled "a rough guide": frames differ.
+
+**Not isolated (stated in the module):**
+- Python the file itself runs (registered scripts, drivers, handlers) and add-ons that write files of their own. They run only if Blender's auto-run setting allows them, as in any render.
+- Window-manager data isn't copied, because only the scenes and what they use are written.
+
+## RPF-10: workflow profiles (rev 30, 2026-12-15)
+
+`failsafe/profiles.py`. A profile changes how findings **gate** for a kind of work, never what the checks measure:
+
+| Profile | Escalated (WARNING → FAIL) | This machine only (PASS → Couldn't verify) | Not part of the workflow (→ Not applicable, message keeps the old verdict) |
+|---|---|---|---|
+| default | — | — | — |
+| animation | #19 frames cached, #20 no gaps, #31 skip/overwrite | — | — |
+| still | — | — | #23 frame-rate baseline |
+| archviz | #33 viewport vs render, #40 materials | — | #23 |
+| farm | #22 cache in project, #24 cloud-synced cache, #28 external files, #34 portable paths | #36 disk space, #41 memory | — |
+| game | — | — | every render check |
+| print3d | #1 applied scale, #8 negative scale, #9 realistic size | — | every render check |
+
+**Rule: a profile never lowers a verdict silently.**
+- No profile turns a FAIL or WARNING into a PASS.
+- A FAIL changes only in a workflow the check is not part of, and there the message keeps what it would have been.
+- `--profile` works with the CLI's single-file scan. It is refused with `--batch`, because the isolated batch child (`batch.py`) is under the AUTO-05 review and is not changed.
+- The JSON schema is unchanged: the profile shows in the messages it changes, not in a new key, because the gate's key sets are closed.

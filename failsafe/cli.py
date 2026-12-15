@@ -40,12 +40,14 @@ def _parse_args(argv):
     """Parse the args that follow ``--`` on the Blender command line."""
     opts = {"format": "text", "strict": False, "batch": None,
             "isolated": True, "timeout": 300, "verify_hashes": False,
-            "manifest": None, "frames": None, "verify_manifest": None, "root": None}
+            "manifest": None, "frames": None, "verify_manifest": None, "root": None,
+            "profile": None}
     expect_batch = False
     expect_timeout = False
     expect = None           # an option that takes a value (CACHE-09/10)
     valued = {"--manifest": "manifest", "--frames": "frames",
-              "--verify-manifest": "verify_manifest", "--root": "root"}
+              "--verify-manifest": "verify_manifest", "--root": "root",
+              "--profile": "profile"}
     for a in argv:
         if expect is not None:
             opts[expect] = a
@@ -106,6 +108,14 @@ def _parse_args(argv):
         raise ValueError("--manifest/--verify-manifest can't be combined with --batch")
     if opts["manifest"] and opts["verify_manifest"]:
         raise ValueError("use either --manifest or --verify-manifest, not both")
+    if opts["profile"] is not None:
+        from . import profiles
+        opts["profile"] = profiles.get(opts["profile"])[0]
+        if opts["batch"]:
+            raise ValueError("--profile can't be combined with --batch yet")
+        if opts["manifest"] or opts["verify_manifest"]:
+            raise ValueError("--profile applies to a scan, not to "
+                             "--manifest/--verify-manifest")
     return opts
 
 
@@ -139,6 +149,8 @@ _HELP = (
     "  --json            machine-readable JSON report\n"
     "  --html            self-contained HTML report (single file; batch uses text/json)\n"
     "  --strict          treat WARNING as blocking (exit 1)\n"
+    "  --profile <name>  gate for a kind of work: default, animation, still,\n"
+    "                    archviz, farm, game, print3d (single-file scan only)\n"
     "  --batch <folder>  scan every .blend in a folder (recursively)\n"
     "  --timeout <secs>  per-file timeout in isolated batch mode (default 300)\n"
     "  --in-process      batch in one process (faster; NOT crash-isolated)\n"
@@ -244,6 +256,9 @@ def _scan_current(context, opts):
     """Scan the open file — every scene (PHYS-04). Returns (exit_code, output_string)."""
     hr = _hash_report(opts)
     results = engine.run_all(context, hash_verify=hr)
+    if opts.get("profile"):
+        from . import profiles
+        results = profiles.apply(results, opts["profile"])
     from . import cache_inspect as ci
     try:
         entries = ci.enumerate_all_caches(ci.scan_scenes(context))

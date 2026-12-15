@@ -21,5 +21,5 @@ license = [
 # files to verify them on disk, and copies the report to the clipboard on
 # request. (Blender requires these to be declared for marketplace review.)
 [permissions]
-files = "Read simulation cache files on disk to verify them"
+files = "Read simulation cache files to verify them; write reports and baselines where you choose, and the opt-in test render's files to a temporary folder"
 clipboard = "Copy the report to the clipboard on export"

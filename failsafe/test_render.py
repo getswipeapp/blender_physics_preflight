@@ -1,0 +1,320 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""RPF-17: the opt-in isolated test render.
+
+Renders ONE frame of a saved .blend in a separate Blender process, to catch what a
+read-only scan can't: runtime failures (a crash, an engine error, an add-on or
+driver that breaks during the render) and the real time a frame takes.
+
+It is opt-in only: no scan, check or render handler ever starts it. Isolation:
+
+  * the child never opens the user's .blend: it opens a copy of the session's
+    scenes written into a throwaway folder (see run_test_render for why);
+  * before rendering it points the render output, every compositor File Output
+    node and Blender's temporary directory at a throwaway folder;
+  * disk caches resolve next to the copy, so an unbaked cache written while the
+    frame is simulated lands in the throwaway folder; baked cache files are copied
+    there to be read; unbaked fluid domains get a throwaway cache directory. An
+    unbaked cache with an External path can't be redirected safely, so the test
+    render doesn't run at all;
+  * the child is crash-isolated and killed after ``timeout`` seconds.
+
+What it can't isolate: Python that the file itself runs (registered scripts,
+drivers, handlers) and add-ons that write files of their own. Those run only if
+Blender's own auto-run setting allows them, exactly as in a normal render.
+"""
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import time
+
+# The script the child Blender runs before rendering. It reads its settings from
+# the environment so nothing user-controlled is spliced into code.
+_CHILD = r'''
+import json, os, shutil, sys, time, traceback
+import bpy
+
+out_dir = os.environ["FS_TR_OUT"]
+res_path = os.environ["FS_TR_RESULT"]
+frame = os.environ.get("FS_TR_FRAME", "")
+res = {"stage": "opened", "redirected": []}
+
+def save():
+    with open(res_path, "w", encoding="utf-8") as fh:
+        json.dump(res, fh)
+
+try:
+    hook = os.environ.get("FS_TR_TEST_HOOK", "")
+    sc = bpy.context.scene
+    tmp = os.path.join(out_dir, "tmp")
+    os.makedirs(tmp, exist_ok=True)
+    bpy.context.preferences.filepaths.temporary_directory = tmp + os.sep
+    sc.render.filepath = os.path.join(out_dir, "frame_")
+    res["redirected"].append("render output")
+    if getattr(sc.render, "is_movie_format", False):
+        # a single frame can't be written in a movie format
+        ims = sc.render.image_settings
+        if hasattr(ims, "media_type"):
+            ims.media_type = "IMAGE"
+        ims.file_format = "PNG"
+        res["redirected"].append("movie output written as one PNG frame")
+    trees = []
+    ct = getattr(sc, "compositing_node_group", None)
+    if ct is None and getattr(sc, "use_nodes", False):
+        ct = getattr(sc, "node_tree", None)
+    if ct is not None:
+        trees.append(ct)
+    trees.extend(g for g in bpy.data.node_groups if g.bl_idname == "CompositorNodeTree")
+    seen = set()
+    for t in trees:
+        if t.as_pointer() in seen:
+            continue
+        seen.add(t.as_pointer())
+        for n in t.nodes:
+            if n.bl_idname != "CompositorNodeOutputFile":
+                continue
+            d = os.path.join(out_dir, "file_output", n.name)
+            for attr in ("base_path", "directory"):
+                if hasattr(n, attr):
+                    setattr(n, attr, d + os.sep)
+                    res["redirected"].append("File Output '%s'" % n.name)
+                    break
+    for o in bpy.data.objects:
+        for md in o.modifiers:
+            ds = getattr(md, "domain_settings", None)
+            if ds is not None and getattr(md, "fluid_type", "") == "DOMAIN":
+                done = any(getattr(ds, a, False) for a in (
+                    "has_cache_baked_data", "has_cache_baked_noise",
+                    "has_cache_baked_mesh", "has_cache_baked_particles",
+                    "has_cache_baked_guides", "has_cache_baked_any"))
+                if not done:
+                    ds.cache_directory = os.path.join(out_dir, "fluid", o.name)
+                    res["redirected"].append("fluid cache '%s'" % o.name)
+    # 3. Only now change frame: nothing above wrote outside the throwaway folder.
+    if frame:
+        sc.frame_set(int(frame))
+    res["frame"] = sc.frame_current
+    if hook == "crash":
+        # Test hook only: die with no result, like a crash. os._exit, not
+        # os.abort, so macOS doesn't open a crash-report dialog for a test.
+        os._exit(134)
+    if hook == "sleep":
+        time.sleep(3600)
+    res["stage"] = "rendering"
+    save()
+    t0 = time.perf_counter()
+    bpy.ops.render.render(write_still=True)
+    res["seconds"] = round(time.perf_counter() - t0, 3)
+    res["stage"] = "rendered"
+    written = []
+    for root, _dirs, files in os.walk(out_dir):
+        for f in files:
+            p = os.path.join(root, f)
+            if not p.startswith(tmp) and os.path.getsize(p) > 0:
+                written.append(os.path.relpath(p, out_dir))
+    res["written"] = sorted(written)
+    res["ok"] = any(w.startswith("frame_") for w in written)
+    if not res["ok"]:
+        res["error"] = "the render produced no output frame"
+except Exception as exc:
+    res["ok"] = False
+    res["error"] = "%s: %s" % (type(exc).__name__, exc)
+    res["trace"] = traceback.format_exc()[-2000:]
+save()
+'''
+
+
+def _point_caches(objects):
+    for o in objects:
+        for md in o.modifiers:
+            pc = getattr(md, "point_cache", None)
+            if pc is None and getattr(md, "type", "") == "PARTICLE_SYSTEM":
+                pc = md.particle_system.point_cache
+            if pc is not None:
+                yield o, md, pc
+
+
+def start_test_render(frame=None, timeout=900, binary=None, extra_args=(), keep=False,
+                      _test_hook=""):
+    """Start rendering one frame of the CURRENT session in a separate Blender.
+    Returns a TestRenderJob, or a result dict when it doesn't start ("not run").
+
+    The session's scenes (and everything they use) are written as a copy into a
+    throwaway folder, with paths made absolute so they still find the original
+    assets; the session and its .blend are unchanged. Only that copy is opened:
+    opening the original .blend in a second Blender resets its unbaked disk caches
+    and deletes cache files, and saving the session (even as a copy) rewrites the
+    current cache frame (both measured, RPF-17). Baked disk caches are copied next
+    to the copy so they are read.
+
+    Returns a dict: ``status`` is "passed", "failed", "crashed", "timed out" or
+    "not run"; ``seconds`` the render time of the frame (when it rendered);
+    ``message`` a sentence for the user; ``written`` what the render wrote (inside
+    the throwaway folder); ``redirected`` what was pointed away from the project;
+    ``log`` the last lines Blender printed. The throwaway folder is removed unless
+    ``keep`` (then ``folder`` names it)."""
+    import bpy
+    if binary is None:
+        binary = bpy.app.binary_path
+    risky = ["%s: %s" % (o.name, md.name) for o, md, pc in _point_caches(bpy.data.objects)
+             if getattr(pc, "use_external", False) and not pc.is_baked]
+    if risky:
+        return {"status": "not run", "written": [], "redirected": [],
+                "message": "Not run: unbaked external caches (%s) would be written at "
+                           "their own path, which the test render can't redirect "
+                           "safely. Bake them or turn off External." % ", ".join(risky)}
+    work = tempfile.mkdtemp(prefix="failsafe_testrender_")
+    out_dir = os.path.join(work, "out")
+    os.makedirs(out_dir)
+    src = bpy.data.filepath
+    base = os.path.splitext(os.path.basename(src))[0] if src else "untitled"
+    copy_path = os.path.join(work, base + ".blend")
+    try:
+        # NOT a save: any save of the session, even a copy, rewrites the current
+        # frame of an unbaked disk cache in the project (measured, RPF-17).
+        # libraries.write writes the scenes and everything they use, with paths
+        # made absolute, and leaves the session and the project untouched.
+        bpy.data.libraries.write(copy_path, set(bpy.data.scenes) | set(bpy.data.texts),
+                                 path_remap="ABSOLUTE", fake_user=False)
+    except Exception as exc:
+        shutil.rmtree(work, ignore_errors=True)
+        return {"status": "not run", "written": [], "redirected": [],
+                "message": "Not run: the scene couldn't be copied for the test "
+                           "render (%s)." % exc}
+    copied = 0
+    if src:
+        orig_cache = os.path.join(os.path.dirname(src), "blendcache_" + base)
+        pref = [("%s_" % (pc.name or o.name).encode("utf-8").hex().upper(),
+                 "_%02d." % pc.index) for o, md, pc in _point_caches(bpy.data.objects)
+                if getattr(pc, "use_disk_cache", False) and pc.is_baked]
+        if pref and os.path.isdir(orig_cache):
+            new_cache = os.path.join(work, "blendcache_" + base)
+            os.makedirs(new_cache, exist_ok=True)
+            for f in os.listdir(orig_cache):
+                if any(f.startswith(a) and b in f for a, b in pref):
+                    shutil.copy2(os.path.join(orig_cache, f), os.path.join(new_cache, f))
+                    copied += 1
+    script = os.path.join(work, "child.py")
+    with open(script, "w", encoding="utf-8") as fh:
+        fh.write(_CHILD)
+    result = os.path.join(work, "result.json")
+    env = dict(os.environ)
+    env.update({"FS_TR_OUT": out_dir, "FS_TR_RESULT": result,
+                "FS_TR_FRAME": str(int(frame if frame is not None
+                                       else bpy.context.scene.frame_current)),
+                "FS_TR_TEST_HOOK": _test_hook})
+    cmd = [binary, "-b"] + list(extra_args) + [copy_path, "-P", script]
+    return TestRenderJob(cmd, env, work, result, timeout, keep, copied)
+
+
+class TestRenderJob:
+    """A running test render. ``poll()`` returns None while it runs, then the
+    result dict; ``cancel()`` stops it. Output goes to a file, so a chatty child
+    can never block on a full pipe."""
+
+    def __init__(self, cmd, env, work, result, timeout, keep, copied):
+        self.work, self.result, self.timeout = work, result, timeout
+        self.keep, self.copied = keep, copied
+        self.log_path = os.path.join(work, "child.log")
+        self._log = open(self.log_path, "wb")
+        self.t0 = time.perf_counter()
+        self.proc = subprocess.Popen(cmd, stdout=self._log, stderr=subprocess.STDOUT,
+                                     env=env, cwd=work)
+        self._done = None
+
+    def elapsed(self):
+        return time.perf_counter() - self.t0
+
+    def cancel(self):
+        if self._done is None and self.proc.poll() is None:
+            self.proc.kill()
+            self.proc.wait()
+            self._done = self._finish(stopped="cancelled")
+        return self._done
+
+    def poll(self):
+        if self._done is not None:
+            return self._done
+        if self.proc.poll() is None:
+            if self.elapsed() > self.timeout:
+                self.proc.kill()
+                self.proc.wait()
+                self._done = self._finish(stopped="timed out")
+            return self._done
+        self._done = self._finish()
+        return self._done
+
+    def wait(self):
+        while self.poll() is None:
+            time.sleep(0.1)
+        return self._done
+
+    def _finish(self, stopped=None):
+        self._log.close()
+        rc = self.proc.returncode
+        wall = round(self.elapsed(), 3)
+        try:
+            with open(self.result, encoding="utf-8") as fh:
+                res = json.load(fh)
+        except Exception:
+            res = {}
+        try:
+            with open(self.log_path, "rb") as fh:
+                log = fh.read()
+        except Exception:
+            log = b""
+        tail = log.decode("utf-8", "replace").strip().splitlines()[-12:]
+        redirected = ["the scene (a copy in a throwaway folder; disk caches resolve "
+                      "there)"] + res.get("redirected", [])
+        if self.copied:
+            redirected.append("%d baked cache file(s) copied for reading" % self.copied)
+        out = {"written": res.get("written", []), "redirected": redirected,
+               "frame": res.get("frame"), "seconds": res.get("seconds"),
+               "wall_seconds": wall, "returncode": None if stopped else rc,
+               "log": tail}
+        if stopped == "timed out":
+            out["status"] = "timed out"
+            out["message"] = ("The test render didn't finish within %d s and was "
+                              "stopped." % self.timeout)
+        elif stopped == "cancelled":
+            out["status"] = "cancelled"
+            out["message"] = "The test render was cancelled."
+        elif res.get("stage") == "rendered" and res.get("ok"):
+            out["status"] = "passed"
+            out["message"] = "Frame %s rendered in %.1f s." % (
+                res.get("frame"), res.get("seconds") or 0)
+        elif res.get("stage") in (None, "opened", "rendering") and \
+                not res.get("error"):
+            out["status"] = "crashed"
+            out["message"] = ("Blender stopped during the test render (exit code %s) "
+                              "without finishing the frame." % rc)
+        else:
+            out["status"] = "failed"
+            out["message"] = "The test render failed: %s" % (
+                res.get("error") or "no result")
+        if self.keep:
+            out["folder"] = self.work
+        else:
+            shutil.rmtree(self.work, ignore_errors=True)
+        return out
+
+
+def run_test_render(frame=None, timeout=900, binary=None, extra_args=(), keep=False,
+                    _test_hook=""):
+    """Start a test render and wait for it; see start_test_render."""
+    job = start_test_render(frame, timeout, binary, extra_args, keep, _test_hook)
+    return job if isinstance(job, dict) else job.wait()
+
+
+def estimate_line(result, scene):
+    """The render-time extrapolation from one measured frame (RPF-18), or ''."""
+    if result.get("status") != "passed" or not result.get("seconds"):
+        return ""
+    n = len(range(scene.frame_start, scene.frame_end + 1, max(1, scene.frame_step)))
+    total = result["seconds"] * n
+    h, rem = divmod(int(round(total)), 3600)
+    m, sec = divmod(rem, 60)
+    return ("One frame took %.1f s on this machine; %d frames would take about "
+            "%dh %02dm %02ds if every frame were like it (frames differ, so this is "
+            "a rough guide)." % (result["seconds"], n, h, m, sec))

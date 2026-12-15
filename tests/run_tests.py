@@ -11590,6 +11590,222 @@ def workload_tests():
     return out
 
 
+def test_render_tests():
+    """RPF-17: the opt-in isolated test render (failsafe/test_render.py), with REAL
+    child Blenders on every CI version. tests/rpf17_child.py builds a project whose
+    render output, compositor File Output and particle disk caches (one unbaked, one
+    baked) all live inside the project folder, then plays the user's session: it
+    opens the project and runs the test render from inside it. The project folder
+    must be byte-identical afterwards (every file's size, SHA-256 and mtime), while
+    a plain render of a copy of the project is shown to write into it."""
+    import json
+    import shutil
+    import subprocess
+    import tempfile as _tf
+    out = []
+
+    def add(label, ok, got, want):
+        out.append(("RPF-17 " + label, bool(ok), got, want))
+
+    helper = os.path.join(HERE, "rpf17_child.py")
+    d = _tf.mkdtemp(prefix="fs_rpf17_")
+    proj = os.path.join(d, "proj")
+    plain_dir = os.path.join(d, "plain")
+    os.makedirs(proj)
+
+    def child(*a):
+        p_ = subprocess.run([bpy.app.binary_path, "-b", "--factory-startup", "-P",
+                             helper, "--"] + list(a), capture_output=True, timeout=900)
+        return (p_.stderr or p_.stdout or b"").decode("utf-8", "replace").strip(
+        ).splitlines()[-3:]
+
+    try:
+        tail = child("build", proj)
+        built = sorted(f for f in os.listdir(proj))
+        caches = sorted(os.listdir(os.path.join(proj, "blendcache_shot"))) if \
+            os.path.isdir(os.path.join(proj, "blendcache_shot")) else []
+        add("setup: a project with an unbaked and a baked particle disk cache",
+            "shot.blend" in built and any(c.startswith("4C697665") for c in caches)
+            and any(c.startswith("42616B6564") for c in caches), (built, len(caches),
+                                                                  tail), "built")
+        # Ground truth: a plain render of a COPY of the project writes into it.
+        shutil.copytree(proj, plain_dir)
+
+        def listing(root):
+            got = {}
+            for r_, _ds, fs in os.walk(root):
+                for f in fs:
+                    p = os.path.join(r_, f)
+                    got[os.path.relpath(p, root).replace(os.sep, "/")] = (
+                        os.path.getsize(p), os.stat(p).st_mtime_ns)
+            return got
+        b0 = listing(plain_dir)
+        pj = os.path.join(d, "plain.json")
+        child("plain", plain_dir, pj)
+        b1 = listing(plain_dir)
+        changed = sorted(k for k in set(b0) | set(b1) if b0.get(k) != b1.get(k))
+        add("ground truth: a plain render of this project writes into its folder "
+            "(output, cache files)", any(k.startswith("render/") for k in changed) and
+            any(k.startswith("blendcache_shot/") for k in changed),
+            changed[:6], "render/ and blendcache_shot/ change")
+        sj = os.path.join(d, "session.json")
+        tail = child("session", proj, sj)
+        try:
+            r = json.load(open(sj, encoding="utf-8"))
+        except Exception:
+            r = {"error": tail}
+        m = r.get("main", {})
+        add("the test render renders frame 10 and passes", m.get("status") == "passed"
+            and m.get("frame") == 10 and (m.get("seconds") or 0) > 0,
+            (m.get("status"), m.get("frame"), m.get("seconds"), r.get("log"),
+             r.get("error")), "passed, frame 10")
+        add("the project folder is byte-identical afterwards (size, SHA-256, mtime of "
+            "every file, incl. both caches)", r.get("unchanged") is True,
+            r.get("diff"), [])
+        w = m.get("written") or []
+        add("it wrote its frame and the File Output into the throwaway folder",
+            "frame_.png" in w and any(x.startswith("file_output") for x in w), w,
+            "frame + File Output")
+        try:
+            pp = json.load(open(pj, encoding="utf-8"))["pixels"]
+        except Exception:
+            pp = None
+        tp = r.get("test_pixels")
+        diff = max(abs(a - b) for a, b in zip(pp, tp)) if pp and tp and \
+            len(pp) == len(tp) else None
+        add("the test render's frame equals a plain render of the original",
+            diff is not None and diff < 0.02, diff, "< 0.02")
+        add("a real render error is reported (no camera)",
+            r.get("nocam", {}).get("status") == "failed" and
+            "camera" in r.get("nocam", {}).get("message", ""),
+            r.get("nocam", {}).get("message"), "failed: no camera")
+        add("a crash in the child is reported as crashed; this Blender keeps running",
+            r.get("crash", {}).get("status") == "crashed", r.get("crash"), "crashed")
+        add("a hang is stopped at the timeout", r.get("sleep", {}).get("status") ==
+            "timed out", r.get("sleep", {}).get("message"), "timed out")
+        add("a movie output is rendered as one PNG frame",
+            r.get("movie", {}).get("status") == "passed", r.get("movie"), "passed")
+        c = r.get("cancel", {})
+        add("a running test render can be cancelled", c.get("running_first") is True
+            and c.get("status") == "cancelled", c, "running, then cancelled")
+        add("an unbaked External cache is refused: nothing runs",
+            r.get("external", {}).get("status") == "not run",
+            r.get("external", {}).get("message"), "not run")
+        add("opt-in: a scan never starts a process", r.get("scan_calls") == 0 and
+            (r.get("scan_results") or 0) > 0, (r.get("scan_calls"),
+                                               r.get("scan_results")), 0)
+        est = r.get("estimate") or ""
+        add("the render-time guide extrapolates the measured frame (20 frames)",
+            "20 frames would take about" in est and "rough guide" in est, est,
+            "20 frames ... rough guide")
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+    return out
+
+
+def profiles_tests():
+    """RPF-10: workflow profiles (failsafe/profiles.py). A profile changes how
+    findings gate, never what checks measure, and never lowers a verdict silently:
+    proved exhaustively over every profile, check and status; then end to end
+    through the CLI's exit codes and the render-time check."""
+    from failsafe import engine as eng, profiles, cli, handlers
+    from failsafe.engine import Result
+    out = []
+
+    def add(label, ok, got, want):
+        out.append(("RPF-10 " + label, bool(ok), got, want))
+
+    sev = eng.SEVERITY
+    statuses = (Status.PASS, Status.WARNING, Status.FAIL, Status.UNKNOWN, Status.NA)
+    synth = [Result(m.id, m.name, m.group, st, "m%d-%s" % (m.id, st))
+             for m in eng.CHECKS for st in statuses]
+    bad = []
+    for name in profiles.ORDER:
+        _k, prof = profiles.get(name)
+        got = profiles.apply(synth, name)
+        np = set(prof.get("not_part", {}))
+        np |= {m.id for m in eng.CHECKS if m.group in prof.get("not_part_groups", {})}
+        by = {}
+        for r in got:
+            by.setdefault(r.check_id, []).append(r)
+        for m in eng.CHECKS:
+            rows = by.get(m.id, [])
+            if m.id in np:
+                if [x.status for x in rows] != [Status.NA] or \
+                        "Without this profile: FAIL" not in rows[0].message:
+                    bad.append((name, m.id, "not_part", [x.status for x in rows]))
+                continue
+            olds = [x for x in synth if x.check_id == m.id]
+            if len(rows) != len(olds):
+                bad.append((name, m.id, "count"))
+                continue
+            for o, n in zip(olds, rows):
+                if sev[n.status] < sev[o.status] or (o.status == Status.FAIL and
+                                                      n.status != Status.FAIL):
+                    bad.append((name, m.id, o.status, n.status))
+    add("no profile lowers a verdict (every profile x check x status); a check not "
+        "part of the workflow is Not applicable and keeps its old verdict",
+        not bad, bad[:6], [])
+    add("the default profile changes nothing",
+        [(r.status, r.message) for r in profiles.apply(synth, "default")] ==
+        [(r.status, r.message) for r in synth], None, "identical")
+    f = profiles.apply(synth, "farm")
+    w34 = [r for r in f if r.check_id == 34 and r.message.endswith("m34-WARNING")][0]
+    p41 = [r for r in f if r.check_id == 41 and r.message.endswith("m41-PASS")][0]
+    add("farm: a non-portable path WARNING blocks, and says why",
+        w34.status == Status.FAIL and "Render farm profile" in w34.message,
+        (w34.status, w34.message[:70]), "FAIL")
+    add("farm: this machine's memory PASS becomes Couldn't verify",
+        p41.status == Status.UNKNOWN, (p41.status, p41.message[:70]), "UNKNOWN")
+    try:
+        profiles.get("nope")
+        ok = False
+    except ValueError:
+        ok = True
+    add("an unknown profile is refused", ok, ok, True)
+    add("names are forgiving: '3D-print', 'Render Farm'",
+        profiles.get("3D-print")[0] == "print3d" and
+        profiles.get("Render Farm")[0] == "farm", None, ("print3d", "farm"))
+
+    # End to end: a real scene with no camera (#29 FAIL) and an absolute path (#34).
+    fixtures.reset()
+    sc = bpy.context.scene
+    sc.render.engine = "CYCLES"
+    for o in list(bpy.data.objects):
+        if o.type == "CAMERA":
+            bpy.data.objects.remove(o)
+    sc.camera = None
+    code_d, _o = cli.run(["--json"], context=bpy.context)
+    code_g, out_g = cli.run(["--json", "--profile", "game"], context=bpy.context)
+    add("CLI: a scene that can't render blocks by default but not for a game export "
+        "(render checks are Not applicable there)",
+        code_d == cli.EXIT_BLOCKING and code_g != cli.EXIT_BLOCKING and
+        "Not part of the Game export workflow" in out_g, (code_d, code_g), (1, "not 1"))
+    code_u, msg_u = cli.run(["--profile", "nope"], context=bpy.context)
+    code_b, msg_b = cli.run(["--profile", "farm", "--batch", "/tmp"],
+                            context=bpy.context)
+    add("CLI: an unknown profile, or --profile with --batch, is a usage error (3)",
+        code_u == cli.EXIT_USAGE and code_b == cli.EXIT_USAGE and
+        "can't be combined with --batch" in msg_b, (code_u, code_b), (3, 3))
+    d0 = handlers.run_render_check(sc, profile="default")
+    dg = handlers.run_render_check(sc, profile="game")
+    add("the render-time check uses the profile (no camera: blocks by default, "
+        "not for a game export)", d0["fail"] > 0 and dg["fail"] == 0,
+        (d0["fail"], dg["fail"]), "> 0, 0")
+    real = eng.run_all(bpy.context)
+    again = profiles.apply(real, "farm")
+    add("applying a profile leaves the scan's own results untouched",
+        [(r.status, r.message) for r in real] == [(r.status, r.message) for r in
+                                                   eng.run_all(bpy.context)] and
+        again is not real, None, "untouched")
+    labels = [profiles.PROFILES[k]["label"] for k in profiles.ORDER]
+    add("the seven workflows the inventory names are offered",
+        labels == ["Default", "Animation", "Still", "ArchViz", "Render farm",
+                   "Game export", "3D print"], labels, "7 labels")
+    fixtures.reset()
+    return out
+
+
 def output_physics_render_tests():
     """#37 output safety (RPF-09) and #38 physics vs render (PHYS-05), each rule that
     depends on Blender behaviour proved with a REAL render on every CI version."""
@@ -11813,6 +12029,8 @@ EXPECTED_GROUP_COUNTS = {
     "rpf08_muted_tests": 12,
     "memory_floor_tests": 21,
     "workload_tests": 9,
+    "test_render_tests": 14,
+    "profiles_tests": 11,
 }  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 1178
 
 
@@ -11954,6 +12172,8 @@ def main():
         ("rpf08_muted_tests", rpf08_muted_tests),
         ("memory_floor_tests", memory_floor_tests),
         ("workload_tests", workload_tests),
+        ("test_render_tests", test_render_tests),
+        ("profiles_tests", profiles_tests),
     ]
     unit_results = []
     group_counts = {}

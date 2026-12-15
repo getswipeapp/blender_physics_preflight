@@ -47,7 +47,9 @@ class FAILSAFE_OT_scan(Operator):
     bl_options = {"REGISTER"}
 
     def execute(self, context):
+        from . import profiles
         results = engine.run_all(context)
+        results = profiles.apply(results, context.window_manager.failsafe_profile)
         _store_results(context.window_manager, results)
         counts = engine.summary_counts(results)
         self.report(
@@ -189,7 +191,9 @@ class FAILSAFE_OT_export_report(Operator):
     bl_options = {"REGISTER"}
 
     def execute(self, context):
+        from . import profiles
         results = engine.run_all(context)
+        results = profiles.apply(results, context.window_manager.failsafe_profile)
         _store_results(context.window_manager, results)
         text = report_mod.build_text_report(results)
         # Always create a fresh, uniquely-named text block. Blender appends
@@ -216,7 +220,9 @@ class FAILSAFE_OT_export_json(Operator):
     bl_options = {"REGISTER"}
 
     def execute(self, context):
+        from . import profiles
         results = engine.run_all(context)
+        results = profiles.apply(results, context.window_manager.failsafe_profile)
         _store_results(context.window_manager, results)
         text = report_mod.build_json_report(results)
         txt = bpy.data.texts.new("failsafe_report.json")
@@ -561,6 +567,67 @@ class FAILSAFE_OT_set_filter(Operator):
         return {"FINISHED"}
 
 
+class FAILSAFE_OT_test_render(Operator):
+    """Render ONE frame in a separate Blender, to catch failures a scan can't see
+    (crashes, engine errors) and time a real frame. Opt-in: nothing else starts it.
+    The scene is copied to a throwaway folder first, so your output folder, caches
+    and .blend are never written"""
+    bl_idname = "failsafe.test_render"
+    bl_label = "Test Render One Frame"
+    bl_options = {"REGISTER"}
+
+    _job = None
+    _timer = None
+
+    def execute(self, context):
+        from . import test_render as tr
+        wm = context.window_manager
+        job = tr.start_test_render(frame=context.scene.frame_current)
+        if isinstance(job, dict):
+            self._show(wm, job, context.scene)
+            self.report({"WARNING"}, job["message"])
+            return {"CANCELLED"}
+        self._job = job
+        wm.failsafe_test_render_status = "running"
+        wm.failsafe_test_render_message = "Test render running… (Esc to cancel)"
+        self._timer = wm.event_timer_add(0.5, window=context.window)
+        wm.modal_handler_add(self)
+        return {"RUNNING_MODAL"}
+
+    def modal(self, context, event):
+        wm = context.window_manager
+        if event.type == "ESC":
+            res = self._job.cancel()
+        elif event.type == "TIMER":
+            res = self._job.poll()
+            if res is None:
+                wm.failsafe_test_render_message = (
+                    "Test render running… %d s (Esc to cancel)" % self._job.elapsed())
+                self._redraw(context)
+                return {"RUNNING_MODAL"}
+        else:
+            return {"PASS_THROUGH"}
+        wm.event_timer_remove(self._timer)
+        self._show(wm, res, context.scene)
+        self._redraw(context)
+        level = {"passed": "INFO", "cancelled": "INFO"}.get(res["status"], "WARNING")
+        self.report({level}, res["message"])
+        return {"FINISHED"}
+
+    @staticmethod
+    def _show(wm, res, scene):
+        from . import test_render as tr
+        wm.failsafe_test_render_status = res["status"]
+        extra = tr.estimate_line(res, scene)
+        wm.failsafe_test_render_message = res["message"] + (" " + extra if extra else "")
+
+    @staticmethod
+    def _redraw(context):
+        for area in context.screen.areas if context.screen else []:
+            if area.type == "VIEW_3D":
+                area.tag_redraw()
+
+
 classes = (
     FAILSAFE_ResultItem,
     FAILSAFE_OT_scan,
@@ -572,6 +639,7 @@ classes = (
     FAILSAFE_OT_cache_hash,
     FAILSAFE_OT_toggle_detail,
     FAILSAFE_OT_set_filter,
+    FAILSAFE_OT_test_render,
 )
 
 
@@ -592,9 +660,24 @@ def register():
     bpy.types.WindowManager.failsafe_collapsed = StringProperty(default="")
     # active severity filter: "" (all), "FAIL", "WARNING" or "UNKNOWN".
     bpy.types.WindowManager.failsafe_filter = StringProperty(default="")
+    # RPF-17 opt-in test render: last status ("", running, passed, failed, crashed,
+    # timed out, cancelled, not run) and its message.
+    bpy.types.WindowManager.failsafe_test_render_status = StringProperty(default="")
+    from . import profiles
+    bpy.types.WindowManager.failsafe_profile = EnumProperty(
+        name="Workflow",
+        description=("How findings gate for your kind of work. A profile never "
+                     "lowers a verdict silently; see each option"),
+        items=[(k, profiles.PROFILES[k]["label"], profiles.PROFILES[k]["about"])
+               for k in profiles.ORDER],
+        default="default")
+    bpy.types.WindowManager.failsafe_test_render_message = StringProperty(default="")
 
 
 def unregister():
+    del bpy.types.WindowManager.failsafe_profile
+    del bpy.types.WindowManager.failsafe_test_render_message
+    del bpy.types.WindowManager.failsafe_test_render_status
     del bpy.types.WindowManager.failsafe_explain
     del bpy.types.WindowManager.failsafe_filter
     del bpy.types.WindowManager.failsafe_collapsed

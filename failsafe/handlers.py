@@ -108,12 +108,13 @@ def render_check_results(scene, ctx):
     return engine.merge_scene_results(per_scene, len(per_scene))
 
 
-def run_render_check(scene, depsgraph=None, include_warnings=True):
+def run_render_check(scene, depsgraph=None, include_warnings=True, profile=None):
     """Run every check against ``scene`` and summarise it for a pre-render warning.
 
     Read-only and side-effect-free: it reads no preferences and writes no
     properties (it does read the scene and build the same evaluated data a scan
-    does). Returns a dict the handler (or a test) can act on.
+    does, and the workflow profile chosen in the panel). Returns a dict the handler
+    (or a test) can act on.
     """
     if depsgraph is None:
         try:
@@ -122,6 +123,16 @@ def run_render_check(scene, depsgraph=None, include_warnings=True):
             depsgraph = None
     ctx = _HandlerCtx(scene, depsgraph)
     results = render_check_results(scene, ctx)
+    if profile is None:
+        try:
+            profile = bpy.context.window_manager.failsafe_profile
+        except Exception:
+            profile = "default"
+    from . import profiles
+    try:
+        results = profiles.apply(results, profile)
+    except ValueError:
+        pass                      # an unknown name: judge as the default profile
     counts = engine.summary_counts(results)
     f = counts[engine.Status.FAIL]
     w = counts[engine.Status.WARNING]

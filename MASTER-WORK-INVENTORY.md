@@ -3,7 +3,7 @@
 > **DRAFT for independent review. Nothing here authorizes a merge, publication, or
 > spend.** Planning/reconciliation document, not a release.
 >
-> **Rev 30 (2026-12-15): RPF-08 DONE (reviewer conditions met); RPF-16 DONE (memory part, check #41); RPF-18 DONE (check #42).** **Total 61.52% → 63.12%.**
+> **Rev 30 (2026-12-15): RPF-08 DONE (reviewer conditions met); RPF-16, RPF-18, RPF-17 and RPF-10 DONE: the render-preflight roadmap is complete.** **Total 61.52% → 64.72%.**
 > - **Reviewer ruling (relayed, in the ledger):** the OCIO view-transform limitation is acceptable if documented without implying complete OCIO verification. Muted outputs saved in 4.x must be tested in 5.x. RPF-08 closes once that is resolved and the remaining macOS CI passes.
 >   - macOS 4.2.9 on `7b09460` passed on its third attempt, so `7b09460` is **12/12**.
 >   - The OCIO scope is stated explicitly in research § "RPF-08b": #40 detects only images whose colour space the active config lacks. View, look, display, sequencer colour space, redefined spaces and failed configs are listed as not verified.
@@ -22,8 +22,25 @@
 >   - WARNING (advisory) when render geometry is ≥4× the viewport's and ≥1M faces. Otherwise PASS, with the workload summary.
 >   - **Render time is not estimated from settings**; RPF-17's test render will time a real frame.
 >   - `workload_tests` (9). `REGISTERED_CHECKS` 41 → 42, acceptance literals 42.
-> - Render preflight 80.0 → 90.0%: RPF-08 back to DONE (+0.40), RPF-16 DONE (+0.40), RPF-18 DONE (+0.80).
-> - Suite 1469 → 1511. CI is below.
+> - **RPF-17: opt-in isolated test render** (`failsafe/test_render.py`, the **Test Render One Frame** panel button; modal, Esc cancels).
+>   - It renders one frame of a **copy** of the session in a separate Blender, then reports passed / failed / crashed / timed out, plus the frame's real time and an extrapolation labelled a rough guide.
+>   - **Isolation was earned, not assumed.** Three designs damaged the test project's unbaked disk cache before the fourth didn't:
+>     - switching a cache to memory deletes its files;
+>     - opening the `.blend` resets the cache;
+>     - any save, even a copy, rewrites the current cache frame.
+>   - The final design writes the scenes with `bpy.data.libraries.write` (not a save) into a throwaway folder and copies baked caches next to it.
+>   - `test_render_tests` (14), on every CI version:
+>     - the project folder byte-identical afterwards (size, SHA-256, mtime), while a plain render is shown to write into it;
+>     - the frame identical to a plain render;
+>     - a no-camera error, a crash, a timeout, cancel, movie output and an unbaked External cache (refused);
+>     - a scan never starts a process.
+> - **RPF-10: workflow profiles** (`failsafe/profiles.py`): default, animation, still, archviz, farm, game, print3d. Panel selector, CLI `--profile`, and the render-time check.
+>   - A profile escalates WARNING → FAIL where the workflow can't tolerate it. On a farm, this machine's disk space and memory PASS become Couldn't verify. Checks outside the workflow become Not applicable, keeping the old verdict in the message.
+>   - **No profile lowers a verdict**: proved exhaustively over every profile × check × status, and the mutation is caught.
+>   - `--profile` is refused with `--batch`, because `batch.py` is under the AUTO-05 review and unchanged. The JSON schema is unchanged.
+>   - `profiles_tests` (11).
+> - Render preflight 80.0 → 100.0%: RPF-08 back to DONE (+0.40), RPF-16 DONE (+0.40), RPF-18 DONE (+0.80), RPF-17 DONE (+0.80), RPF-10 DONE (+0.80).
+> - Suite 1469 → 1536. The full run of this last part is CI-only: local Blender runs were stopped at the owner's request, because the crash test's `os.abort()` opened macOS crash dialogs. It now exits with `os._exit`.
 >
 > **Rev 29 (2026-12-15): RPF-08 back to PARTIAL (reviewer ruling); RPF-08a/b/c built; #39 ambiguity → UNKNOWN.** **Total 61.92% → 61.52%.**
 > - **Reviewer ruling (relayed, recorded in the ledger):** RPF-08 is PARTIAL until OCIO compatibility, engine-specific material outputs and the world/light gaps are resolved. Applied: render preflight 82.5 → 80.0%, −0.40.
@@ -55,7 +72,8 @@
 > | Commit | Passed | Failed | Not executed (no runner) | Note |
 > |---|---|---|---|---|
 > | `64ceee2` (#39 + #40) | 12/12 after re-runs | 0 | 0 left: macOS 5.2.3 got no runner twice; it passed on the third attempt of run `49401723364` | builder-reported |
-> | `7b09460` (rev 29, muted-output fix) | **11/12** at 1469/1469: Windows 4/4 (`49563131542`), Linux 4/4, macOS 4.5.9, 5.0.1, 5.2.3 (`49563125690`) | 0 | **macOS 4.2.9**: no runner in 2 attempts; 4.2.9 passed on Linux and Windows | builder-reported |
+> | `caa0fe6` (rev 30: #41, #42, muted fixtures) | Windows 4/4 (`49647087149`), Linux 4/4, macOS 5.2.3 (`49647081586`) | 0 | macOS 4.2.9, 4.5.9 and 5.0.1: no runner | builder-reported; local suite 1511/1511 |
+> | `7b09460` (rev 29, muted-output fix) | **12/12** after macOS 4.2.9 passed on its third attempt |
 > | `d021d3f` (rev 29) | Linux 5.0.1, 5.2.3; Windows 5.0.1, 5.2.3 | **4.2.9 and 4.5.9 on Linux and Windows**, plus macOS 4.5.9: 1468/1469, the one muted-output case (false PASS, fixed next) | macOS 4.2.9, 5.0.1, 5.2.3 cancelled with no runner (run `49556718086`) | Windows `49556739510`; builder-reported |
 > | `cb573da` (plain-node rows asserted) | **12/12**: Windows 4/4 (`49448746288`), Linux 4/4 and macOS 4/4 (`49448743166`), all at 1408/1408 | 0 | 0 | first attempt; builder-reported |
 | `0d29635` (#39 per kind) | Windows 4/4 (`49446051880`, 1408 each); Linux 4/4; macOS 4.2.9, 5.0.1, 5.2.3 (`49446048829`) | 0 | 0 left: macOS 4.5.9 got no runner, passed on re-run | plain-node rows recorded as observations |
@@ -624,7 +642,7 @@ additions are **appended** as RPF-11..18 — no existing ID was reused for new w
 | RPF-08b | OCIO colour-space cases *(rev 28, split out)*: names missing from the active config, custom `OCIO` env, missing display/view | DONE rev 30 (#40: an image whose colour space the active config lacks → WARNING; `rpf08_ocio_tests` builds a custom config per version. Limitation: a lost view transform is replaced at load, with nothing Python can read) | P2 | RPF-08 | A file made under another OCIO config is flagged before it renders wrong | `#40` | 1–2 |
 | RPF-08c | Material Output target per engine *(rev 28, split out)* | DONE rev 30 (Blender's output rule measured in Cycles and EEVEE, 13 layouts; `render_output`; fixed a false PASS) | P3 | RPF-08 | The output each engine uses is proved | `#40` | 0.5 |
 | RPF-09 | Output/format/resolution safety (scope extended by COMP-04: alpha-in-format, video container, render region, res < 100%, Simplify, time limit, Sequencer override) | **DONE 2026-12-13** (#37: region, resolution %, Simplify, time limit, alpha vs format, the Sequencer replacing the render (real-render ground truth), long renders to a movie) | **P1** (was P2) | — | Risky format/resolution/compositor-output combos | — | 2–3 |
-| RPF-10 | Workflow profiles (Animation/Still/Game/ArchViz/3D-Print/Farm) | OUTSTANDING | P2 | RPF-01..09, RPF-11..18 | Named check-set presets gate differently | — | 3–4 |
+| RPF-10 | Workflow profiles (Animation/Still/Game/ArchViz/3D-Print/Farm) | **DONE 2026-12-15 (rev 30)** (`failsafe/profiles.py`: animation, still, archviz, farm, game, print3d, plus default. Panel, CLI `--profile` (not with `--batch`), render-time check. Escalate / this-machine-only / not-part rules; no verdict is ever lowered (exhaustive test); `profiles_tests` 11) | P2 | RPF-01..09, RPF-11..18 | Named check-set presets gate differently | — | 3–4 |
 | RPF-11 | **Linked library dependencies** (missing/broken linked `.blend` libraries) *(new rev 2)* | **DONE 2026-12-13** (#32) | P1 | — | Every linked library resolvable; broken links flagged | — | 1–2 |
 | RPF-12b | **OpenVDB volume sequences** on disk (every frame the render reads) | **DONE 2026-12-14** (#28 + upload manifest: single `.vdb` files and every sequence frame the render reads, via a port of Blender's `volume_sequence_frame` proven against Blender's evaluated grids (360 cases) and real renders; a missing needed frame renders no smoke, silently; ping-pong over 1 frame is a FAIL (Blender crashes on x86-64); `research/RPF_TABLE_STAKES.md`) | P2 | RPF-12 | Each required `.vdb` frame verified; a missing one is a FAIL | Gap left by RPF-12 | 0.5–1 |
 | RPF-12 | **Image sequences / UDIM tiles / fonts** on disk (not just single images) *(new rev 2)* | **DONE 2026-12-13** (#28: every sequence frame the render reads, via Blender's frame mapping proven against real renders; every UDIM tile; fonts, sounds and clips. A sequence used only by users Failsafe can't model is "Couldn't verify". OpenVDB volume sequences are not covered: tracked in RPF-12b) | P1 | RPF-01 | Each frame of a sequence, each UDIM tile, each non-default font verified | — | 1–2 |
@@ -632,7 +650,7 @@ additions are **appended** as RPF-11..18 — no existing ID was reused for new w
 | RPF-14 | **Disk space** available for output + bakes *(new rev 2)* | **DONE 2026-12-13** (#36: upper-bound estimate, multilayer passes counted; WARNING, never blocks) | P1 | RPF-03 | Free space vs estimated output/bake size; low-space warning | — | 0.5–1 |
 | RPF-15 | **Overwrite risk** (output would overwrite existing frames) *(new rev 2)* | **DONE 2026-12-13** (#31; also flags frames that will be SKIPPED when Overwrite is off, which gives a mixed render) | P1 | RPF-03 | Existing frames in the output pattern flagged before render | — | 0.5–1 |
 | RPF-16 | **Device / memory checks** (render device set; GPU present; VRAM/system-RAM headroom, honest uncertainty) *(new rev 2)* | **DONE 2026-12-15 (rev 30)** (device part rev 20/23 in #37. Memory part: check #41, a lower bound from image textures and base geometry. Above physical RAM → WARNING; GPU memory isn't read, so a GPU render above 2 GB → Couldn't verify. `memory_floor_tests` 16 proves the bound against real peak process memory on every CI version) | P2 | — | Missing/invalid device flagged; memory estimate with "Couldn't verify" where unknowable | — | 2–4 |
-| RPF-17 | **Isolated test render** (opt-in: render 1 frame in a subprocess to catch runtime failures) *(new rev 2)* | OUTSTANDING | P2 | AUTO-01 | One-frame test render in a subprocess with **output path AND every cache/temp dir redirected to a throwaway temp location** — it **must not** write the project's configured output or any real cache directory; crash-isolated; reports pass/fail; **opt-in only** | — | 2–4 |
+| RPF-17 | **Isolated test render** (opt-in: render 1 frame in a subprocess to catch runtime failures) *(new rev 2)* | **DONE 2026-12-15 (rev 30)** (`failsafe/test_render.py` + panel button, opt-in, modal. It renders one frame of a copy of the session, written with `libraries.write`, never a save. The output, File Output nodes, temp dir and caches stay in a throwaway folder. Passed / failed / crashed / timed out / cancelled, and the frame's real time. Proved byte-identical project and plain-render-identical frame; `test_render_tests` 14) | P2 | AUTO-01 | One-frame test render in a subprocess with **output path AND every cache/temp dir redirected to a throwaway temp location** — it **must not** write the project's configured output or any real cache directory; crash-isolated; reports pass/fail; **opt-in only** | — | 2–4 |
 | RPF-18 | **Render-time / scene-bloat / VRAM advisory estimates** (restored from gap-list B11) *(restored rev 3)* | **DONE 2026-12-15 (rev 30)** (#42: render-level subdivision faces counted exactly, proved against the evaluated mesh; an object with other modifiers is named as not counted. Advisory WARNING when render geometry is ≥4× the viewport's and ≥1M faces; never blocks. Render time is not estimated from settings (RPF-17 times a real frame). VRAM: #41, Couldn't verify. `workload_tests` 9) | P2 | RPF-16 | Advisory estimate only, with explicit "Couldn't verify" where unknowable; **never blocks a render on an estimate**; distinct from RPF-16 device presence | GAP_LIST B11 | 2–4 |
 
 ---
@@ -701,7 +719,7 @@ main lever; the math is explicit and each workstream's % is rolled up from its t
 | Implemented physics+cache core (checks #1–27, cache_inspect/SHA/baseline) — **single, non-overlapping credit** | 20% | 100% | 20.00 |
 | Certification hardening | 7% | 100% | 7.00 |
 | Headless CLI / batch / pipeline core | 5% | 100% | 5.00 |
-| General render preflight (RPF-01..19, incl. new items) | 16% | 90.0% | 14.40 |
+| General render preflight (RPF-01..19, incl. new items) | 16% | 100.0% | 16.00 |
 | Optional repairs (REP-00..05, transactional) | 13% | 0% | 0.00 |
 | Deeper sim coverage (Dyn Paint/hair/multi-scene/Alembic/USD/payload; CACHE-08/09/10, PHYS-05 from COMP-04) | 9% | 50% | 4.50 |
 | Reporting (HTML/CSV/profiles/suppressions; OUT-06/07) | 6% | 28.6% | 1.71 |
@@ -710,7 +728,7 @@ main lever; the math is explicit and each workstream's % is rolled up from its t
 | Competitive research (feature-level, COMP-04) | 3% | 90% | 2.70 |
 | QA — cross-platform / upgrade-uninstall / benchmarks / post-render audit | 4% | 35.7% | 1.43 |
 | Docs / packaging / pricing / commercial | 5% | 33.3% | 1.67 |
-| **Total** | **100%** | — | **≈63.1% (rev 30: 63.12%, RPF-08, RPF-16 and RPF-18 DONE; rev 29: 61.52%, RPF-08 back to PARTIAL by reviewer ruling; rev 27: 61.92%, RPF-08 DONE; rev 26: 61.12%, RPF-07 DONE; rev 25: 60.32%, RPF-12b DONE; rev 23: 59.52%, PHYS-04a back to PARTIAL; rev 22: 59.82%; rev 21: 58.22%; rev 20: 56.42%, uniform rule everywhere; rev 19: 52.47%, which is 55.42% under the uniform rule; rev 18: 47.36%; rev 17: 43.36%; rev 16: 42.64%; rev 15 was 43.44%; reviewer-verified 42.46% before certification closure)** |
+| **Total** | **100%** | — | **≈64.7% (rev 30: 64.72%, RPF-08, -10, -16, -17, -18 DONE; render preflight complete; rev 29: 61.52%, RPF-08 back to PARTIAL by reviewer ruling; rev 27: 61.92%, RPF-08 DONE; rev 26: 61.12%, RPF-07 DONE; rev 25: 60.32%, RPF-12b DONE; rev 23: 59.52%, PHYS-04a back to PARTIAL; rev 22: 59.82%; rev 21: 58.22%; rev 20: 56.42%, uniform rule everywhere; rev 19: 52.47%, which is 55.42% under the uniform rule; rev 18: 47.36%; rev 17: 43.36%; rev 16: 42.64%; rev 15 was 43.44%; reviewer-verified 42.46% before certification closure)** |
 
 **Overall completion against the expanded, category-leading directive: ~43% (range
 40–45%, provisional; 43.44% after certification closure, rev 15). The earlier
@@ -721,7 +739,7 @@ render preflight (RPF), transactional repairs (REP), deeper sim coverage, HTML/C
 profiles + suppressions, render-manager integration, cross-platform QA, and commercial
 readiness.
 
-**Rev 30 recalibration.** RPF-08 back to DONE (reviewer conditions met), +0.40. RPF-16 DONE, +0.40. RPF-18 DONE, +0.80. Render preflight 80.0 → 90.0%. **Total 63.12%.**
+**Rev 30 recalibration.** RPF-08 back to DONE (reviewer conditions met), +0.40. RPF-16 DONE, +0.40. RPF-18, RPF-17 and RPF-10 DONE, +0.80 each. Render preflight 80.0 → 100.0%. **Total 64.72%.**
 
 **Rev 29 recalibration.** By reviewer ruling, RPF-08 is back to PARTIAL: render preflight 82.5 → 80.0%, −0.40. **Total 61.52%.** RPF-08a/b/c were built in rev 29. They are not scored separately: if the reviewer accepts them, RPF-08 returns to DONE (61.92%).
 
@@ -780,7 +798,7 @@ hand adjustments. This is the method behind §8's "Completion" column.
 | Implemented core | PHYS-01, CACHE-01/02/03 DONE (4/0/0) | 100% |
 | Certification | CERT-01..07 all DONE (7/0/0), closed 2026-12-11 on `d232345` | 100% |
 | CLI / pipeline core | AUTO-01, OUT-01 DONE (2/0/0) | 100% |
-| Render preflight | RPF-01..09/11..16/12b/18/19 DONE, RPF-10/17 OUT (18/0/2) | 90.0% |
+| Render preflight | RPF-01..19 incl. 12b DONE (20/0/0) | 100.0% |
 | Repairs | REP-00..05 all OUT (0/0/6) | 0% |
 | Deeper sim | PHYS-05 DONE (rev 20); CACHE-08/09/10 DONE (rev 21); PHYS-04c/d DONE (rev 22); PHYS-04, PHYS-04a (rev 23 correction), CACHE-06 PARTIAL; PHYS-04b, PHYS-02/03, CACHE-04/05/07 OUT (6/3/6) | 50% |
 | Reporting | OUT-01/04 DONE, OUT-02/03/05/06/07 OUT (2/0/5) | 28.6% |

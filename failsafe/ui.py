@@ -181,6 +181,7 @@ class FAILSAFE_PT_panel(Panel):
         layout = self.layout
         wm = context.window_manager
 
+        layout.prop(wm, "failsafe_profile", text="Workflow")
         col = layout.column(align=True)
         col.scale_y = 1.3
         col.operator("failsafe.scan", icon="VIEWZOOM")
@@ -202,6 +203,25 @@ class FAILSAFE_PT_panel(Panel):
         row.operator("failsafe.cache_hash", text="Verify Cache Hashes",
                      icon="FILE_REFRESH").mode = "VERIFY"
         row.operator("failsafe.cache_hash", text="", icon="FILE_CACHE").mode = "CAPTURE"
+
+        # Opt-in: render one frame in a separate Blender (RPF-17). Never automatic.
+        row = layout.row(align=True)
+        row.operator("failsafe.test_render", icon="RENDER_STILL")
+        trs = getattr(wm, "failsafe_test_render_status", "")
+        if trs:
+            icon = {"passed": "CHECKMARK", "running": "TIME", "cancelled": "INFO",
+                    "not run": "INFO"}.get(trs, "ERROR")
+            box = layout.box()
+            col = box.column(align=True)
+            words = getattr(wm, "failsafe_test_render_message", "").split()
+            line, first = "", True
+            for w in words:      # wrap: the panel is narrow
+                if len(line) + len(w) > 48:
+                    col.label(text=line, icon=icon if first else "BLANK1")
+                    line, first = "", False
+                line = (line + " " + w).strip()
+            if line:
+                col.label(text=line, icon=icon if first else "BLANK1")
 
         # Opt-in: check automatically at the start of each render.
         prefs = _get_prefs(context)
