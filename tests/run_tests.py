@@ -11128,7 +11128,8 @@ def rpf08_output_tests():
                 add("%s (%s) material '%s': Blender renders %s, Failsafe predicts %s; "
                     "#40 %s" % (eng, ver, name, got, v.get("predicted"),
                                 "FAILs" if black else "doesn't FAIL"), ok,
-                    (v.get("pixel"), v.get("predicted"), st), got)
+                    (v.get("pixel"), v.get("predicted"), st,
+                     "mute kept: %s" % v.get("muted")), got)
             for name, v in sorted(r.get("world", {}).items()):
                 p = v.get("pixel")
                 black = bool(p) and max(p) < 0.02

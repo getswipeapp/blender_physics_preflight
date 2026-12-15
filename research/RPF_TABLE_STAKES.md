@@ -370,7 +370,14 @@ Rev 27's `_active_output` got two of these wrong:
 
 Mutation: with the old rule back, 8 of 46 cases fail.
 
-Setting `mute` on an output node from Python has no effect: Blender doesn't mute outputs. The muted-output rows in the test pin this.
+**Muted outputs differ by version and engine.** This was found by CI (runs `49556718086` and `49556739510`, commit `d021d3f`) after the local 5.2.3 run had passed:
+- **Blender 4.2 and 4.5** keep `mute` on an output node.
+  - **Cycles** still picks the muted output and renders **black** from it.
+  - **EEVEE** skips it and falls back to the next output that fits.
+- **Blender 5.0 and 5.2** don't keep `mute` on outputs: setting it from Python leaves it False.
+- The first rev 29 rule skipped muted outputs in both engines. On 4.x that was a false PASS in Cycles, and CI caught it. The rule is now engine-specific.
+- The test records the mute flag each version keeps.
+- **Not measured:** a muted output saved by 4.x and opened in 5.x.
 
 ### RPF-08a: world and light node trees
 

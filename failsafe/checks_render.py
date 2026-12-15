@@ -1667,11 +1667,15 @@ def render_output(tree, engine, kind="OUTPUT_MATERIAL"):
     research/RPF_TABLE_STAKES.md "RPF-08c"): an output targeted at this engine wins
     over an "All" output, even an active one; among outputs with the same target the
     active one wins, else the first. An output targeted only at the other engine is
-    never used. None: no output fits, so the tree renders nothing."""
+    never used. None: no output fits, so the tree renders nothing.
+
+    A muted output (Blender 4.2/4.5; 5.x doesn't keep mute on outputs) is skipped by
+    EEVEE, but Cycles still picks it and renders nothing from it (CI runs
+    49556718086 / 49556739510): see _output_empty."""
     tgt = _engine_target(engine)
     best = None
     for n in tree.nodes:
-        if n.type != kind or n.mute:
+        if n.type != kind or (n.mute and tgt != "CYCLES"):
             continue
         t = getattr(n, "target", "ALL")
         if t not in ("ALL", tgt):
@@ -1690,7 +1694,7 @@ def render_output(tree, engine, kind="OUTPUT_MATERIAL"):
 
 def _output_empty(tree, engine, kind, sockets):
     out = render_output(tree, engine, kind)
-    if out is None:
+    if out is None or out.mute:
         return True
     return not any(s.is_linked for s in out.inputs if s.name in sockets)
 

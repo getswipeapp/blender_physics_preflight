@@ -14,6 +14,7 @@
 >   - A group node whose inner group a visible node also uses gave a **false "still renders as made"**; the real render changes.
 >   - Every group's users are now accounted for. Anything unexplained gives UNKNOWN. `rpf07_addon_tests` 37 → 45; mutation: 2 cases fail.
 > - **Closing RPF-08 is the reviewer's call.** The builder's view is that the three conditions are met, apart from the view-transform limitation. RPF-08 stays PARTIAL here until the reviewer rules.
+> - **CI on `d021d3f` caught a false PASS on 4.2 and 4.5.** Those versions keep `mute` on an output node: Cycles still uses the muted output and renders black, while EEVEE skips it. 5.x doesn't keep the flag. Fixed in the follow-up commit, with an engine-specific rule.
 > - Suite 1408 → 1469 (local macOS 5.2.3: 1469/1469, gate PASS; CI below).
 >
 > **Rev 28 (2026-12-14): #39 made per kind of node; #40 gaps tracked by ID; CI executions tracked apart from passes.** No score change.
@@ -32,6 +33,7 @@
 > | Commit | Passed | Failed | Not executed (no runner) | Note |
 > |---|---|---|---|---|
 > | `64ceee2` (#39 + #40) | 12/12 after re-runs | 0 | 0 left: macOS 5.2.3 got no runner twice; it passed on the third attempt of run `49401723364` | builder-reported |
+> | `d021d3f` (rev 29) | Linux 5.0.1, 5.2.3; Windows 5.0.1, 5.2.3 | **4.2.9 and 4.5.9 on Linux and Windows**, plus macOS 4.5.9: 1468/1469, the one muted-output case (false PASS, fixed next) | macOS 4.2.9, 5.0.1, 5.2.3 cancelled with no runner (run `49556718086`) | Windows `49556739510`; builder-reported |
 > | `cb573da` (plain-node rows asserted) | **12/12**: Windows 4/4 (`49448746288`), Linux 4/4 and macOS 4/4 (`49448743166`), all at 1408/1408 | 0 | 0 | first attempt; builder-reported |
 | `0d29635` (#39 per kind) | Windows 4/4 (`49446051880`, 1408 each); Linux 4/4; macOS 4.2.9, 5.0.1, 5.2.3 (`49446048829`) | 0 | 0 left: macOS 4.5.9 got no runner, passed on re-run | plain-node rows recorded as observations |
 | `37226c2` (docs only) | 7/8 macOS + Linux | 0 | macOS 5.2.3 (run `49407740677`) | Windows not run for a docs-only commit |

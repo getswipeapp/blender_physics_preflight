@@ -152,7 +152,10 @@ def main():
         m = material(outs)
         plane(sc, m)
         used = cr.render_output(m.node_tree, eng)
-        rec = {"predicted": used["fs_colour"] if used is not None else "black",
+        rec = {"predicted": ("black" if used is None or used.mute
+                             else used["fs_colour"]),
+               "muted": [n.mute for n in m.node_tree.nodes
+                         if n.type == "OUTPUT_MATERIAL"],
                "black_predicted": cr.material_renders_black(m, eng),
                "c40": c40()}
         save()
