@@ -61,6 +61,56 @@ C_CRASH = "the isolated Blender stopped without a result (exit code %s)"
 C_NO_RESULT = "the isolated Blender returned no valid result"
 
 
+C_CACHES = ("copying the session would make Blender %s rewrite unbaked disk-cache "
+            "files in the project (%s); bake them or turn off Disk Cache to verify")
+
+# Measured with real saves (tests/audit_child.py, project_write_audit_tests, every CI
+# OS): on these versions saving the session in copy mode leaves the project's unbaked
+# disk-cache files untouched. On 5.2.3 it REWRITES the current frame of every unbaked
+# disk cache (identical bytes, new modification time), so a "read-only" scan would
+# write to the project. A version not listed here is treated like 5.2.3.
+SAVE_COPY_SAFE = frozenset({(4, 2), (4, 5), (5, 0)})
+
+
+def unbaked_disk_caches():
+    """'Object: modifier' for every cache whose files a save could rewrite: point
+    caches with Disk Cache on that aren't baked (particles, cloth, soft body,
+    dynamic paint), and fluid domains that aren't baked."""
+    out = []
+    for o in bpy.data.objects:
+        for md in o.modifiers:
+            pcs = []
+            pc = getattr(md, "point_cache", None)
+            if pc is not None:
+                pcs.append(pc)
+            if md.type == "PARTICLE_SYSTEM":
+                pcs.append(md.particle_system.point_cache)
+            cs = getattr(md, "canvas_settings", None)
+            for surf in (getattr(cs, "canvas_surfaces", None) or []):
+                if getattr(surf, "point_cache", None) is not None:
+                    pcs.append(surf.point_cache)
+            if any(getattr(c, "use_disk_cache", False) and not c.is_baked for c in pcs):
+                out.append("%s: %s" % (o.name, md.name))
+                continue
+            ds = getattr(md, "domain_settings", None)
+            if ds is not None and getattr(md, "fluid_type", "") == "DOMAIN" and not any(
+                    getattr(ds, a, False) for a in ("has_cache_baked_data",
+                                                    "has_cache_baked_any")):
+                out.append("%s: %s" % (o.name, md.name))
+    return out
+
+
+def snapshot_would_touch_project(version=None):
+    """The caches a session copy would rewrite on this Blender, or []."""
+    v = tuple((version or bpy.app.version)[:2])
+    if v in SAVE_COPY_SAFE:
+        return []
+    try:
+        return unbaked_disk_caches()
+    except Exception:
+        return ["(caches couldn't be listed)"]
+
+
 def failed_reason(cause):
     """The finding text for a failed isolated evaluation: R_FAILED plus the cause."""
     return "%s (%s)" % (R_FAILED, cause) if cause else R_FAILED
@@ -545,6 +595,13 @@ def evaluate(requests, timeout=TIMEOUT, runner=None, trusted=None):
         # The saved file alone is past the cap (a snapshot is uncompressed, so at
         # least as large): don't write a copy of it at all.
         fail_all(C_TOO_LARGE % (on_disk // 1048576, MAX_SNAPSHOT_MB))
+        return res
+    risky = snapshot_would_touch_project()
+    if risky:
+        # Fail closed: no snapshot, so nothing in the project is written; the
+        # objects stay Couldn't verify, with the reason.
+        fail_all(C_CACHES % ("%d.%d" % tuple(bpy.app.version[:2]),
+                             ", ".join(risky[:5])))
         return res
     tmp = tempfile.mkdtemp(prefix="failsafe_eval_")
     try:

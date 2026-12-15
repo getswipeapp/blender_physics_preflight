@@ -17,6 +17,9 @@ import bpy
 
 ARGS = sys.argv[sys.argv.index("--") + 1:]
 P = ARGS[1]
+# "" (an unbaked AND a baked disk cache), "clean" (baked only) or "gpucomp" (baked
+# only, compositor left on Blender's default device: the GPU on 5.x)
+VARIANT = os.environ.get("FS_R17_VARIANT", "")
 
 
 def base(camera=True):
@@ -29,11 +32,12 @@ def base(camera=True):
     sc.render.resolution_percentage = 100
     sc.render.filepath = "//render/shot_"
     sc.frame_start, sc.frame_end = 1, 20
-    try:
-        # 5.x composites on the GPU by default; CI's Windows runners have none
-        sc.render.compositor_device = "CPU"
-    except Exception:
-        pass
+    if VARIANT != "gpucomp":
+        try:
+            # 5.x composites on the GPU by default; CI's Windows runners have none
+            sc.render.compositor_device = "CPU"
+        except Exception:
+            pass
     if camera:
         cd = bpy.data.cameras.new("C")
         cam = bpy.data.objects.new("Cam", cd)
@@ -57,7 +61,7 @@ def emitter(name, z):
 
 def build():
     sc = base()
-    live, live_ps = emitter("Live", 2.0)
+    live_ps = None if VARIANT else emitter("Live", 2.0)[1]
     baked, baked_ps = emitter("Baked", 3.0)
     if hasattr(sc, "compositing_node_group"):
         t = bpy.data.node_groups.new("Comp", "CompositorNodeTree")
@@ -82,7 +86,8 @@ def build():
         t.links.new(rl.outputs[0], fo.inputs[0])
     path = os.path.join(P, "shot.blend")
     bpy.ops.wm.save_as_mainfile(filepath=path)     # disk caches need a saved file
-    live_ps.point_cache.use_disk_cache = True
+    if live_ps is not None:
+        live_ps.point_cache.use_disk_cache = True
     baked_ps.point_cache.use_disk_cache = True
     with bpy.context.temp_override(point_cache=baked_ps.point_cache):
         bpy.ops.ptcache.bake(bake=True)
@@ -146,6 +151,16 @@ def session(out_json):
         import shutil
         shutil.rmtree(folder, ignore_errors=True)
     rec["estimate"] = tr.estimate_line(r, bpy.context.scene)
+    # The original libraries.write crash fixture: a scene made with
+    # bpy.data.scenes.new in THIS session (5.2.3 segfaulted copying it). The test
+    # render must neither crash the session nor fail to copy it.
+    dsc = bpy.data.scenes.new("DataAPI")
+    dob = bpy.data.objects.new("DataAPIObj", bpy.data.meshes.new("DataAPIMesh"))
+    dsc.collection.objects.link(dob)
+    x = tr.run_test_render(frame=10)
+    rec["dataapi"] = {"status": x.get("status"), "message": x.get("message"),
+                      "alive": True}
+    bpy.data.scenes.remove(dsc)
     for name, hook, fname in (("movie", "", "movie.blend"),
                               ("nocam", "", "nocam.blend"),
                               ("crash", "crash", "shot.blend"),
@@ -186,6 +201,23 @@ def session(out_json):
         json.dump(rec, fh)
 
 
+def guarded(out_json):
+    """The test render in a session whose project has an UNBAKED disk cache."""
+    import json
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    from failsafe import test_render as tr
+    bpy.ops.wm.open_mainfile(filepath=os.path.join(P, "shot.blend"))
+    bpy.context.evaluated_depsgraph_get()
+    before = snapshot()
+    r = tr.run_test_render(frame=10)
+    after = snapshot()
+    with open(out_json, "w", encoding="utf-8") as fh:
+        json.dump({"status": r.get("status"), "message": r.get("message"),
+                   "unchanged": before == after,
+                   "diff": sorted(k for k in set(before) | set(after)
+                                  if before.get(k) != after.get(k))[:6]}, fh)
+
+
 def plain(out_json):
     """A plain render of frame 10 of shot.blend, as a user would run it."""
     import json
@@ -199,9 +231,46 @@ def plain(out_json):
         json.dump({"pixels": pixels(f)}, fh)
 
 
+def sec(out_json):
+    """SEC-01 for the test render. Run WITHOUT --factory-startup, with
+    BLENDER_USER_CONFIG pointing at preferences that have auto-run ON. The session
+    opens the project with scripts off, then arms it in memory: a registered text
+    block and a Python driver, each touching <FS_MK>.text / .drv when it runs."""
+    import json
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    from failsafe import test_render as tr
+    rec = {"autorun_pref": bpy.context.preferences.filepaths.use_scripts_auto_execute}
+    bpy.ops.wm.open_mainfile(filepath=os.path.join(P, "shot.blend"),
+                             use_scripts=False)
+    t = bpy.data.texts.new("fs_sec_payload.py")
+    t.write("import os, pathlib\n_m = os.environ.get('FS_MK')\n"
+            "if _m:\n    pathlib.Path(_m + '.text').touch()\n")
+    t.use_module = True
+    ob = bpy.data.objects["Cam"]
+    d = ob.driver_add("location", 0).driver
+    d.type = "SCRIPTED"
+    d.expression = ("(__import__('os').environ.get('FS_MK') and __import__('pathlib')"
+                    ".Path(__import__('os').environ['FS_MK'] + '.drv').touch()) or 0.0")
+    for name, allow in (("control", True), ("product", False)):
+        mk = os.path.join(os.path.dirname(out_json), "mk_" + name)
+        os.environ["FS_MK"] = mk
+        r = tr.run_test_render(frame=1, _allow_scripts=allow)
+        rec[name] = {"status": r.get("status"), "text": os.path.exists(mk + ".text"),
+                     "driver": os.path.exists(mk + ".drv"),
+                     "scripts_blocked": r.get("scripts_blocked"),
+                     "message": r.get("message")}
+    os.environ.pop("FS_MK", None)
+    with open(out_json, "w", encoding="utf-8") as fh:
+        json.dump(rec, fh)
+
+
 if ARGS[0] == "build":
     build()
 elif ARGS[0] == "session":
     session(ARGS[2])
 elif ARGS[0] == "plain":
     plain(ARGS[2])
+elif ARGS[0] == "sec":
+    sec(ARGS[2])
+elif ARGS[0] == "guarded":
+    guarded(ARGS[2])

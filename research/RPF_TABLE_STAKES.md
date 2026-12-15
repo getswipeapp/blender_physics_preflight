@@ -540,3 +540,40 @@ The count is exact only when subdivision modifiers are the **only** render modif
 - A FAIL changes only in a workflow the check is not part of, and there the message keeps what it would have been.
 - `--profile` works with the CLI's single-file scan. It is refused with `--batch`, because the isolated batch child (`batch.py`) is under the AUTO-05 review and is not changed.
 - The JSON schema is unchanged: the profile shows in the messages it changes, not in a new key, because the gate's key sets are closed.
+
+## Rev 31 (2026-12-15): P0 investigation of RPF-17, RPF-10 and the PHYS-04a snapshot
+
+A relayed review flagged four possible P0 regressions. All four were real. Evidence comes from CI only: Windows and Linux, Blender 4.2.9, 4.5.9, 5.0.1 and 5.2.3. The macOS jobs got no runner. Builder-reported.
+
+**Audit method** (`tests/audit_child.py`, `project_write_audit_tests`):
+- A project folder holds an unbaked and a baked particle disk cache, and a second scene made through the data API with an animated collision object, so a scan needs the PHYS-04a snapshot.
+- Each operation runs in its own child Blender on a fresh copy of the project.
+- Every file's size, SHA-256 and mtime are compared after opening, after evaluating, and after the operation.
+- Positive control: a frame change in the session does write the cache.
+
+| Operation | 4.2 / 4.5 / 5.0 | 5.2.3 |
+|---|---|---|
+| Opening the file (Blender, before any Failsafe code) | deletes the unbaked cache's frames 2–20 | same |
+| …a cache filled by playing frames 1–20, saved at frame 1 | same (19 files deleted) | same |
+| Session save in copy mode (`write_snapshot`, also with thumbnails off, also a plain copy save) | nothing | **rewrites the current frame** (same bytes, new mtime) |
+| Scan, before rev 31 (uses that snapshot for a non-open animated physics scene) | nothing | **rewrites the current frame** |
+| CLI scan before rev 31 | nothing | **rewrites the current frame** |
+| Render-time check | nothing | nothing |
+| Batch scan of the folder (opens every file) | deletes frames 2–20 | same |
+| `libraries.write` of a scene made with `bpy.data.scenes.new` (± an extra view layer) | works | **crashes Blender** (Linux SIGSEGV, Windows 0xC0000005) |
+| …after `view_layer.update()`, or a scene made by the UI operators | works | works |
+| Save in copy mode of every one of those scenes | works | works |
+
+**Fixes:**
+1. **PHYS-04a (`scene_eval.evaluate`).** On a Blender not in `SAVE_COPY_SAFE` (measured safe: 4.2, 4.5, 5.0), a session with an unbaked disk cache gets **no snapshot**, so nothing in the project is written. Its non-open objects stay Couldn't verify, with the reason (bake the caches or turn off Disk Cache). Unbaked disk caches covered: particles, cloth, soft body, dynamic paint, and unbaked fluid domains (fluid is included without being measured).
+2. **RPF-17.**
+   - It uses the same save-copy as PHYS-04a, with the same guard. `libraries.write` is gone from the code; a test row scans the source for it.
+   - The original crash fixture (a scene made with `bpy.data.scenes.new` in the live session) now renders, and the session survives.
+   - The rev 30 Windows 5.2.3 crash is re-tested with its **original** GPU-compositor fixture. The test render must agree with a plain render of the same file, so a crash is shown to be the scene's, not the copy's.
+3. **SEC-01.**
+   - The test-render child starts with `-Y` right before the file. The file's text blocks and Python drivers don't run, even with auto-run on in the preferences.
+   - The result says when Blender blocked scripts, because such a frame may differ from a real render.
+   - The regression runs **without** `--factory-startup` (which ignores preferences and had hidden the problem), with auto-run ON and a no-`-Y` positive control.
+4. **F12 and profiles.** `profiles.apply(..., at_render=True)` applies only escalations. A render is happening, so neither "not part of this workflow" nor "this machine only" holds. An exhaustive test over every profile × check × status shows nothing is lowered at render time. The rev 30 test that asserted the opposite was replaced.
+
+**Open: AUDIT-01.** A batch scan triggers Blender's open-time reset in every file it scans. `batch.py` is frozen under AUTO-05, so this is recorded as a tripwire, not fixed. It needs an owner decision.

@@ -11622,13 +11622,22 @@ def test_render_tests():
     plain_dir = os.path.join(d, "plain")
     os.makedirs(proj)
 
-    def child(*a):
+    def child(*a, variant=""):
         p_ = subprocess.run([bpy.app.binary_path, "-b", "--factory-startup", "-P",
-                             helper, "--"] + list(a), capture_output=True, timeout=900)
+                             helper, "--"] + list(a), capture_output=True, timeout=900,
+                            env=dict(os.environ, FS_R17_VARIANT=variant))
         return (p_.stderr or p_.stdout or b"").decode("utf-8", "replace").strip(
         ).splitlines()[-3:]
 
+    from failsafe import scene_eval as _se
+    safe_copy = tuple(bpy.app.version[:2]) in _se.SAVE_COPY_SAFE
+    clean = os.path.join(d, "clean")
+    gpu = os.path.join(d, "gpu")
+    os.makedirs(clean)
+    os.makedirs(gpu)
     try:
+        child("build", clean, variant="clean")
+        child("build", gpu, variant="gpucomp")
         tail = child("build", proj)
         built = sorted(f for f in os.listdir(proj))
         caches = sorted(os.listdir(os.path.join(proj, "blendcache_shot"))) if \
@@ -11658,7 +11667,7 @@ def test_render_tests():
             any(k.startswith("blendcache_shot/") for k in changed),
             changed[:6], "render/ and blendcache_shot/ change")
         sj = os.path.join(d, "session.json")
-        tail = child("session", proj, sj)
+        tail = child("session", clean, sj, variant="clean")
         try:
             r = json.load(open(sj, encoding="utf-8"))
         except Exception:
@@ -11669,14 +11678,18 @@ def test_render_tests():
             (m.get("status"), m.get("frame"), m.get("seconds"), r.get("log"),
              r.get("error")), "passed, frame 10")
         add("the project folder is byte-identical afterwards (size, SHA-256, mtime of "
-            "every file, incl. both caches)", r.get("unchanged") is True,
+            "every file, incl. the baked cache)", r.get("unchanged") is True,
             r.get("diff"), [])
         w = m.get("written") or []
         add("it wrote its frame and the File Output into the throwaway folder",
             "frame_.png" in w and any(x.startswith("file_output") for x in w), w,
             "frame + File Output")
+        plain_clean = os.path.join(d, "plain_clean")
+        shutil.copytree(clean, plain_clean)
+        pj2 = os.path.join(d, "plain_clean.json")
+        child("plain", plain_clean, pj2, variant="clean")
         try:
-            pp = json.load(open(pj, encoding="utf-8"))["pixels"]
+            pp = json.load(open(pj2, encoding="utf-8"))["pixels"]
         except Exception:
             pp = None
         tp = r.get("test_pixels")
@@ -11703,6 +11716,77 @@ def test_render_tests():
         add("opt-in: a scan never starts a process", r.get("scan_calls") == 0 and
             (r.get("scan_results") or 0) > 0, (r.get("scan_calls"),
                                                r.get("scan_results")), 0)
+        # SEC-01: the test render never runs the file's own Python, even when the
+        # user's preferences have auto-run ON (no --factory-startup here: it would
+        # ignore those preferences and hide the problem).
+        cfg = os.path.join(d, "cfg_autorun_on")
+        os.makedirs(cfg)
+        env = dict(os.environ, BLENDER_USER_CONFIG=cfg)
+        env.pop("FS_MK", None)
+        subprocess.run([bpy.app.binary_path, "-b", "--python-expr",
+                        "import bpy; p=bpy.context.preferences; "
+                        "p.filepaths.use_scripts_auto_execute=True; p.is_dirty=True; "
+                        "bpy.ops.wm.save_userpref()"], env=env, capture_output=True,
+                       timeout=300)
+        sj2 = os.path.join(d, "sec.json")
+        p_ = subprocess.run([bpy.app.binary_path, "-b", "-P", helper, "--", "sec",
+                             clean, sj2], env=dict(env, FS_R17_VARIANT="clean"),
+                            capture_output=True, timeout=900)
+        try:
+            sr = json.load(open(sj2, encoding="utf-8"))
+        except Exception:
+            sr = {"error": (p_.stderr or p_.stdout or b"").decode(
+                "utf-8", "replace").strip().splitlines()[-3:]}
+        ctl, prod = sr.get("control", {}), sr.get("product", {})
+        add("SEC-01 setup: the session's preferences have auto-run ON",
+            sr.get("autorun_pref") is True, sr.get("autorun_pref"), True)
+        add("SEC-01 control: without -Y the copied session's text block AND Python "
+            "driver run (the payload is live)", ctl.get("text") is True and
+            ctl.get("driver") is True, ctl, "both run")
+        add("SEC-01: the test render runs neither, and says the file's Python was not "
+            "run", prod.get("text") is False and prod.get("driver") is False and
+            prod.get("scripts_blocked") is True and "Python" in (prod.get("message")
+                                                                  or ""),
+            prod, "neither; blocked, said")
+        # The original libraries.write crash fixture (5.2.3 segfaulted on a scene
+        # made with bpy.data.scenes.new): the session survives and the copy works.
+        da = r.get("dataapi") or {}
+        add("the original crash fixture (a scene made with bpy.data.scenes.new in the "
+            "session) neither crashes the session nor the copy",
+            da.get("alive") is True and da.get("status") == "passed",
+            da, "session alive, passed")
+        # A project with an UNBAKED disk cache: where a session copy would rewrite
+        # its files (scene_eval.SAVE_COPY_SAFE), the test render refuses; elsewhere
+        # it runs. The project stays byte-identical either way.
+        gj = os.path.join(d, "guarded.json")
+        child("guarded", proj, gj)
+        try:
+            g = json.load(open(gj, encoding="utf-8"))
+        except Exception:
+            g = {}
+        want = "passed" if safe_copy else "not run"
+        add("an unbaked disk cache: %s on Blender %d.%d, and the project stays "
+            "byte-identical" % (want, bpy.app.version[0], bpy.app.version[1]),
+            g.get("status") == want and g.get("unchanged") is True and
+            (safe_copy or "Disk Cache" in (g.get("message") or "")), g, want)
+        # The original GPU-compositor fixture (crashed on GPU-less Windows): a plain
+        # render and the test render must agree, so a crash is the scene's, not the
+        # copy's.
+        gp = os.path.join(d, "gpu_plain")
+        shutil.copytree(gpu, gp)
+        gpj = os.path.join(d, "gpu_plain.json")
+        child("plain", gp, gpj, variant="gpucomp")
+        plain_ok = os.path.exists(gpj)
+        gsj = os.path.join(d, "gpu_session.json")
+        child("guarded", gpu, gsj, variant="gpucomp")
+        try:
+            gs = json.load(open(gsj, encoding="utf-8"))
+        except Exception:
+            gs = {}
+        add("the original GPU-compositor fixture: the test render agrees with a plain "
+            "render (both render, or both fail)", (gs.get("status") == "passed") ==
+            plain_ok and gs.get("unchanged") is True,
+            (plain_ok, gs.get("status"), gs.get("message")), "agree")
         est = r.get("estimate") or ""
         add("the render-time guide extrapolates the measured frame (20 frames)",
             "20 frames would take about" in est and "rough guide" in est, est,
@@ -11868,9 +11952,8 @@ def _tree_diff(a, b):
     return d
 
 
-AUDIT_OPS = ("none", "write_snapshot", "write_snapshot_nopreview", "save_copy_plain",
-             "libraries_write", "run_all", "cli_json", "render_check", "frame_set",
-             "test_render")
+AUDIT_OPS = ("none", "save_copy_plain", "write_snapshot", "run_all", "cli_json",
+             "render_check", "frame_set", "test_render")
 CRASH_VARIANTS = ("open_scene", "new_scene", "new_scene_layer", "new_scene_synced",
                   "ops_new_scene", "ops_full_copy")
 
@@ -11941,6 +12024,85 @@ def project_write_audit(ops=AUDIT_OPS):
             out["played"] = None
     finally:
         shutil.rmtree(d, ignore_errors=True)
+    return out
+
+
+def project_write_audit_tests():
+    """Rev 31 P0 audit: does anything Failsafe does to a session write to the
+    project? tests/audit_child.py builds a project with an UNBAKED and a BAKED
+    particle disk cache in its folder and a second scene made through the data API
+    with an animated physics object (so a scan needs the PHYS-04a snapshot). Each
+    operation runs in its own child Blender on a fresh copy; every project file's
+    size, SHA-256 and mtime are compared. A frame change in the session is the
+    positive control (the audit does see writes)."""
+    import re as _re
+    from failsafe import scene_eval as se
+    out = []
+
+    def add(label, ok, got, want):
+        out.append(("AUDIT " + label, bool(ok), got, want))
+
+    ver = "%d.%d" % tuple(bpy.app.version[:2])
+    safe = tuple(bpy.app.version[:2]) in se.SAVE_COPY_SAFE
+    a = project_write_audit()
+    add("setup: the project was built (multi.blend + its disk caches)",
+        "multi.blend" in (a.get("built") or []) and
+        "blendcache_multi" in (a.get("built") or []), a.get("built"), "built")
+    opened = (a.get("none") or {}).get("open") or {}
+    add("ground truth (%s, recorded): Blender itself deletes the unbaked cache's "
+        "frames after the current one when the file is OPENED (%d files)" % (
+            ver, sum(1 for v in opened.values() if v == "removed")), True,
+        sorted(opened)[:3], "recorded")
+    pl = (a.get("played") or {}).get("open") or {}
+    add("ground truth (%s, recorded): the same for a cache filled by playing frames "
+        "1-20 (%d files)" % (ver, sum(1 for v in pl.values() if v == "removed")),
+        True, sorted(pl)[:3], "recorded")
+    fs = (a.get("frame_set") or {}).get("op_diff") or {}
+    add("control: a frame change in the session DOES write the unbaked cache (the "
+        "audit sees writes)", bool(fs), fs, "a change")
+    for op in ("save_copy_plain", "write_snapshot"):
+        dd = (a.get(op) or {}).get("op_diff")
+        add("ground truth (%s): a session save in copy mode (%s) %s the project's "
+            "unbaked cache, as SAVE_COPY_SAFE says" % (
+                ver, op, "leaves" if safe else "REWRITES"),
+            dd is not None and (dd == {}) == safe, dd, "unchanged" if safe else
+            "rewritten")
+    for op, what in (("run_all", "a scan (incl. the PHYS-04a snapshot path)"),
+                     ("cli_json", "the CLI scan (--json)"),
+                     ("render_check", "the render-time check"),
+                     ("test_render", "the test render"),
+                     ("none", "opening the session without any Failsafe step")):
+        r = a.get(op) or {}
+        add("%s leaves every project file byte-identical, incl. mtime (%s)" % (
+            what, ver), r.get("op_diff") == {} and r.get("op_ok", True) is not False,
+            (r.get("op_diff"), r.get("op_error"), r.get("test_render")), {})
+    ra = a.get("run_all") or {}
+    add("the scan still asks for the PHYS-04a evaluation of the non-open scene",
+        (ra.get("evaluate_calls") or 0) >= 1, ra.get("evaluate_calls"), ">= 1")
+    src = ""
+    for f in sorted(os.listdir(os.path.join(ROOT, "failsafe"))):
+        if f.endswith(".py"):
+            src += "\n".join(l for l in open(os.path.join(ROOT, "failsafe", f),
+                                              encoding="utf-8").read().splitlines()
+                             if not l.strip().startswith("#"))
+    calls = _re.findall(r"libraries\.write\(", src)
+    add("no Failsafe code calls bpy.data.libraries.write (it crashes 5.2.3 on a "
+        "data-API scene)", not calls, len(calls), 0)
+    crashed = {v: (a.get("crash_" + v) or {}).get("stage") != "written"
+               for v in CRASH_VARIANTS}
+    add("ground truth (%s, recorded): libraries.write crashes on %s" % (
+        ver, sorted(k for k, v in crashed.items() if v) or "no variant"), True,
+        crashed, "recorded")
+    saved = {v: (a.get("crash_%s_save" % v) or {}).get("stage") == "written"
+             for v in CRASH_VARIANTS}
+    add("a session save in copy mode survives every crash variant (the copy both "
+        "snapshot paths use)", all(saved.values()), saved, "all written")
+    b = a.get("batch") or {}
+    bd = b.get("op_diff") or {}
+    add("TRIPWIRE (open finding, batch.py frozen under AUTO-05): a batch scan opens "
+        "each file, so Blender deletes its unbaked cache frames past the current "
+        "one; the batch removes exactly what an open removes, nothing else",
+        bd == opened, (len(bd), len(opened)), "same as open")
     return out
 
 
@@ -12167,8 +12329,9 @@ EXPECTED_GROUP_COUNTS = {
     "rpf08_muted_tests": 12,
     "memory_floor_tests": 21,
     "workload_tests": 9,
-    "test_render_tests": 15,
+    "test_render_tests": 21,
     "profiles_tests": 12,
+    "project_write_audit_tests": 16,
 }  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 1178
 
 
@@ -12312,6 +12475,7 @@ def main():
         ("workload_tests", workload_tests),
         ("test_render_tests", test_render_tests),
         ("profiles_tests", profiles_tests),
+        ("project_write_audit_tests", project_write_audit_tests),
     ]
     unit_results = []
     group_counts = {}

@@ -7,8 +7,8 @@ driver that breaks during the render) and the real time a frame takes.
 
 It is opt-in only: no scan, check or render handler ever starts it. Isolation:
 
-  * the child never opens the user's .blend: it opens a copy of the session's
-    scenes written into a throwaway folder (see run_test_render for why);
+  * the child never opens the user's .blend: it opens a copy of the session
+    written into a throwaway folder (see start_test_render for why);
   * before rendering it points the render output, every compositor File Output
     node and Blender's temporary directory at a throwaway folder;
   * disk caches resolve next to the copy, so an unbaked cache written while the
@@ -142,13 +142,14 @@ def start_test_render(frame=None, timeout=900, binary=None, extra_args=(), keep=
     """Start rendering one frame of the CURRENT session in a separate Blender.
     Returns a TestRenderJob, or a result dict when it doesn't start ("not run").
 
-    The session's scenes (and everything they use) are written as a copy into a
-    throwaway folder, with paths made absolute so they still find the original
-    assets; the session and its .blend are unchanged. Only that copy is opened:
-    opening the original .blend in a second Blender resets its unbaked disk caches
-    and deletes cache files, and saving the session (even as a copy) rewrites the
-    current cache frame (both measured, RPF-17). Baked disk caches are copied next
-    to the copy so they are read.
+    The session is written as a copy into a throwaway folder with Blender's own
+    save in copy mode (relative paths remapped so they still find the original
+    assets; the session and its .blend are unchanged). Only that copy is opened:
+    opening the original .blend in a second Blender deletes the frames of an
+    unbaked disk cache after the current one. On a Blender where the copy itself
+    would rewrite unbaked disk-cache files (5.2.3; see
+    scene_eval.SAVE_COPY_SAFE) the test render doesn't run. Baked disk caches are
+    copied next to the copy so they are read.
 
     Returns a dict: ``status`` is "passed", "failed", "crashed", "timed out" or
     "not run"; ``seconds`` the render time of the frame (when it rendered);
@@ -166,6 +167,15 @@ def start_test_render(frame=None, timeout=900, binary=None, extra_args=(), keep=
                 "message": "Not run: unbaked external caches (%s) would be written at "
                            "their own path, which the test render can't redirect "
                            "safely. Bake them or turn off External." % ", ".join(risky)}
+    from . import scene_eval
+    touched = scene_eval.snapshot_would_touch_project()
+    if touched:
+        return {"status": "not run", "written": [], "redirected": [],
+                "message": "Not run: copying the scene would make Blender %s rewrite "
+                           "unbaked disk-cache files in your project (%s). Bake them or "
+                           "turn off Disk Cache, then test again." % (
+                               "%d.%d" % tuple(bpy.app.version[:2]),
+                               ", ".join(touched[:5]))}
     work = tempfile.mkdtemp(prefix="failsafe_testrender_")
     out_dir = os.path.join(work, "out")
     os.makedirs(out_dir)
@@ -173,12 +183,11 @@ def start_test_render(frame=None, timeout=900, binary=None, extra_args=(), keep=
     base = os.path.splitext(os.path.basename(src))[0] if src else "untitled"
     copy_path = os.path.join(work, base + ".blend")
     try:
-        # NOT a save: any save of the session, even a copy, rewrites the current
-        # frame of an unbaked disk cache in the project (measured, RPF-17).
-        # libraries.write writes the scenes and everything they use, with paths
-        # made absolute, and leaves the session and the project untouched.
-        bpy.data.libraries.write(copy_path, set(bpy.data.scenes) | set(bpy.data.texts),
-                                 path_remap="ABSOLUTE", fake_user=False)
+        # The same copy PHYS-04a uses: Blender's own save in copy mode, with other
+        # add-ons' save handlers held back. NOT bpy.data.libraries.write: on 5.2.3
+        # it crashes Blender for a scene made with bpy.data.scenes.new, which would
+        # take the user's session down (reproduced, project_write_audit_tests).
+        scene_eval.write_snapshot(copy_path)
     except Exception as exc:
         shutil.rmtree(work, ignore_errors=True)
         return {"status": "not run", "written": [], "redirected": [],
