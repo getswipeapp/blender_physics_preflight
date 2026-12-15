@@ -114,6 +114,39 @@ def build(p):
         os.remove(bak)
 
 
+def build_played(p):
+    """An unbaked disk cache filled the way a user fills it: Disk Cache on, then
+    play frames 1-20, back to frame 1, save."""
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+    sc = bpy.context.scene
+    sc.frame_start, sc.frame_end = 1, 20
+    bpy.ops.mesh.primitive_ico_sphere_add()
+    ob = bpy.context.active_object
+    ob.name = "Live"
+    ps = ob.modifiers.new("P", "PARTICLE_SYSTEM").particle_system
+    ps.settings.count = 50
+    ps.settings.frame_end = 5
+    path = os.path.join(p, "played.blend")
+    bpy.ops.wm.save_as_mainfile(filepath=path)
+    ps.point_cache.use_disk_cache = True
+    for f in range(1, 21):
+        sc.frame_set(f)
+    sc.frame_set(1)
+    bpy.ops.wm.save_mainfile()
+    bak = path + "1"
+    if os.path.exists(bak):
+        os.remove(bak)
+
+
+def exp_played(p, out_json):
+    s0 = snapshot(p)
+    bpy.ops.wm.open_mainfile(filepath=os.path.join(p, "played.blend"), load_ui=False,
+                             use_scripts=False)
+    rec = {"files_before": len(s0), "open": diff(s0, snapshot(p))}
+    with open(out_json, "w", encoding="utf-8") as fh:
+        json.dump(rec, fh)
+
+
 def exp(p, op, out_json):
     rec = {"op": op, "version": list(bpy.app.version[:3])}
     s0 = snapshot(p)
@@ -160,6 +193,19 @@ def exp(p, op, out_json):
             from failsafe import test_render
             r = test_render.run_test_render(frame=10)
             rec["test_render"] = r.get("status")
+        elif op == "write_snapshot_nopreview":
+            fp = bpy.context.preferences.filepaths
+            old_pv = fp.file_preview_type
+            fp.file_preview_type = "NONE"
+            try:
+                from failsafe import scene_eval
+                scene_eval.write_snapshot(os.path.join(os.path.dirname(out_json),
+                                                       "snap.blend"))
+            finally:
+                fp.file_preview_type = old_pv
+        elif op == "save_copy_plain":
+            bpy.ops.wm.save_as_mainfile(filepath=os.path.join(
+                os.path.dirname(out_json), "plain.blend"), copy=True)
         elif op == "frame_set":
             bpy.context.scene.frame_set(10)
         else:
@@ -187,6 +233,17 @@ def crash(d, variant, out_json):
         if variant == "new_scene_synced":
             for vl in sc.view_layers:
                 vl.update()
+    elif variant == "ops_new_scene":
+        bpy.ops.scene.new(type="NEW")
+        sc = bpy.context.scene
+        me = bpy.data.meshes.new("m")
+        ob = bpy.data.objects.new("o", me)
+        sc.collection.objects.link(ob)
+    elif variant == "ops_full_copy":
+        me = bpy.data.meshes.new("m")
+        ob = bpy.data.objects.new("o", me)
+        bpy.context.scene.collection.objects.link(ob)
+        bpy.ops.scene.new(type="FULL_COPY")
     elif variant == "open_scene":
         sc = bpy.context.scene
         me = bpy.data.meshes.new("m")
@@ -194,6 +251,13 @@ def crash(d, variant, out_json):
         sc.collection.objects.link(ob)
     with open(out_json, "w", encoding="utf-8") as fh:
         json.dump({"stage": "writing", "variant": variant}, fh)
+    if ARGS[-1].endswith("_save.json"):
+        # the PHYS-04a way: Blender's own save in copy mode
+        bpy.ops.wm.save_as_mainfile(filepath=os.path.join(d, "save_%s.blend" % variant),
+                                    copy=True)
+        with open(out_json, "w", encoding="utf-8") as fh:
+            json.dump({"stage": "written", "variant": variant}, fh)
+        return
     bpy.data.libraries.write(os.path.join(d, "lib_%s.blend" % variant),
                              set(bpy.data.scenes), path_remap="ABSOLUTE")
     with open(out_json, "w", encoding="utf-8") as fh:
@@ -202,6 +266,10 @@ def crash(d, variant, out_json):
 
 if ARGS[0] == "build":
     build(ARGS[1])
+elif ARGS[0] == "build_played":
+    build_played(ARGS[1])
+elif ARGS[0] == "exp_played":
+    exp_played(ARGS[1], ARGS[2])
 elif ARGS[0] == "exp":
     exp(ARGS[1], ARGS[2], ARGS[3])
 elif ARGS[0] == "crash":

@@ -11796,11 +11796,34 @@ def profiles_tests():
     add("CLI: an unknown profile, or --profile with --batch, is a usage error (3)",
         code_u == cli.EXIT_USAGE and code_b == cli.EXIT_USAGE and
         "can't be combined with --batch" in msg_b, (code_u, code_b), (3, 3))
+    # At render time (F12) a profile may only make things stricter: a render IS
+    # happening, so no profile may hide a render blocker. (Rev 30 had this backwards:
+    # a game/3D-print profile turned "no camera" into Not applicable at F12.)
     d0 = handlers.run_render_check(sc, profile="default")
-    dg = handlers.run_render_check(sc, profile="game")
-    add("the render-time check uses the profile (no camera: blocks by default, "
-        "not for a game export)", d0["fail"] > 0 and dg["fail"] == 0,
-        (d0["fail"], dg["fail"]), "> 0, 0")
+    worse = {n: handlers.run_render_check(sc, profile=n)["fail"]
+             for n in profiles.ORDER}
+    add("F12: no profile hides a render blocker (no camera blocks under every "
+        "profile, at least as many FAILs as the default)", d0["fail"] > 0 and
+        all(v >= d0["fail"] for v in worse.values()), (d0["fail"], worse),
+        ">= default for all")
+    bad_r = []
+    for name in profiles.ORDER:
+        got = profiles.apply(synth, name, at_render=True)
+        if len(got) != len(synth):
+            bad_r.append((name, "count", len(got)))
+            continue
+        for o, n in zip(synth, got):
+            if sev[n.status] < sev[o.status] or (o.status != Status.NA and
+                                                  n.status == Status.NA):
+                bad_r.append((name, o.check_id, o.status, n.status))
+    add("F12: at render time no profile lowers any finding (every profile x check "
+        "x status; no Not applicable, no Couldn't verify for a PASS)",
+        not bad_r and all(
+            n.status == o.status or (o.status == Status.WARNING and
+                                     n.status == Status.FAIL)
+            for name in profiles.ORDER
+            for o, n in zip(synth, profiles.apply(synth, name, at_render=True))),
+        bad_r[:6], [])
     real = eng.run_all(bpy.context)
     again = profiles.apply(real, "farm")
     add("applying a profile leaves the scan's own results untouched",
@@ -11845,9 +11868,11 @@ def _tree_diff(a, b):
     return d
 
 
-AUDIT_OPS = ("none", "write_snapshot", "libraries_write", "run_all", "cli_json",
-             "render_check", "frame_set", "test_render")
-CRASH_VARIANTS = ("open_scene", "new_scene", "new_scene_layer", "new_scene_synced")
+AUDIT_OPS = ("none", "write_snapshot", "write_snapshot_nopreview", "save_copy_plain",
+             "libraries_write", "run_all", "cli_json", "render_check", "frame_set",
+             "test_render")
+CRASH_VARIANTS = ("open_scene", "new_scene", "new_scene_layer", "new_scene_synced",
+                  "ops_new_scene", "ops_full_copy")
 
 
 def project_write_audit(ops=AUDIT_OPS):
@@ -11896,13 +11921,24 @@ def project_write_audit(ops=AUDIT_OPS):
         out["batch"] = {"returncode": p_.returncode,
                         "op_diff": _tree_diff(a, _tree_snapshot(pd))}
         for variant in CRASH_VARIANTS:
-            j = os.path.join(d, "crash_%s.json" % variant)
-            rc, tail = child("crash", d, variant, j)
-            try:
-                st = json.load(open(j, encoding="utf-8")).get("stage")
-            except Exception:
-                st = None
-            out["crash_" + variant] = {"returncode": rc, "stage": st, "tail": tail}
+            for how in ("", "_save"):
+                j = os.path.join(d, "crash_%s%s.json" % (variant, how))
+                rc, tail = child("crash", d, variant, j)
+                try:
+                    st = json.load(open(j, encoding="utf-8")).get("stage")
+                except Exception:
+                    st = None
+                out["crash_" + variant + how] = {"returncode": rc, "stage": st,
+                                                 "tail": tail}
+        pp = os.path.join(d, "played")
+        os.makedirs(pp)
+        child("build_played", pp)
+        j = os.path.join(d, "played.json")
+        child("exp_played", pp, j)
+        try:
+            out["played"] = json.load(open(j, encoding="utf-8"))
+        except Exception:
+            out["played"] = None
     finally:
         shutil.rmtree(d, ignore_errors=True)
     return out
@@ -12132,7 +12168,7 @@ EXPECTED_GROUP_COUNTS = {
     "memory_floor_tests": 21,
     "workload_tests": 9,
     "test_render_tests": 15,
-    "profiles_tests": 11,
+    "profiles_tests": 12,
 }  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 1178
 
 
