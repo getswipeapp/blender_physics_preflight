@@ -11607,6 +11607,15 @@ def test_render_tests():
     def add(label, ok, got, want):
         out.append(("RPF-17 " + label, bool(ok), got, want))
 
+    import re as _re
+    mf = open(os.path.join(os.path.dirname(HERE), "failsafe", "blender_manifest.toml"),
+              encoding="utf-8").read()
+    perm = mf.split("[permissions]", 1)[-1].split("\n[", 1)[0]
+    vals = dict(_re.findall(r'^(\w+) = "([^"]*)"', perm, _re.M))
+    add("the manifest's permission texts fit Blender's 64-character limit (the "
+        "extension doesn't build otherwise)", vals and all(len(v) <= 64 for v in
+                                                           vals.values()),
+        {k: len(v) for k, v in vals.items()}, "<= 64 each")
     helper = os.path.join(HERE, "rpf17_child.py")
     d = _tf.mkdtemp(prefix="fs_rpf17_")
     proj = os.path.join(d, "proj")
@@ -12029,7 +12038,7 @@ EXPECTED_GROUP_COUNTS = {
     "rpf08_muted_tests": 12,
     "memory_floor_tests": 21,
     "workload_tests": 9,
-    "test_render_tests": 14,
+    "test_render_tests": 15,
     "profiles_tests": 11,
 }  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 1178
 

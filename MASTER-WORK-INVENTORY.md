@@ -40,7 +40,7 @@
 >   - `--profile` is refused with `--batch`, because `batch.py` is under the AUTO-05 review and unchanged. The JSON schema is unchanged.
 >   - `profiles_tests` (11).
 > - Render preflight 80.0 → 100.0%: RPF-08 back to DONE (+0.40), RPF-16 DONE (+0.40), RPF-18 DONE (+0.80), RPF-17 DONE (+0.80), RPF-10 DONE (+0.80).
-> - Suite 1469 → 1536. The full run of this last part is CI-only: local Blender runs were stopped at the owner's request, because the crash test's `os.abort()` opened macOS crash dialogs. It now exits with `os._exit`.
+> - Suite 1469 → 1537. The full run of this last part is CI-only: local Blender runs were stopped at the owner's request, because the crash test's `os.abort()` opened macOS crash dialogs. It now exits with `os._exit`.
 >
 > **Rev 29 (2026-12-15): RPF-08 back to PARTIAL (reviewer ruling); RPF-08a/b/c built; #39 ambiguity → UNKNOWN.** **Total 61.92% → 61.52%.**
 > - **Reviewer ruling (relayed, recorded in the ledger):** RPF-08 is PARTIAL until OCIO compatibility, engine-specific material outputs and the world/light gaps are resolved. Applied: render preflight 82.5 → 80.0%, −0.40.
@@ -72,6 +72,7 @@
 > | Commit | Passed | Failed | Not executed (no runner) | Note |
 > |---|---|---|---|---|
 > | `64ceee2` (#39 + #40) | 12/12 after re-runs | 0 | 0 left: macOS 5.2.3 got no runner twice; it passed on the third attempt of run `49401723364` | builder-reported |
+> | `39b26bf` (RPF-17, RPF-10) | Windows 4.2.9, 4.5.9, 5.0.1; Linux and macOS 4.2.9/4.5.9/5.0.1 suites | **5.2.3 on all three OS.** Windows: the test-render fixture's compositor ran on the GPU, which CI lacks, so the render really crashed (fixture now forces the CPU compositor). Linux/macOS: the manifest `files` permission text was 146 characters; Blender allows 64, so the extension didn't build (shortened, plus a guard row) | macOS 4.2.9 (no runner) | fixed in the next commit; builder-reported |
 > | `caa0fe6` (rev 30: #41, #42, muted fixtures) | Windows 4/4 (`49647087149`), Linux 4/4, macOS 5.2.3 (`49647081586`) | 0 | macOS 4.2.9, 4.5.9 and 5.0.1: no runner | builder-reported; local suite 1511/1511 |
 > | `7b09460` (rev 29, muted-output fix) | **12/12** after macOS 4.2.9 passed on its third attempt |
 > | `d021d3f` (rev 29) | Linux 5.0.1, 5.2.3; Windows 5.0.1, 5.2.3 | **4.2.9 and 4.5.9 on Linux and Windows**, plus macOS 4.5.9: 1468/1469, the one muted-output case (false PASS, fixed next) | macOS 4.2.9, 5.0.1, 5.2.3 cancelled with no runner (run `49556718086`) | Windows `49556739510`; builder-reported |

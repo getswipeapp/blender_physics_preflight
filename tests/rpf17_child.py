@@ -29,6 +29,11 @@ def base(camera=True):
     sc.render.resolution_percentage = 100
     sc.render.filepath = "//render/shot_"
     sc.frame_start, sc.frame_end = 1, 20
+    try:
+        # 5.x composites on the GPU by default; CI's Windows runners have none
+        sc.render.compositor_device = "CPU"
+    except Exception:
+        pass
     if camera:
         cd = bpy.data.cameras.new("C")
         cam = bpy.data.objects.new("Cam", cd)
