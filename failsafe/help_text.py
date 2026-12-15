@@ -147,10 +147,16 @@ HELP = {
          "made. Failsafe fails it where this Blender version is proven to change "
          "the render, warns where it's proven not to, and says it couldn't verify "
          "on a version or kind of node it hasn't measured."),
-    40: ("A material renders black if nothing is connected to its Material Output. "
+    40: ("A material renders black if nothing is connected to the Material Output "
+         "the engine uses (an output set to this engine wins over one set to All). "
+         "A world with nothing connected to its World Output renders a black "
+         "background and lights nothing; a light whose nodes have nothing "
+         "connected to the Light Output is off in Cycles. "
          "A red (invalid) link is ignored when rendering. Faces on an empty "
          "material slot get Blender's default grey. An image used as data "
          "(roughness, strength, normals) but set to a colour colour space is "
-         "decoded as colour, so its values change. Failsafe checks every material "
+         "decoded as colour, so its values change. An image whose colour space "
+         "isn't in this Blender's colour configuration (a file made with another "
+         "OCIO config) is decoded with the default space. Failsafe checks every material "
          "that renders."),
 }

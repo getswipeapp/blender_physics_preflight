@@ -333,12 +333,83 @@ So the rev 26 table was right for add-on **group** nodes, but it would have give
 - a value or vector socket, or
 - a Normal Map, Bump or Displacement node.
 
-**Not covered: tracked gaps (rev 28), each with its own ID in the inventory:**
-
-| ID | Gap | What is known | Test status |
-|---|---|---|---|
-| **RPF-08a** | **World and light node trees.** #40 judges materials only. | Real render (5.2.3): a world whose World Output has nothing connected renders **black** where the wired world rendered blue. #40 says nothing. | `rpf08_material_tests` pins that #40 is silent on a world and on a light node tree. When the gap is closed these rows must be rewritten. |
-| **RPF-08b** | **OCIO cases:** a colour-space name the active OCIO config doesn't have (a file made with a custom or studio config, or ACES, opened with the stock one), a custom `OCIO` environment variable, and display/view transforms that don't exist here. | Rev 27 said such a file "can't be built in a test". That was too strong: the API refuses unknown names, but a file can be saved under a custom config (`OCIO=…`) and reopened with the stock one. Not yet measured. | No test yet. |
-| **RPF-08c** | **Material Output target per engine.** | The output that fits the engine's target is used, but that choice is not ground-truthed. | No test yet. |
+**Rev 28 gaps (RPF-08a/b/c): closed in rev 29, see below.**
 
 **Mutation check:** with `material_renders_black` always False, 3 cases fail.
+
+## Rev 29 (2026-12-15): RPF-08a/b/c closed; #39 ambiguity is UNKNOWN
+
+The reviewer ruled RPF-08 back to **PARTIAL** until OCIO compatibility, engine-specific material outputs and the world/light gaps are resolved. All three were measured with real renders and are now judged by #40. Whether that is enough to close RPF-08 is the reviewer's call; the inventory keeps it PARTIAL until then.
+
+### RPF-08c: which Material Output each engine uses
+
+Real renders, 5.2.3 locally, Cycles **and** EEVEE. `rpf08_output_tests` re-proves every case on every CI version; EEVEE is excepted only on GPU-less Windows CI.
+
+| Outputs in the material (active one first) | Cycles renders | EEVEE renders |
+|---|---|---|
+| EEVEE only (red) | **black** | red |
+| Cycles only (red) | red | **black** |
+| All (green, active) + Cycles (red) | **red** | green |
+| All (green, active) + EEVEE (red) | green | **red** |
+| EEVEE (red, active) + Cycles (green) | green | red |
+| Cycles (empty, active) + All (green) | **black** | green |
+| EEVEE (empty, active) + All (green) | green | **black** |
+| All (empty, active) + Cycles (green) | green | **black** |
+| All (empty, active) + EEVEE (green) | **black** | green |
+| All (red) + All (green, active) | green | green |
+| All (red) + All (green), none active | red (the first) | red |
+
+**Blender's rule** (`render_output`):
+- an output set to this engine beats an "All" output, **even an active one**;
+- among outputs with the same target, the active one wins, otherwise the first;
+- an output set only to the other engine is never used, so if nothing fits, the material renders black.
+
+Rev 27's `_active_output` got two of these wrong:
+- An EEVEE-only output in a Cycles scene: it renders black, but #40 **passed** it (a false PASS).
+- An empty active "All" output next to a wired Cycles output: it renders, but #40 **failed** it.
+
+Mutation: with the old rule back, 8 of 46 cases fail.
+
+Setting `mute` on an output node from Python has no effect: Blender doesn't mute outputs. The muted-output rows in the test pin this.
+
+### RPF-08a: world and light node trees
+
+| Case | Cycles | EEVEE | #40 |
+|---|---|---|---|
+| World wired (blue) | blue | blue | silent |
+| World Output with nothing connected | black | black | WARNING |
+| World with no World Output | black | black | WARNING |
+| A second, empty World Output made active | black | black | WARNING |
+| World Output set to the other engine only | black | black | WARNING |
+| Light without nodes / with default nodes | lit | lit | silent |
+| Light nodes, Light Output with nothing connected | **off** | lit (EEVEE ignores light nodes) | WARNING in Cycles only |
+| Light nodes with no Light Output | **off** | lit | WARNING in Cycles only |
+
+A world gets a WARNING, not a FAIL. A black world that lights nothing is often deliberate, for example a product shot on black or a render composited over transparency. A material with nothing connected is still a FAIL.
+
+### RPF-08b: a file made with another OCIO config
+
+The test builds a custom config from the running Blender's own config, adding one colour space (`FS Custom`, a square root) and one view (`FS View`). A child Blender running under that config builds the scene, renders it and saves it. Another child reopens the file under Blender's own config.
+
+Result on 5.2.3, re-proved on every CI version by `rpf08_ocio_tests`:
+- **Image colour space:** Blender prints a console warning ("not found, will use default instead") and decodes the image with the default space. The render changes, 0.502 → 0.737. The image's colour-space name is left **empty**, so #40 detects it, WARNs and names the image. Under the original config, #40 does not flag it.
+- **View transform:** Blender replaces the unknown view with "Standard" **while the file loads** and only logs it. Nothing in the loaded file shows the original view, so Python can't detect this. This is a **tracked limitation**, not a pass: the test pins that #40 makes no claim about the view. Detecting it would mean reading the `.blend` file's raw scene data before Blender rewrites it.
+
+### #39: when the kind of node can't be told, UNKNOWN
+
+The reviewer asked that ambiguous node ownership or shape detection give UNKNOWN, not an unsupported conclusion. Probing found two real misjudgements in rev 28's detection:
+
+| Case | Rev 28 | Real render (5.2, Cycles) | Rev 29 |
+|---|---|---|---|
+| A plain node, plus a material custom property holding a node group | taken for a group node → **false FAIL** | unchanged | plain → WARNING |
+| A group node whose inner group a visible group node also uses | taken for plain → WARNING "**still renders as made**" | **changes** | **UNKNOWN** |
+| A plain and a group node in one material | both kinds; judged when the table agreed | changes | **UNKNOWN** |
+| Two group nodes sharing one inner group (a duplicated node) | taken as both kinds → UNKNOWN in Cycles 5.2 | changes | group → FAIL |
+
+**How it works now** (`group_references`, `undefined_shape`):
+- Every user of every node group is accounted for by the references Python can see: group nodes, ID properties (nested too), Geometry Nodes modifiers, the scene's compositor and fake users. Driver targets are visible but add no user.
+- A group the tree's owner holds with no visible reference counts as a hidden user, which is what an undefined group node leaves behind.
+- The answer is "plain" only if there are no hidden users, and "group" only if the hidden users exactly match the number of undefined nodes.
+- In every other case #39 says UNKNOWN: the counts don't match, a group the owner visibly uses has users nothing explains, a held group is explained by nothing, or `user_map` fails.
+
+`rpf07_addon_tests` grew 37 → 45. Mutation: with the ambiguity rules off, 2 cases fail.

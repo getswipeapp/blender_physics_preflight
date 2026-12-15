@@ -10643,7 +10643,7 @@ def rpf07_addon_tests():
         child("build", d)
         names = ["clean", "shader", "eevee", "nested", "muted", "idle", "hidden",
                  "gnmat", "gn", "comp", "closure", "passthru", "gnset", "plain",
-                 "plaineevee", "plaingn"]
+                 "plaineevee", "plaingn", "plainprop", "share", "mixed", "dupshare"]
         eevees = ("eevee", "plaineevee")
         built = [n for n in names if os.path.exists(os.path.join(d, n + ".blend"))]
         add("setup: every scenario was built with the stand-in add-on",
@@ -10708,8 +10708,24 @@ def rpf07_addon_tests():
                 ("plaineevee", "eevee", "plain", "FS Plain",
                  "an EEVEE material (a Python node that isn't a group)"),
                 ("plaingn", "geometry", "plain", "FS Plain",
-                 "a Geometry Nodes modifier (a Python node that isn't a group)")):
-            want = cr.undefined_effect(ctxk, shape=shape)
+                 "a Geometry Nodes modifier (a Python node that isn't a group)"),
+                # Telling the kind apart. A custom property holding a node group
+                # must not make a plain node look like a group node; two group
+                # nodes sharing one inner group are still group nodes. When the
+                # kind can't be told for certain (an inner group also used by a
+                # visible node; both kinds in one tree) #39 must say Couldn't
+                # verify: shape None.
+                ("plainprop", "cycles", "plain", "FS Plain",
+                 "a Cycles material (a plain node, and a custom property holding "
+                 "a node group)"),
+                ("dupshare", "cycles", "group", "FS Red",
+                 "a Cycles material (two group nodes sharing one inner group)"),
+                ("share", "cycles", None, "FS Red",
+                 "a Cycles material (a group node whose inner group a visible "
+                 "node also uses)"),
+                ("mixed", "cycles", None, "FS Plain",
+                 "a Cycles material (a plain and a group node together)")):
+            want = cr.undefined_effect(ctxk, shape=shape) if shape else None
             got = changed(n)
             st, msg = c39(n)
             if n in eevees and win_eevee:
@@ -10717,11 +10733,12 @@ def rpf07_addon_tests():
                     "CI; proved on macOS and Linux)" % (ver, what),
                     got is None, pix(n), "no render here")
             elif want is None:
-                # Not measured for this version yet: recorded, not asserted, and #39
-                # must say Couldn't verify.
-                add("observation (%s, not in the table yet): a missing add-on node in "
-                    "%s %s the render" % (ver, what, {True: "CHANGES", False:
-                                                    "does NOT change"}.get(got, "?")),
+                # Not measured for this version yet, or the kind of node can't be
+                # told: recorded, not asserted, and #39 must say Couldn't verify.
+                add("observation (%s, %s): a missing add-on node in %s %s the render"
+                    % (ver, "kind of node ambiguous" if shape is None else
+                       "not in the table yet", what, {True: "CHANGES", False:
+                                                      "does NOT change"}.get(got, "?")),
                     True, (pix(n), got), "recorded")
             else:
                 add("ground truth (%s): a missing add-on node in %s %s the render, as "
@@ -10757,11 +10774,12 @@ def rpf07_addon_tests():
             cr.undefined_effect("cycles", (4, 2)) is True, (
                 cr.undefined_effect("cycles", (9, 9)),
                 cr.undefined_effect("cycles", (4, 2))), (None, True))
-        # Unit: when the kind of node is ambiguous the answer stands only if both
-        # kinds agree; a compositor holding a plain Python node crashes Blender 5.2
+        # Unit: when different trees feeding one output hold different kinds, the
+        # answer stands only if both kinds agree; a compositor holding a plain Python node crashes Blender 5.2
         # even with its add-on, so that is never judged.
         both = {"group", "plain"}
-        add("an ambiguous node kind is judged only when both kinds agree",
+        add("trees of both kinds feeding one output are judged only when both "
+            "kinds agree",
             cr.undefined_effect("cycles", (5, 2), both) is None and
             cr.undefined_effect("geometry", (5, 2), both) is False and
             cr.undefined_effect("eevee", (5, 2), both) is True and
@@ -10994,9 +11012,8 @@ def rpf08_material_tests():
             cr.material_renders_black(m, "CYCLES") is True and
             cr.material_renders_black(mv, "CYCLES") is False, None, True)
 
-        # 8. Tracked gaps, not judged by #40 yet (RPF-08a: world and light node
-        # trees). These rows record the ground truth and pin that #40 is silent, so
-        # the day the gap is closed they must be rewritten, not silently pass.
+        # 8. RPF-08a: world and light node trees (closed in rev 29; the full matrix,
+        # in both engines, is rpf08_output_tests).
         sc, ob = scene()
         ob.hide_render = True               # the camera sees only the world
         w = sc.world
@@ -11015,14 +11032,17 @@ def rpf08_material_tests():
             wt.links.remove(lk)
         wt.links.new(bg.outputs[0], wo.inputs[0])
         lit = render()
+        st, msg = res40()
+        add("a wired world isn't flagged", "W08" not in msg, (st, msg[:80]),
+            "W08 not named")
         wt.links.remove(wt.links[0])
         cut = render()
-        add("gap RPF-08a, recorded: a world whose output has nothing connected renders "
-            "%s" % ("differently from the wired world" if not close(lit, cut) else
-                    "the same as the wired world"), True, (lit, cut), "recorded")
+        add("ground truth: a world whose output has nothing connected renders black",
+            max(cut) < 0.02 and max(lit) > 0.2, (lit, cut), "black")
         st, msg = res40()
-        add("gap RPF-08a: #40 doesn't judge world node trees yet",
-            st != Status.FAIL and "W08" not in msg, (st, msg[:80]), "silent")
+        add("#40 WARNs for a world whose output has nothing connected",
+            st == Status.WARNING and "World 'W08'" in msg, (st, msg[:80]),
+            "WARNING naming W08")
         ld = bpy.data.lights.new("L08", "POINT")
         ld.use_nodes = True
         for lk in list(ld.node_tree.links):
@@ -11030,10 +11050,191 @@ def rpf08_material_tests():
         lo = bpy.data.objects.new("L08", ld)
         sc.collection.objects.link(lo)
         st, msg = res40()
-        add("gap RPF-08a: #40 doesn't judge light node trees yet",
-            st != Status.FAIL and "L08" not in msg, (st, msg[:80]), "silent")
+        add("#40 WARNs for a Cycles light whose nodes have nothing connected",
+            st == Status.WARNING and "Light 'L08'" in msg, (st, msg[:120]),
+            "WARNING naming L08")
     finally:
         fixtures.reset()
+        shutil.rmtree(d, ignore_errors=True)
+    return out
+
+
+def rpf08_output_tests():
+    """RPF-08a/c, check #40: which output node each engine renders from (material,
+    world, light), proved with REAL renders in Cycles and EEVEE on every CI version.
+    tests/rpf08_child.py builds each case in a child Blender per engine, renders it,
+    and records Failsafe's prediction and #40's verdict. Every case must agree with
+    the render: the colour Failsafe predicts is the colour Blender renders, and #40
+    flags exactly the cases that render black (or a light that is off)."""
+    import json
+    import shutil
+    import subprocess
+    import tempfile as _tf
+    out = []
+
+    def add(label, ok, got, want):
+        out.append(("RPF-08 " + label, bool(ok), got, want))
+
+    ver = "%d.%d" % tuple(bpy.app.version[:2])
+    helper = os.path.join(HERE, "rpf08_child.py")
+    d = _tf.mkdtemp(prefix="fs_rpf08o_")
+    win = sys.platform == "win32"
+
+    def colour(p):
+        if not p:
+            return None
+        if max(p) < 0.05:
+            return "black"
+        return "red" if p[0] > p[1] else "green"
+
+    try:
+        for eng in ("CYCLES", "EEVEE"):
+            j = os.path.join(d, eng + ".json")
+            try:
+                pr = subprocess.run([bpy.app.binary_path, "-b", "--factory-startup",
+                                     "-P", helper, "--", eng, j],
+                                    capture_output=True, timeout=900)
+                tail = (pr.stderr or pr.stdout or b"").decode(
+                    "utf-8", "replace").strip().splitlines()[-3:]
+            except Exception as exc:
+                tail = [str(exc)]
+            try:
+                r = json.load(open(j, encoding="utf-8"))
+            except Exception:
+                r = {}
+            n_mat = len(r.get("materials", {}))
+            rendered = all("pixel" in v for sec in ("materials", "world", "light")
+                           for v in r.get(sec, {}).values())
+            whole = n_mat == 13 and len(r.get("world", {})) == 5 and \
+                len(r.get("light", {})) == 4 and rendered
+            skip = eng == "EEVEE" and win and not whole
+            if skip:
+                add("%s (%s): EEVEE can't render on GPU-less Windows CI; proved on "
+                    "macOS and Linux" % (eng, ver), True, tail, "no render here")
+                for _ in range(13 + 5 + 4):
+                    add("%s (%s): case not run here (EEVEE on GPU-less Windows CI)"
+                        % (eng, ver), True, None, "skipped")
+                continue
+            add("%s (%s): every case ran and rendered" % (eng, ver), whole,
+                (n_mat, len(r.get("world", {})), len(r.get("light", {})), tail),
+                "13 materials, 5 worlds, 4 lights")
+            for name, v in sorted(r.get("materials", {}).items()):
+                got = colour(v.get("pixel"))
+                st = [x[0] for x in v.get("c40", [])]
+                black = got == "black"
+                ok = got == v.get("predicted") and \
+                    (v.get("black_predicted") is black) and \
+                    (("FAIL" in st) if black else ("FAIL" not in st))
+                add("%s (%s) material '%s': Blender renders %s, Failsafe predicts %s; "
+                    "#40 %s" % (eng, ver, name, got, v.get("predicted"),
+                                "FAILs" if black else "doesn't FAIL"), ok,
+                    (v.get("pixel"), v.get("predicted"), st), got)
+            for name, v in sorted(r.get("world", {}).items()):
+                p = v.get("pixel")
+                black = bool(p) and max(p) < 0.02
+                msg = " ".join(x[1] for x in v.get("c40", []))
+                ok = bool(p) and v.get("black_predicted") is black and \
+                    (("World 'W'" in msg) is black)
+                add("%s (%s) world '%s': renders %s; #40 %s" % (
+                    eng, ver, name, "black" if black else "lit",
+                    "WARNs" if black else "is silent"), ok,
+                    (p, v.get("black_predicted"), msg[:80]), "agree")
+            for name, v in sorted(r.get("light", {}).items()):
+                p = v.get("pixel")
+                off = bool(p) and max(p) < 0.02
+                msg = " ".join(x[1] for x in v.get("c40", []))
+                ok = bool(p) and v.get("off_predicted") is off and \
+                    (("Light 'L'" in msg) is off)
+                add("%s (%s) light '%s': renders %s; #40 %s" % (
+                    eng, ver, name, "off" if off else "on",
+                    "WARNs" if off else "is silent"), ok,
+                    (p, v.get("off_predicted"), msg[:80]), "agree")
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+    return out
+
+
+def rpf08_ocio_tests():
+    """RPF-08b, check #40: a file made with another OCIO config. A custom config is
+    made from THIS Blender's own config (one extra colour space and view); a child
+    Blender builds and renders a scene with them under that config, another reopens
+    it under Blender's own config. Proved on every CI version with REAL renders."""
+    import json
+    import re
+    import shutil
+    import subprocess
+    import tempfile as _tf
+    out = []
+
+    def add(label, ok, got, want):
+        out.append(("RPF-08b " + label, bool(ok), got, want))
+
+    ver = "%d.%d" % tuple(bpy.app.version[:2])
+    helper = os.path.join(HERE, "rpf08_child.py")
+    d = _tf.mkdtemp(prefix="fs_rpf08b_")
+    try:
+        src = os.path.join(bpy.utils.resource_path("LOCAL"), "datafiles",
+                           "colormanagement")
+        cfg = os.path.join(d, "cfg")
+        shutil.copytree(src, cfg)
+        p_ = os.path.join(cfg, "config.ocio")
+        text = open(p_, encoding="utf-8").read()
+        text, nv = re.subn(r"(\ndisplays:\n  [^\n]+:\n)",
+                           "\\1    - !<View> {name: FS View, colorspace: FS Custom}\n",
+                           text, count=1)
+        text = re.sub(r"active_views: \[(?=\S)", "active_views: [FS View, ", text,
+                      count=1)
+        text, nc = re.subn(r"\ncolorspaces:\n", "\ncolorspaces:\n"
+                           "  - !<ColorSpace>\n"
+                           "    name: FS Custom\n"
+                           "    family: Custom\n"
+                           "    bitdepth: 32f\n"
+                           "    isdata: false\n"
+                           "    from_reference: !<ExponentTransform> "
+                           "{value: [0.5, 0.5, 0.5, 1]}\n\n", text, count=1)
+        open(p_, "w", encoding="utf-8").write(text)
+        add("setup: a custom OCIO config was made from this Blender's own (%s)" % ver,
+            nv == 1 and nc == 1, (nv, nc), (1, 1))
+        res = {}
+        for mode in ("build", "reopen"):
+            env = dict(os.environ)
+            env.pop("OCIO", None)
+            if mode == "build":
+                env["OCIO"] = p_
+            j = os.path.join(d, mode + ".json")
+            pr = subprocess.run([bpy.app.binary_path, "-b", "--factory-startup",
+                                 "-P", helper, "--", "ocio", mode, d, j],
+                                capture_output=True, timeout=900, env=env)
+            try:
+                res[mode] = json.load(open(j, encoding="utf-8"))
+            except Exception:
+                res[mode] = {"error": (pr.stderr or pr.stdout or b"").decode(
+                    "utf-8", "replace").strip().splitlines()[-3:]}
+        b, r = res["build"], res["reopen"]
+        add("the custom colour space and view were used when the file was made",
+            b.get("colourspace") == "FS Custom" and b.get("view") == "FS View" and
+            "pixel" in b, b, "FS Custom, FS View")
+        st_b = [x[0] for x in b.get("c40", [])]
+        add("#40 doesn't flag the image under the config it was made with",
+            "FS Custom" == b.get("colourspace") and not any(
+                "colour configuration" in x[1] for x in b.get("c40", [])), st_b,
+            "not flagged")
+        changed = bool(b.get("pixel")) and bool(r.get("pixel")) and max(
+            abs(x - y) for x, y in zip(b["pixel"], r["pixel"])) > 0.05
+        add("ground truth (%s): reopened with Blender's own config, the image's colour "
+            "space is lost and the render changes" % ver,
+            r.get("colourspace") != "FS Custom" and changed,
+            (r.get("colourspace"), b.get("pixel"), r.get("pixel")), "lost, changes")
+        msg = " ".join(x[1] for x in r.get("c40", []))
+        add("#40 WARNs naming the image whose colour space was lost",
+            "WARNING" in [x[0] for x in r.get("c40", [])] and "fs_grey" in msg and
+            "colour configuration" in msg, msg[:140], "WARNING naming fs_grey")
+        add("tracked limitation (%s): the custom view transform is replaced while the "
+            "file loads (now %r); #40 can't see it and doesn't claim to" % (
+                ver, r.get("view")),
+            r.get("view") != "FS View" and "view" not in msg.lower(),
+            r.get("view"), "replaced, not judged")
+    finally:
         shutil.rmtree(d, ignore_errors=True)
     return out
 
@@ -11254,8 +11455,10 @@ EXPECTED_GROUP_COUNTS = {
     "render_readiness_tests": 26,
     "render_basics_tests": 23,
     "output_physics_render_tests": 19,
-    "rpf07_addon_tests": 37,
-    "rpf08_material_tests": 21,
+    "rpf07_addon_tests": 45,
+    "rpf08_material_tests": 22,
+    "rpf08_output_tests": 46,
+    "rpf08_ocio_tests": 6,
 }  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 1178
 
 
@@ -11392,6 +11595,8 @@ def main():
         ("output_physics_render_tests", output_physics_render_tests),
         ("rpf07_addon_tests", rpf07_addon_tests),
         ("rpf08_material_tests", rpf08_material_tests),
+        ("rpf08_output_tests", rpf08_output_tests),
+        ("rpf08_ocio_tests", rpf08_ocio_tests),
     ]
     unit_results = []
     group_counts = {}

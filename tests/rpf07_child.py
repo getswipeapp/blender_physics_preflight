@@ -23,7 +23,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCENARIOS = ["clean", "shader", "eevee", "nested", "muted", "idle", "hidden",
              "gnmat", "gn", "comp",
              # more node shapes, so the table isn't generalised from one node each
-             "closure", "passthru", "gnset", "plain", "plaineevee", "plaingn"]
+             "closure", "passthru", "gnset", "plain", "plaineevee", "plaingn",
+             # telling the kind of node apart: tricky ownership
+             "plainprop", "share", "mixed", "dupshare"]
 
 
 def _inner_closure():
@@ -293,6 +295,40 @@ def build(d):
                 nt.links.new(pn.outputs[0], em.inputs[0])
             else:
                 nt.links.new(nt.nodes.new("FSPlainNode").outputs[0], em.inputs[0])
+            _plane(sc, m)
+        elif name in ("plainprop", "share", "mixed", "dupshare"):
+            m = _emission_material("Mat", grey)
+            nt = m.node_tree
+            em = next(n for n in nt.nodes if n.type == "EMISSION")
+            if name == "plainprop":
+                # a plain node, and a custom property holding a node group
+                nt.links.new(nt.nodes.new("FSPlainNode").outputs[0], em.inputs[0])
+                m["fs_ref"] = bpy.data.node_groups.new("Extra", "ShaderNodeTree")
+            elif name == "share":
+                # a group node whose inner group a visible group node also uses
+                fs = nt.nodes.new("FSRedNode")
+                nt.links.new(fs.outputs[0], em.inputs[0])
+                nt.nodes.new("ShaderNodeGroup").node_tree = fs.node_tree
+            elif name == "mixed":
+                # one plain and one group node feeding the same material
+                mix = nt.nodes.new("ShaderNodeMix")
+                mix.data_type = "RGBA"
+                mix.inputs[0].default_value = 0.5
+                nt.links.new(nt.nodes.new("FSPlainNode").outputs[0], mix.inputs[6])
+                nt.links.new(nt.nodes.new("FSRedNode").outputs[0], mix.inputs[7])
+                nt.links.new(mix.outputs[2], em.inputs[0])
+            else:
+                # two group nodes sharing one inner group (a duplicated node)
+                a = nt.nodes.new("FSRedNode")
+                b = nt.nodes.new("FSRedNode")
+                spare = b.node_tree
+                b.node_tree = a.node_tree
+                bpy.data.node_groups.remove(spare)
+                mix = nt.nodes.new("ShaderNodeMix")
+                mix.data_type = "RGBA"
+                nt.links.new(a.outputs[0], mix.inputs[6])
+                nt.links.new(b.outputs[0], mix.inputs[7])
+                nt.links.new(mix.outputs[2], em.inputs[0])
             _plane(sc, m)
         elif name in ("gnset", "plaingn"):
             # a visible green plane; the add-on node sits between input and output

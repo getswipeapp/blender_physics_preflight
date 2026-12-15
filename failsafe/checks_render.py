@@ -1281,24 +1281,128 @@ def undefined_feeding(tree, starts, _depth=0, trees=None, holders=None):
     return found
 
 
-def undefined_shape(tree, owner, umap):
-    """"group", "plain" or {"group", "plain"} for the undefined nodes in ``tree``.
-    ``owner`` is the ID that holds the tree (the material, world, light, scene for an
-    embedded compositor, or the node group itself); ``umap`` is bpy.data.user_map
-    over node groups. Groups the tree's own nodes reference are explained; any
-    other group the owner holds belongs to an undefined add-on group node."""
+def _idprop_groups(holder, out, _depth=0):
+    """Node groups an ID property of ``holder`` points at (each adds a user)."""
+    try:
+        keys = list(holder.keys())
+    except Exception:
+        return
+    for k in keys:
+        try:
+            v = holder[k]
+        except Exception:
+            continue
+        _idprop_value(v, out, _depth)
+
+
+def _idprop_value(v, out, _depth):
+    if isinstance(v, bpy.types.NodeTree):
+        out.append(v)
+    elif _depth < 4 and hasattr(v, "keys"):
+        _idprop_groups(v, out, _depth + 1)
+    elif _depth < 4 and isinstance(v, (list, tuple)):
+        for x in v:
+            _idprop_value(x, out, _depth + 1)
+
+
+def _id_group_refs(idb, real):
+    """(counted, seen): node groups ``idb`` visibly references. ``counted`` lists
+    references that add a user (group nodes, ID properties, modifiers, the scene's
+    compositor, its own tree); ``seen`` also holds driver targets, which don't."""
+    counted, seen = [], []
+    _idprop_groups(idb, counted)
+    trees = []
+    if isinstance(idb, bpy.types.NodeTree):
+        trees.append(idb)
+    else:
+        t = getattr(idb, "node_tree", None)
+        if isinstance(t, bpy.types.NodeTree):
+            if t.as_pointer() in real:
+                counted.append(t)      # a real group, not an embedded tree
+            else:
+                trees.append(t)
+    for t in trees:
+        if t is not idb:
+            _idprop_groups(t, counted)
+        for n in t.nodes:
+            g = getattr(n, "node_tree", None)
+            if isinstance(g, bpy.types.NodeTree):
+                counted.append(g)
+            _idprop_groups(n, counted)
+    for md in getattr(idb, "modifiers", []):
+        g = getattr(md, "node_group", None)
+        if g is not None:
+            counted.append(g)
+    g = getattr(idb, "compositing_node_group", None)
+    if g is not None:
+        counted.append(g)
+    for holder in [idb] + [t for t in trees if t is not idb]:
+        ad = getattr(holder, "animation_data", None)
+        for fc in (getattr(ad, "drivers", None) or []):
+            for var in fc.driver.variables:
+                for tg in var.targets:
+                    if isinstance(getattr(tg, "id", None), bpy.types.NodeTree):
+                        seen.append(tg.id)
+    return counted, counted + seen
+
+
+def group_references():
+    """What every node group's users are made of, as far as Python can see:
+    (umap, counted, seen_by). ``counted[ptr]`` is the users visible references
+    account for (fake user included); ``seen_by[owner ptr]`` the groups an ID
+    visibly references. A group with more users than ``counted`` is also held by
+    something Python can't see, such as an undefined add-on group node."""
+    groups = list(bpy.data.node_groups)
+    umap = bpy.data.user_map(subset=groups)
+    counted = {g.as_pointer(): (1 if g.use_fake_user else 0) for g in groups}
+    seen_by = {}
+    owners = {}
+    for users in umap.values():
+        for u in users:
+            owners[u.as_pointer()] = u
+    real = set(counted)
+    for op, u in owners.items():
+        c, s = _id_group_refs(u, real)
+        for g in c:
+            counted[g.as_pointer()] = counted.get(g.as_pointer(), 0) + 1
+        seen_by[op] = {g.as_pointer() for g in s}
+    return umap, counted, seen_by
+
+
+def undefined_shape(tree, owner, refs):
+    """"group" or "plain" for the undefined nodes in ``tree``, or None when that
+    can't be told for certain. ``owner`` is the ID that holds the tree (the
+    material, world, light, scene for an embedded compositor, or the node group
+    itself); ``refs`` is group_references(). On reload an undefined add-on group
+    node shows no node tree, but its inner group keeps a user held by ``owner``:
+    those hidden users are counted. None (ambiguous) when a group the owner
+    visibly uses also has users nothing visible explains, or when the hidden
+    users don't match the number of undefined nodes."""
+    if owner is None or refs is None:
+        return None
+    umap, counted, seen_by = refs
     undef = sum(1 for n in tree.nodes if is_undefined_node(n))
-    known = {getattr(n, "node_tree", None).as_pointer() for n in tree.nodes
-             if getattr(n, "node_tree", None) is not None}
-    known.add(tree.as_pointer())
+    if undef == 0:
+        return None
     op = owner.as_pointer()
-    held = sum(1 for g, users in umap.items() if g.as_pointer() not in known
-               and any(u.as_pointer() == op for u in users))
-    if held == 0:
+    seen = seen_by.get(op, set())
+    hidden = 0
+    for g, users in umap.items():
+        if not any(u.as_pointer() == op for u in users):
+            continue
+        extra = g.users - counted.get(g.as_pointer(), 0)
+        if g.as_pointer() in seen:
+            if extra > 0:
+                return None    # an unseen user, maybe this owner's undefined node
+            continue
+        if extra <= 0:
+            return None        # held by the owner through something not counted
+        hidden += extra
+    if hidden == 0:
         return "plain"
-    if held >= undef:
+    if hidden == undef:
         return "group"
-    return {"group", "plain"}
+    return None
 
 
 def _undefined_anywhere(tree, _seen=None):
@@ -1388,7 +1492,7 @@ def c39_addon_dependencies(ctx, mk):
     checked = 0
     shader_ctx = _engine_context(scene)
 
-    umap = []
+    refs = []
 
     def owner_of(t, top, top_owner):
         if t.as_pointer() == top.as_pointer():
@@ -1396,13 +1500,20 @@ def c39_addon_dependencies(ctx, mk):
         return t    # a node group holds its own nodes' groups
 
     def shapes_of(holders, top, top_owner):
-        if not umap:
-            umap.append(bpy.data.user_map(subset=list(bpy.data.node_groups)))
+        """The kinds of the feeding undefined nodes, one per tree that holds them;
+        None when any tree's kind can't be told for certain."""
+        if not refs:
+            try:
+                refs.append(group_references())
+            except Exception:
+                refs.append(None)
         got = set()
         for t in holders.values():
-            sh = undefined_shape(t, owner_of(t, top, top_owner), umap[0])
-            got.update([sh] if isinstance(sh, str) else sh)
-        return got or {"group"}
+            sh = undefined_shape(t, owner_of(t, top, top_owner), refs[0])
+            if sh is None:
+                return None
+            got.add(sh)
+        return got or None
 
     def judge(kind, idb, tree, starts, context, obj=None, owner=None):
         holders = {}
@@ -1421,7 +1532,12 @@ def c39_addon_dependencies(ctx, mk):
         hint = ("Install and enable the add-on that provides it, or replace it "
                 "with built-in nodes.")
         shape = shapes_of(holders, tree, owner if owner is not None else idb)
-        effect = undefined_effect(context, shape=shape) if context else False
+        if not context:
+            effect = False     # this engine doesn't render node materials
+        elif shape is None:
+            effect = None      # which kind of add-on node it is can't be told
+        else:
+            effect = undefined_effect(context, shape=shape)
         if effect is True:
             out.append(mk(Status.FAIL, "%s. In Blender %s it doesn't render as made: "
                           "%s, with no error." % (head, ver, {
@@ -1518,8 +1634,16 @@ def c39_addon_dependencies(ctx, mk):
 # ---- #40 material health (RPF-08) --------------------------------------------
 # Ground truth (real Cycles renders, research/RPF_TABLE_STAKES.md "RPF-08"; re-proved
 # on every CI version by rpf08_material_tests):
-#   * a node material with no active Material Output, or whose output has nothing
-#     connected, renders BLACK -> FAIL;
+#   * a node material with no Material Output the engine uses, or whose output has
+#     nothing connected, renders BLACK -> FAIL. Which output the engine uses is
+#     Blender's own rule (render_output, RPF-08c);
+#   * a world with no connected World Output renders a black background that lights
+#     nothing -> WARNING (a black world is often deliberate); a light whose node
+#     tree has no connected Light Output is off in Cycles -> WARNING (RPF-08a);
+#   * an image whose colour space isn't in this Blender's OCIO config (the file was
+#     made with another config) is decoded with the default space -> WARNING
+#     (RPF-08b). A view transform the config lacks is replaced while the file
+#     loads, with no trace Python can read: not detectable (tracked limitation);
 #   * an invalid (red) link is ignored by the render: the input falls back to its
 #     own value -> WARNING;
 #   * faces assigned to an EMPTY material slot render with Blender's default
@@ -1530,23 +1654,72 @@ def c39_addon_dependencies(ctx, mk):
 _DATA_NODES = frozenset({"NORMAL_MAP", "BUMP", "DISPLACEMENT", "VECTOR_DISPLACEMENT"})
 
 
-def _active_output(tree, engine):
-    outs = [n for n in tree.nodes if n.type == "OUTPUT_MATERIAL" and not n.mute]
-    want = ("ALL", "CYCLES" if engine == "CYCLES" else "EEVEE")
-    fit = [n for n in outs if getattr(n, "target", "ALL") in want] or outs
-    act = [n for n in fit if getattr(n, "is_active_output", False)]
-    return (act or fit or [None])[0]
+def _engine_target(engine):
+    if engine == "CYCLES":
+        return "CYCLES"
+    if str(engine).startswith("BLENDER_EEVEE"):
+        return "EEVEE"
+    return None
+
+
+def render_output(tree, engine, kind="OUTPUT_MATERIAL"):
+    """The output node the engine renders from, as Blender picks it (measured,
+    research/RPF_TABLE_STAKES.md "RPF-08c"): an output targeted at this engine wins
+    over an "All" output, even an active one; among outputs with the same target the
+    active one wins, else the first. An output targeted only at the other engine is
+    never used. None: no output fits, so the tree renders nothing."""
+    tgt = _engine_target(engine)
+    best = None
+    for n in tree.nodes:
+        if n.type != kind or n.mute:
+            continue
+        t = getattr(n, "target", "ALL")
+        if t not in ("ALL", tgt):
+            continue
+        if best is None:
+            best = n
+            continue
+        bt = getattr(best, "target", "ALL")
+        if t == tgt and bt == "ALL":
+            best = n
+        elif t == bt and getattr(n, "is_active_output", False) and \
+                not getattr(best, "is_active_output", False):
+            best = n
+    return best
+
+
+def _output_empty(tree, engine, kind, sockets):
+    out = render_output(tree, engine, kind)
+    if out is None:
+        return True
+    return not any(s.is_linked for s in out.inputs if s.name in sockets)
 
 
 def material_renders_black(mat, engine):
     """True when the material's node tree gives the render nothing to shade."""
     if not getattr(mat, "use_nodes", True) or mat.node_tree is None:
         return False
-    out = _active_output(mat.node_tree, engine)
-    if out is None:
-        return True
-    return not any(s.is_linked for s in out.inputs
-                   if s.name in ("Surface", "Volume"))
+    return _output_empty(mat.node_tree, engine, "OUTPUT_MATERIAL",
+                         ("Surface", "Volume"))
+
+
+def world_renders_black(world, engine):
+    """True when the world's node tree gives the render nothing: a black
+    background that lights nothing (measured, RPF-08a)."""
+    if world is None or not getattr(world, "use_nodes", True) or \
+            world.node_tree is None:
+        return False
+    return _output_empty(world.node_tree, engine, "OUTPUT_WORLD",
+                         ("Surface", "Volume"))
+
+
+def light_nodes_off(light, engine):
+    """True when Cycles renders this light as off because its node tree has no
+    connected Light Output (measured, RPF-08a). EEVEE ignores light nodes."""
+    if engine != "CYCLES" or not getattr(light, "use_nodes", False) or \
+            light.node_tree is None:
+        return False
+    return _output_empty(light.node_tree, engine, "OUTPUT_LIGHT", ("Surface",))
 
 
 def _colour_image_into_data(tree):
@@ -1562,6 +1735,35 @@ def _colour_image_into_data(tree):
             continue
         if to.type in _DATA_NODES or l.to_socket.type in ("VALUE", "VECTOR"):
             hits.append("%s -> %s %s" % (img.name, to.name, l.to_socket.name))
+    return hits
+
+
+def _known_colourspaces():
+    try:
+        items = bpy.types.ColorManagedInputColorspaceSettings.bl_rna.properties[
+            "name"].enum_items
+        return {e.identifier for e in items}
+    except Exception:
+        return None
+
+
+def unknown_colourspace_images(tree, known=None):
+    """Images in ``tree`` whose colour space this Blender's colour configuration
+    doesn't have. A file saved under another OCIO config loses the name on load:
+    Blender decodes the image with its default colour space instead, so its colours
+    change, and only says so in the console (measured, RPF-08b)."""
+    known = _known_colourspaces() if known is None else known
+    if not known:
+        return []
+    hits = []
+    for n in tree.nodes:
+        img = getattr(n, "image", None) if n.type in ("TEX_IMAGE",
+                                                       "TEX_ENVIRONMENT") else None
+        if img is None:
+            continue
+        name = getattr(img.colorspace_settings, "name", "")
+        if name not in known and img.name not in hits:
+            hits.append(img.name)
     return hits
 
 
@@ -1618,10 +1820,10 @@ def c40_material_health(ctx, mk):
             continue
         tree = m.node_tree
         if material_renders_black(m, engine):
-            out.append(mk(Status.FAIL, "Material '%s' has no connected Material Output, "
-                          "so it renders black." % m.name, object_name=oname,
-                          hint="Connect a shader to the Surface (or Volume) of an "
-                               "active Material Output node."))
+            out.append(mk(Status.FAIL, "Material '%s' has no connected Material Output "
+                          "for this engine, so it renders black." % m.name, object_name=oname,
+                          hint="Connect a shader to the Surface (or Volume) of the "
+                               "Material Output set to this engine (or All)."))
             continue
         bad = [l for l in tree.links if not l.is_valid and not getattr(l, "is_muted",
                                                                        False)]
@@ -1634,6 +1836,17 @@ def c40_material_health(ctx, mk):
                               bad[0].to_socket.name, "it" if len(bad) == 1 else "them"),
                           object_name=oname,
                           hint="Reconnect it to a matching socket type."))
+        lost = unknown_colourspace_images(tree)
+        if lost:
+            out.append(mk(Status.WARNING, "Material '%s' uses image%s %s whose colour "
+                          "space isn't in this Blender's colour configuration (the "
+                          "file was saved with another OCIO config). Blender decodes "
+                          "%s with its default colour space, so the colours change." % (
+                              m.name, "" if len(lost) == 1 else "s", _names(lost),
+                              "it" if len(lost) == 1 else "them"), object_name=oname,
+                          hint="Open the file with the OCIO config it was made with "
+                               "(the OCIO environment variable), or set each image's "
+                               "Color Space again."))
         cs = _colour_image_into_data(tree)
         if cs:
             out.append(mk(Status.WARNING, "Material '%s' feeds a colour image into a "
@@ -1641,6 +1854,34 @@ def c40_material_health(ctx, mk):
                           "values aren't the ones in the file." % (
                               m.name, "; ".join(cs[:5])), object_name=oname,
                           hint="Set the image's Color Space to Non-Color."))
+    w = scene.world
+    if w is not None:
+        checked += 1
+        wl = unknown_colourspace_images(w.node_tree) if getattr(
+            w, "node_tree", None) is not None else []
+        if wl:
+            out.append(mk(Status.WARNING, "World '%s' uses image%s %s whose colour "
+                          "space isn't in this Blender's colour configuration. Blender "
+                          "decodes %s with its default colour space, so the colours "
+                          "change." % (w.name, "" if len(wl) == 1 else "s", _names(wl),
+                                       "it" if len(wl) == 1 else "them"),
+                          hint="Open the file with the OCIO config it was made with, "
+                               "or set each image's Color Space again."))
+        if world_renders_black(w, engine):
+            out.append(mk(Status.WARNING, "World '%s' has no connected World Output "
+                          "for this engine, so the background renders black and the "
+                          "world lights nothing." % w.name,
+                          hint="Connect a Background shader to the Surface of a World "
+                               "Output node that targets this engine (or All)."))
+    for o in scene.objects:
+        if o.type != "LIGHT" or not any(_object_renders(o, f) for f in lflags):
+            continue
+        if light_nodes_off(o.data, engine):
+            out.append(mk(Status.WARNING, "Light '%s' uses nodes but has no connected "
+                          "Light Output, so Cycles renders it as switched off." %
+                          o.data.name, object_name=o.name,
+                          hint="Connect an Emission shader to the Light Output, or "
+                               "turn off Use Nodes for the light."))
     if not out and checked:
         return [mk(Status.PASS, "Materials are wired to render as built.")]
     return out
