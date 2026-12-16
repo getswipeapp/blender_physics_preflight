@@ -190,3 +190,157 @@ it needs:
 - whether opening a mirrored top file whose relative links resolve to mirrored
   libraries leaves the originals untouched in every combination. This is the
   positive proof that the mirror isolates.
+
+## Revision 2: reviewer verdict NEEDS CHANGE (relayed 2026-12-16)
+
+The verdict asks for five more requirements before implementation. Nothing is
+implemented, and implementation still needs Keith's authorization. The integrity
+tests are **evidence only**; the protection is items R1 and R2 below.
+
+### R1. Blender never holds an original, and the OS enforces it where it can
+
+**Copy before Blender reads anything.** The pre-read changes: Blender no longer reads
+original files at all.
+- The parent (plain Python, no Blender) opens each original read-only
+  (`O_RDONLY`, `O_NOFOLLOW` where a link isn't expected) and copies its bytes into the
+  mirror.
+- The pre-read child then reads **the copy**. `libraries.load` lists library and cache
+  paths as strings and does not open the libraries.
+- The parent resolves those strings against the original's folder, copies the next
+  files, and repeats.
+
+Every Blender process gets only mirror paths, `--factory-startup` and `-Y`.
+
+**OS enforcement on the Blender children**, where it can be measured to work:
+
+| OS | Mechanism | Allows writes only to | Status |
+|---|---|---|---|
+| Linux | Landlock (kernel 5.13+, set up in a small launcher via `ctypes` before `exec`) | the mirror and a private temp folder | to measure: kernel support on CI runners; that Blender starts under it |
+| macOS | `sandbox-exec` with a profile that denies `file-write*` outside the mirror and temp | the same | to measure: still works on current macOS (deprecated, but present); Blender starts under it |
+| Windows | a low-integrity token for the child (`CreateProcessAsUser` via `ctypes`), with the mirror labelled low integrity | the mirror only (by default a low-integrity process can't write to the user's files) | to measure: Blender starts and renders at low integrity |
+
+**Equivalent containment where OS enforcement isn't available.** This is the
+proof-by-construction case:
+- Blender holds only mirror paths;
+- R2's validation shows that every writable path the mirror can reach resolves inside
+  the mirror.
+
+This is weaker than OS enforcement for one reason: R2 depends on a complete list of
+Blender's writable path properties (see R2), and an unknown one would escape it.
+**Decision for Keith and the reviewer:** whether a platform without measured OS
+enforcement runs on containment-by-construction, or refuses (R5). The builder
+recommends refusing until enforcement is measured on that platform.
+
+### R2. Path containment, complete dependencies, junctions, changes during copying
+
+- **Containment check.** After mirroring, a sandboxed child pre-reads the mirror
+  again. The parent then checks every path Blender could write to, resolved with
+  `realpath`, case-folded on macOS and Windows, with junctions and reparse points
+  resolved. Each must be inside the mirror root; if not, the file is refused.
+  - The list of writable paths is a table, per Blender version, of every property
+    that names a write location:
+    - point caches, including linked objects;
+    - fluid domain cache folders;
+    - Geometry Nodes bake folders;
+    - Ocean modifier bake folders;
+    - Dynamic Paint output;
+    - simulation and physics bake folders;
+    - render output and File Output nodes;
+    - sequencer proxies and the movie-clip cache;
+    - Alembic/USD export targets set on the scene.
+  - A test row fails if a Blender version exposes a path property the table doesn't
+    classify, found by walking RNA for `subtype == 'DIR_PATH'/'FILE_PATH'`. An
+    unclassified property means refusal.
+- **Dependencies are complete.**
+  - The closure walk ends only when the mirror's own pre-read lists no library that
+    hasn't been copied.
+  - Any missing, unreadable or over-limit library refuses the file.
+  - A library cycle is fine: libraries are de-duplicated by resolved identity, which
+    is device + inode, or the file ID on Windows.
+- **Symlinks and Windows junctions.**
+  - Each path component is checked with `lstat`. On Windows,
+    `st_file_attributes & FILE_ATTRIBUTE_REPARSE_POINT` and the reparse tag are also
+    checked.
+  - Symlinks and junctions inside the closure are dereferenced into real files in the
+    mirror.
+  - An unknown reparse tag (cloud placeholders, dedup and so on), a link cycle, or a
+    target that can't be read refuses the file.
+- **Changes between inspection and copy.**
+  - Each file is copied from an open descriptor. `fstat` (size, mtime, inode/file ID)
+    and SHA-256 are recorded before and after the read.
+  - If they differ, the file is copied again once, then refused.
+  - After the scan, the parent `stat`s the originals again. Any change makes the
+    result **UNKNOWN**: "the project changed during the scan".
+
+### R3. The mirror's findings mean the same as the original's
+
+The mirror differs from the original in these ways:
+- its location (`//` paths, `bpy.data.filepath`);
+- symlinks are dereferenced;
+- permissions and ownership;
+- only `.blend` files and caches are copied, not textures or other inputs.
+
+Every check is classified once, in a table that a test keeps complete:
+- **Location-independent** (scene settings, materials, physics settings): the mirror
+  result is used as it is.
+- **Location-dependent** (missing or relative files, output-folder writability, cache
+  presence and size, symlink checks, absolute-path checks):
+  - the child reports the paths in mirror space;
+  - the parent maps them back to original paths and evaluates the check against the
+    original through a read-only `stat` or `access`;
+  - if it can't, for example a network path or permission denied, the check is
+    **UNKNOWN**, never clean.
+- **Checks that can't be classified**, or that need the original opened: **UNKNOWN**,
+  with the reason.
+
+Equivalence evidence:
+- a test-only corpus of fixtures where opening the original is harmless (no unbaked
+  caches);
+- each fixture is scanned twice, as an original open and through the mirror, and the
+  reports must match row by row, apart from the path mapping;
+- one fixture per location-dependent check shows the mapped-back result is right
+  (for example, a texture missing in the original is reported missing; a texture
+  present is not reported missing just because it wasn't copied).
+
+### R4. All rev 31 and rev 32 safety fixes are kept
+
+The candidate is built in a separate worktree from the dev branch tip
+(`rpf-guard02r-rpf16`, which holds rev 31 and 32), with SEC-01 `6af944c` and AUTO-05
+`0493082` brought in. The frozen branches and commits are not modified.
+
+The changes that must survive, each with its regression row in the suite:
+- `d2bfb22`: F12 can't be hidden by a profile, and the test render runs with `-Y`;
+- `102a576`: the snapshot fails closed on 5.2.3 (`SAVE_COPY_SAFE`), the test render
+  is built from a save copy without `libraries.write`, and the project-write audit
+  group exists;
+- `795af05`: audit round 2;
+- `17243f2`: the manifest text limit;
+- `48a02ba`, `72f9b28`, `fbcdbf1`: the discriminating test rows;
+- SEC-01: `-Y` in the workers, and `use_scripts=False` in-process;
+- AUTO-05 behaviour.
+
+Where the two lines conflict, the stricter behaviour wins and the conflict is written
+up. Before the candidate is offered, all 12 configurations must pass on it, and every
+rev 31 discriminating row must still fail on the pre-rev-31 code.
+
+### R5. Unsupported isolation configurations fail closed
+
+A configuration is supported only when it's in a **measured table**: OS, Blender
+version, OS-enforcement mechanism and file-system kind. Anything outside the table
+is refused before any copy or open, and reported as **not scanned** (exit 2):
+- an unmeasured Blender version;
+- OS enforcement unavailable, unless Keith decides otherwise under R1;
+- a network or cloud-sync file system;
+- a file system that can't hold the mirror (no space, a case or name collision);
+- a temp root that sits inside the project, or a project inside the temp root.
+
+### Measurements needed first (CI only, temporary branches in separate worktrees)
+
+1. Landlock, `sandbox-exec` and a low-integrity token: whether Blender 4.2 to 5.2.3
+   starts, pre-reads and renders under each, and whether a write outside the mirror
+   is actually denied (a positive control).
+2. Whether `libraries.load` on a copied top file lists indirect libraries, or whether
+   each library needs its own pass.
+3. The RNA path-property table per version (4.2.9, 4.5.9, 5.0.1, 5.2.3).
+4. Windows junctions and absolute symlinks in the closure.
+5. The equivalence corpus run (R3).
