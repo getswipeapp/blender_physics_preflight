@@ -575,3 +575,208 @@ Builder-reported; this is not independent verification.
 - **E8:** ordinary-scan write-audit rows.
 - Customer machines: corporate endpoint-security software, and App Store or Steam
   Blender builds on macOS.
+
+## Round two results (2026-12-16; Keith-authorized; GitHub CI only; builder-reported)
+
+**Runs:**
+
+| Run | What it was |
+|---|---|
+| `49845683680` | first pass; found bugs in the test code |
+| `49853603523` | fixes |
+| **`49857346623`** | **final pass**, with test projects whose simulation frames really are on disk; the 3 macOS jobs that got no runner were re-run in the same run, and all 4 macOS versions passed |
+
+**Branch, scripts and scope:**
+- Branch: `exp-contain`, in a separate worktree.
+- Scripts kept as evidence: `tests/investigations/contain2.py` (driver),
+  `contain2_blender.py` (inside Blender) and `contain2_probe.py` (the runtime probe).
+- Every row below is Linux, macOS and Windows on Blender 4.2.9, 4.5.9, 5.0.1 and
+  5.2.3, unless it says otherwise.
+- AUDIT-01 is **not** implemented or complete. These are experiments on prototypes
+  of the design's pieces.
+
+### E3: Windows standard user, no lasting permission changes
+- The experiment ran as a new local account that is **not an administrator**
+  (`whoami` confirms). It was started with `Start-Process -Credential`.
+- **Blender installed under Program Files:**
+  - AppContainer starts without any ACL grant (Program Files already allows app
+    containers to read it);
+  - the probe result was **protected**;
+  - the mirrored project was opened and rendered;
+  - the Blender folder's ACL was **unchanged** before and after.
+- **Portable Blender in the user's own folders, no grant:** the container can't
+  start Blender's Python, so the probe result was **refuse**. This is the fail-closed
+  path. Failsafe does **not** add the grant, so the user's install is never changed.
+  - Defect found: the refusal came only after the probe's 120 s timeout, because the
+    blocked process hangs rather than exiting. The product needs a short probe
+    timeout and a Job object, so the whole process tree is killed.
+- **AppContainer profile:**
+  - the registry mapping exists after a run;
+  - `DeleteAppContainerProfile` removes it (HRESULT 0), and it was gone afterwards;
+  - the same held for the admin runs, including the `Packages` folder.
+
+### E5: runtime verification and deliberately broken containment
+
+The probe uses Blender's **bundled Python** inside the sandbox, not a Blender start.
+It runs the op matrix in the child and in a grandchild against a canary in temp, and
+writes inside the copy as a positive control.
+
+**Probe cost:** 0.1–0.9 s, with one Windows outlier of 3.8 s.
+
+**Decisions were as expected on every runner:**
+
+| Variant | Decision |
+|---|---|
+| Proper containment | **protected** |
+| No containment | **refuse** (34 ops allowed outside) |
+| A hole: the canary folder allowed by mistake | **refuse** |
+| Linux: Landlock without seccomp | **refuse** (metadata leak) |
+| Linux: Landlock unavailable (forced ABI 0) | **refuse** before launch |
+| macOS: `sandbox-exec` missing | **refuse** |
+| Windows: AppContainer setup failure | **refuse** |
+
+### E4: Linux ABI levels and unsupported configurations
+
+**Landlock ABI, forced down on the runner:**
+
+| ABI | Result | Why |
+|---|---|---|
+| 1 | **refuse** | `truncate` leaks; cross-folder rename is denied even inside the copy |
+| 2 | **refuse** | `truncate` leaks |
+| 3 | **protected** | — |
+
+So the requirement is **ABI ≥ 3 (kernel ≥ 6.2), plus seccomp**.
+
+**Kernels tested:** the runners had 6.8 (Ubuntu 22.04) and 7.0 (Ubuntu 24.04), both
+protected. Real kernels older than 6.2 are not on free runners, so they were only
+**simulated** by forcing the ABI.
+
+**File-system classification:**
+
+| Location | Type found | Supported |
+|---|---|---|
+| Linux local disks | ext4, tmpfs | yes |
+| Linux `/proc` | proc | no |
+| macOS | apfs | yes |
+| Windows local disks | fixed NTFS | yes |
+| Windows **real SMB share** (`\\localhost\fsshare`) | network (UNC) | **no** |
+
+### E6: realistic simulation and large projects
+
+**Simulation project** (cloth, particles, rigid body, a smoke domain, unbaked disk
+caches on disk):
+- the full pipeline (closure, mirror, sandboxed open, 20 frames, Cycles render) left
+  **the originals untouched**: 0 changes;
+- the mirror took the writes: 55 changes;
+- the same work **without** containment changed 56 entries in the project's cache
+  folder;
+- total time per file was 1.1–2.6 s.
+
+**Large project** (≈1.38 GB: a ≈300 MB `.blend` plus 1 GB of cache data):
+
+| | Linux | Windows | macOS |
+|---|---|---|---|
+| Copy speed | 710–1120 MB/s | 500–770 MB/s | 280–520 MB/s |
+| Time to copy 1 GB | ≈1–3 s | ≈1–3 s | ≈1–3 s |
+| Sandboxed open vs plain open (wall time) | 2.7–3.1 s vs 2.6–2.9 s | 14.2–17.3 s vs 14.7–17.6 s | 16–27 s vs 21–29 s |
+
+Containment adds no measurable open-time overhead. Copying is the main cost.
+
+### E7: recursive dependencies, links, equivalence, path table
+
+**Library chain** `top → libs/lib1 → libs/deep/lib2` (lib2 has unbaked particle
+caches):
+- **The closure walk found all three files and lib2's cache folder.** Each copy was
+  inspected in the sandbox, and each library's own direct libraries were read when
+  its turn came.
+- **Scanning the mirror left the originals untouched** (0 changes); 22 changes landed
+  in the mirror.
+- **The uncontained control** (the same scan on a plain copy) changed 10 of lib2's
+  cache frames and **deleted** frames 11–20. This is F2/F6 reproduced: exactly the
+  damage the design prevents.
+- **`top_abs.blend`** (lib1 linked by an absolute path) is **refused** before any
+  scan. The originals were untouched by the inspection too: it ran on a copy, in the
+  sandbox, even though Blender resolved the absolute path to the original library.
+
+**Links:**
+- The copier dereferences absolute and relative symlinks and **Windows junctions**
+  into real files: no link is left in the mirror.
+- A **symlink cycle** is refused.
+- A link **deliberately left in the mirror** that points outside: writing, creating
+  and deleting through it were **denied** on all three OSes.
+
+**Diagnostic equivalence** (Failsafe's own 42 checks, original against mirror):
+- The texture, library and output fixture: 0 differences everywhere.
+- The simulation project:
+  - Linux: 0 differences.
+  - macOS and Windows: **check 30** (render output location) is PASS on the original
+    and FAIL on the mirror. The sandbox makes `/tmp` look read-only (macOS), or
+    `C:\tmp`'s drive look missing (Windows).
+  - Windows also: **check 36** (disk space) is PASS on the original and NOT
+    APPLICABLE on the mirror.
+- This is the location-dependent class R3 predicted. **Checks 30 and 36 must be
+  evaluated by the parent against the original paths, or reported UNKNOWN. They must
+  never be taken from the sandboxed child.**
+
+**Path-property table** (writable STRING properties with a file or directory
+subtype):
+
+| Blender | Properties |
+|---|---|
+| 4.2 | 61 |
+| 4.5 and 5.0 | 64 |
+| 5.2 | 65 |
+
+The list for 5.2.3 is in the run artifacts. It includes `NodesModifier.bake_directory`,
+`NodesModifierBake.directory`, `OceanModifier.filepath`,
+`DynamicPaintSurface.image_output_path`, `SequenceEditor.proxy_dir`,
+`CompositorNodeOutputFile.directory` and `PointCache.filepath`. The list grows
+between versions, which confirms that the table must be built per version, and that
+any unclassified entry means refusal (R2).
+
+### E8: the ordinary scan
+
+- On a simulation file and on a two-scene rigid-body file, Failsafe's ordinary scan
+  of an already-open file **changed nothing** after the open, and **started no
+  subprocess**.
+- The static inventory of the product code locates every place that opens, saves,
+  steps frames, writes libraries or starts processes:
+  - `cli.py`: `open_mainfile`, used by batch;
+  - `batch.py`: subprocesses;
+  - `scene_eval.py` (PHYS-04a): `save_as_mainfile`, `libraries.write`, `frame_set`,
+    subprocesses;
+  - `test_render.py`: the same kinds of call.
+
+  These are exactly the protected-tier paths, and the ordinary-scan modules contain
+  none of them.
+
+### Crash and hang cleanup
+- **Crash:** Blender exiting with code 134 inside the sandbox left the canary
+  untouched.
+- **Hang:** a hanging Blender was killed at its timeout, and no Blender process was
+  left behind.
+- **Cleanup** removed every work folder, including a stale one "from an earlier
+  crash", on Linux and macOS.
+- On **Windows, 5 folders survived cleanup.** The matrix's `chmod` sets the
+  read-only attribute, and `rmtree` doesn't clear it. Product cleanup must clear
+  read-only attributes. This is a test-harness gap, not a containment failure.
+
+### Installation friction and marketplace
+- **No admin rights on any OS.** No downloads, and no compiled binaries: everything
+  is standard-library Python plus OS calls through `ctypes`. Nothing persists after
+  cleanup.
+- **The one friction case:** a portable or zip Blender on Windows refuses the
+  protected tier. The ordinary scan stays available.
+- **Marketplace:** still not asked, as Keith decided. The extension would contain no
+  bundled binaries.
+
+### Still not covered
+- Real Linux kernels older than 6.2 (only simulated).
+- Network shares mounted on Linux and macOS (NFS/SMB): only the Windows UNC case was
+  measured.
+- App Store or Steam Blender builds on macOS, and corporate endpoint-security
+  software.
+- Geometry Nodes bakes, Alembic/USD and external or absolute point-cache paths
+  inside a scanned project. Absolute paths are refused by design, but only the
+  absolute *library* case was exercised.
+- The windowed (non-`-b`) Blender case.
