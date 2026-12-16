@@ -9,7 +9,7 @@
 >   - The first attempt failed only by crashing whole groups (`TypeError` / `AttributeError` on names that only the fix defines). Those failures prove nothing about behaviour.
 >   - The tests now hold the CI-measured save-copy table themselves (`MEASURED_SAVE_COPY_SAFE`). The F12 rows fall back to the old F12 behaviour, and the SEC-01 helper uses the public call.
 >   - On `72f9b28`, these failed on behaviour on all 12 combinations: both F12 rows, the guard-table row, the static `libraries.write` row and the crash-fixture row. The old copy lost the camera on 4.x and crashed on 5.2.3. On 5.2.3 the full test render and the PHYS-04a/CLI mtime rows also failed.
->   - The SEC-01 rows were still failing through the API; fixed in `fbcdbf1`, and that run is pending.
+>   - The SEC-01 rows were still failing through the API; fixed in `fbcdbf1`. On the old code they now fail on behaviour: the test render ran the file's text block and Python driver, while the setup and control rows pass (runs `49711235460`, `49711235442`). Temporary branches deleted.
 > - **AUDIT-01 investigation** (throwaway branch `rpf-tmp-iso`, 12/12 combinations; full write-up in `research/AUDIT01_ISOLATION_INVESTIGATION.md`):
 >   - Opening the original deletes unbaked cache frames, including through a symlinked cache folder.
 >   - **Linking a library object deletes the library's unbaked cache frames.**
@@ -103,7 +103,8 @@
 >
 > | Commit | Passed | Failed | Not executed (no runner) | Note |
 > |---|---|---|---|---|
-> | `72f9b28` (rev 32: tests hold the measured table) | Windows 4/4 (`49707880491`); Linux + macOS 7/8 (`49707873747`) | Linux 5.0.1: apt exit 100 before the suite (infrastructure); re-run pending | 0 | builder-reported |
+> | `9140550` (rev 32 HEAD; code = `fbcdbf1`) | **12/12**: Linux + macOS 8/8 (`49711484515`, Linux 4.5.9 on re-run after an apt exit 100), Windows 4/4 on `fbcdbf1` (`49711239346`; `9140550` adds only docs and unexecuted evidence scripts) | 0 | 0 | builder-reported |
+> | `72f9b28` (rev 32: tests hold the measured table) | Windows 4/4 (`49707880491`); Linux + macOS 7/8 (`49707873747`) | Linux 5.0.1: apt exit 100 before the suite (infrastructure); passed on re-run | 0 | builder-reported |
 > | `48a02ba` (rev 31 fixes + discriminating F12 rows) | **12/12**: Linux + macOS 8/8 (`49705408084`), Windows 4/4 (`49705435981`) | 0 | 0 | builder-reported |
 > | `102a576` (rev 31) | Windows 4/4 (`49663476416`); Linux 4/4 and macOS 4.2.9/4.5.9 (`49663466600`) | 0 | macOS 5.0.1 and 5.2.3: cancelled after 30 min without a runner | builder-reported |
 > | `64ceee2` (#39 + #40) | 12/12 after re-runs | 0 | 0 left: macOS 5.2.3 got no runner twice; it passed on the third attempt of run `49401723364` | builder-reported |
