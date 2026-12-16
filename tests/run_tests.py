@@ -11890,9 +11890,17 @@ def profiles_tests():
         "profile, at least as many FAILs as the default)", d0["fail"] > 0 and
         all(v >= d0["fail"] for v in worse.values()), (d0["fail"], worse),
         ">= default for all")
+    def _f12(rs, name):
+        # What F12 applies. Code without at_render applied the plain profile at F12,
+        # so fall back to that: on such code these rows fail on behaviour, not on a
+        # TypeError that would crash the whole group (discriminating regression).
+        try:
+            return profiles.apply(rs, name, at_render=True)
+        except TypeError:
+            return profiles.apply(rs, name)
     bad_r = []
     for name in profiles.ORDER:
-        got = profiles.apply(synth, name, at_render=True)
+        got = _f12(synth, name)
         if len(got) != len(synth):
             bad_r.append((name, "count", len(got)))
             continue
@@ -11906,7 +11914,7 @@ def profiles_tests():
             n.status == o.status or (o.status == Status.WARNING and
                                      n.status == Status.FAIL)
             for name in profiles.ORDER
-            for o, n in zip(synth, profiles.apply(synth, name, at_render=True))),
+            for o, n in zip(synth, _f12(synth, name))),
         bad_r[:6], [])
     real = eng.run_all(bpy.context)
     again = profiles.apply(real, "farm")
