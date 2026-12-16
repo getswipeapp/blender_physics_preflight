@@ -503,3 +503,75 @@ machine". The probe's cost is measured.
 - marketplace moderation decisions.
 
 The runtime probe (E5) exists because of the first two.
+
+## Experiment round 1 results (2026-12-16; authorized by Keith; free GitHub runners)
+
+**Runs:**
+- `49745330589` (first run);
+- `49749580237` (rerun after fixing a launch bug in the Windows low-integrity
+  comparison).
+
+Both ran on the temporary branch `exp-contain`, in a separate worktree. The scripts
+are kept as evidence in `tests/investigations/contain_{driver,probe,ops}.py`.
+Builder-reported; this is not independent verification.
+
+**Method:**
+- The driver (system Python) lays out canary folders in a stand-in project folder.
+- It starts Blender (`-b --factory-startup -Y`) inside each mechanism. Inside, both
+  Blender and a grandchild Python process try 17 operations on the canaries:
+  - create, write, append, `O_TRUNC` open, `truncate`;
+  - delete a file, delete a folder;
+  - rename in the same folder, across folders, and out of the folder;
+  - hard link, symlink, `mkdir`;
+  - `chmod`, `chown`, `utime`, `xattr`;
+  - Windows only: alternate data stream write and ACL change (replacing `chown`
+    and `xattr`, which don't apply there).
+- They also do the same operations inside the mirror (positive control).
+- Blender then: frame-evaluates, saves a copy, pre-reads it with `libraries.load`,
+  and renders one Cycles CPU frame.
+- The canaries are compared before and after: listing, size, mtime, mode, SHA,
+  xattrs and ADS.
+
+**Results (identical in both runs):**
+
+| OS (runner) | Mechanism | Outside the mirror (child + grandchild) | Inside the mirror | Blender works (4.2.9, 4.5.9, 5.0.1, 5.2.3) | Blender run time |
+|---|---|---|---|---|---|
+| all | none (control) | all 34 allowed; the canaries changed | all allowed | yes | 0.6–7 s |
+| Linux (kernel 7.0, Landlock ABI 8) | Landlock only | **`chmod`, `chown`, `utime`, `xattr` allowed** (8 leaks, 6 canary changes); everything else denied | all allowed | yes | 0.5–0.7 s |
+| Linux | **Landlock + seccomp** | **all denied, 0 canary changes** | metadata calls denied (by design); the rest allowed | **yes, 4/4** | 0.5–0.8 s |
+| macOS 15 (Darwin 24.6) | **`sandbox-exec`** | **all denied, 0 canary changes** | all allowed | **yes, 4/4** | 1.1–2.5 s |
+| Windows Server 2025 (runner is admin) | **AppContainer** | **all denied, 0 canary changes** | all allowed except symlink (no privilege in the container; Failsafe doesn't need it) | **yes, 4/4** | 1.1–2.0 s |
+| Windows | low integrity | Blender didn't start: exit `0xC0000135` (DLL not found) | — | no | — |
+
+**What this shows:**
+- **R1 is feasible on all three OSes, on all four Blender versions,** with no admin
+  rights on Linux and macOS:
+  - Linux: Landlock + seccomp;
+  - macOS: `sandbox-exec`;
+  - Windows: AppContainer.
+
+  Writes are denied for the sandboxed Blender **and for processes it starts**, and
+  Blender still evaluates, saves a copy, pre-reads and renders.
+- **Landlock alone is not enough:** it leaks the metadata calls, as the man page
+  says. The seccomp filter closes the gap. This confirms the Revision 3 design.
+- The control run shows the probe does see writes when no mechanism is active, so a
+  runtime probe in this form would refuse an unprotected run (E5).
+- Overhead is within noise: the sandboxed runs took about the same time as the
+  control.
+- Low integrity is not pursued. AppContainer is the Windows candidate, as the
+  reviewer recommended.
+
+**Not covered yet:**
+- **E3:** Windows as a standard (non-admin) user, a Blender folder without the read
+  ACL grant (CI granted it on the portable zip), and leftover AppContainer
+  profile/ACL entries.
+- Only kernel 7.0 on Linux; older Landlock ABIs and kernels without Landlock are
+  untested. Under R5 they refuse.
+- Heavier Blender work inside the sandbox: disk-cache bakes, fluid, linked libraries
+  in the mirror, and Geometry Nodes bakes. Only basic evaluation, save, pre-read and
+  render were tested.
+- **E6:** copy and throughput timing on real projects.
+- **E7:** indirect libraries, the RNA path table, junctions, the equivalence corpus.
+- **E8:** ordinary-scan write-audit rows.
+- Customer machines: corporate endpoint-security software, and App Store or Steam
+  Blender builds on macOS.
