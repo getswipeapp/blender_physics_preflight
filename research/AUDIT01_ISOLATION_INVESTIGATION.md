@@ -121,3 +121,72 @@ Discriminating, cross-platform (Linux, macOS, Windows; 4.2 to 5.2.3):
 - Alembic/USD cache files and VDB volume sequences;
 - nested libraries;
 - Windows junction points.
+
+## Reviewer conditions (relayed 2026-12-16) and how the design answers them
+
+The reviewer conditionally accepted this design for development, **pending Keith's
+authorization**. Nothing below is implemented. Each condition, and the design change
+it needs:
+
+1. **Isolation before Blender opens or evaluates project data.** The integrity check
+   only proves a write didn't happen; it isn't the protection. The protection is that
+   no Blender process opens, links or evaluates an original:
+   - the pre-read child reads library and cache settings with `libraries.load` only
+     (F5: nothing is put in a scene, nothing is evaluated);
+   - every scan opens a mirrored copy (item 2), never the original.
+2. **Recursive libraries, absolute paths, symlinks, shared caches, unresolved
+   dependencies.** The pre-read becomes a closure walk:
+   - it pre-reads each library file in turn (de-duplicated by real path, with a depth
+     limit) and collects every cache and library path in the whole closure;
+   - **mirrored closure:** the `.blend` files of the closure and their relative cache
+     folders are copied into one temp root, at the same relative positions under the
+     closure's common ancestor. Relative library links in the copy then resolve to
+     the copies, not the originals. Symlinks and junctions are dereferenced into real
+     files, so nothing in the mirror can point back at project data;
+   - refuse before open when the closure can't be mirrored:
+     - an absolute library path or absolute cache path (this is how caches shared
+       between shots are usually set up);
+     - a missing or unreadable library;
+     - a symlink cycle or unreadable target;
+     - a closure over the size limit;
+     - a pre-read error or timeout.
+3. **Fail closed.** Every refusal reports the file as **not scanned**, with the
+   reason, and exits UNKNOWN-class (exit 2), never clean. The same applies to:
+   - any path the pre-read can't classify;
+   - any Blender version outside the measured table.
+4. **Single-file CLI.** The documented form `blender -b shot.blend --python-expr
+   "...cli.main()"` has Blender open the original before Failsafe runs. F1 shows that
+   this open alone deletes unbaked cache frames, so the documented form can't be made
+   safe. Redesign:
+   - New form: `blender -b --factory-startup -Y --python-expr "...cli.main()" --
+     --file shot.blend`. It runs the same pre-read, mirror and child path as a batch
+     of one.
+   - When `main()` finds a file already open, it can't undo what Blender did. It
+     reports "opened by Blender before Failsafe could protect it; rerun with
+     `--file`" and exits 2 (unverified). A file opened by Failsafe's own child is
+     recognised by its marker, so this message is not shown for it.
+   - The README and the help text change to the new form.
+5. **Both batch modes, and every snapshot and render path:**
+   - the isolated batch and the in-process (`--no-isolate`) batch both open only the
+     mirror;
+   - the in-session snapshot, the PHYS-04a child and the test render keep the
+     extended guard from design item 4: they refuse on every version when a cache
+     belongs to a linked library or resolves outside the throwaway copy.
+6. **SEC-01 and AUTO-05:**
+   - the build starts from `6af944c` + `0493082` in a separate worktree;
+   - the pre-read child, the mirror opens and the workers all run with `-Y` and
+     `use_scripts=False`;
+   - the SEC-01 regression rows stay in the suite;
+   - the frozen commits and their evidence are not touched.
+7. **Behavioural tests on all 12 configurations:**
+   - the "Tests the implementation would need" list above, plus one row for each
+     refusal reason in item 2;
+   - a row checking that the old CLI form exits 2;
+   - a discriminating run against the pre-change code that fails on behaviour.
+
+**Measurements needed before or during the build** (CI only), added to the list above:
+- whether `libraries.load` on the top file lists indirect libraries, or whether each
+  library has to be pre-read itself;
+- whether opening a mirrored top file whose relative links resolve to mirrored
+  libraries leaves the originals untouched in every combination. This is the
+  positive proof that the mirror isolates.
