@@ -344,3 +344,162 @@ is refused before any copy or open, and reported as **not scanned** (exit 2):
 3. The RNA path-property table per version (4.2.9, 4.5.9, 5.0.1, 5.2.3).
 4. Windows junctions and absolute symlinks in the closure.
 5. The equivalence corpus run (R3).
+
+## Revision 3: experiment plan (reviewer: "ready for experimental testing", relayed 2026-12-16)
+
+Status:
+- Nothing is implemented, and no CI experiment has been run. CI experiments need
+  Keith's authorization.
+- The reviewer recommends **R1 fail-closed, with no unprotected fallback**. That is a
+  recommendation; Keith's confirmation is still the decision. This plan assumes it.
+- The final architecture is chosen only after the measurements below.
+
+### Two tiers
+
+| Tier | What it does | Protection needed |
+|---|---|---|
+| **Ordinary scan** | In-session checks on the file the user opened themselves (the panel and F12 checks): reads scene data; no open, no save, no snapshot, no frame change, no evaluation beyond what Blender already holds | Always available. It must stay independent of the protected tier. A project-write audit row proves it writes nothing, and a static row proves it calls none of `open_mainfile`, `frame_set`, `save*`, `libraries.write` or the snapshot helpers |
+| **Protected evaluation** | Anything that opens, links or evaluates project data: both batch modes, CLI `--file`, the PHYS-04a child, the test render | Only on a configuration whose containment is measured **and** confirmed at runtime on that machine (below). Otherwise it refuses, the rows it would have filled are UNKNOWN, and ordinary-scan results stay as they are |
+
+To measure: whether a **pre-read-only batch** (`libraries.load` on byte copies in
+temp, no open, no evaluation) can give a subset of static checks without containment.
+F5 found no writes from it, but under fail-closed it is treated as protected until
+it's measured inside containment too.
+
+### Per-OS mechanism: what to investigate
+
+**Windows: AppContainer first, low integrity only as a measured comparison.**
+- A per-process AppContainer SID gets no access to the user's files unless an ACL
+  grants it. The child is started with `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES`
+  (`ctypes`; no bundled binary).
+- Access is granted only to the mirror and the private temp folder. Both are folders
+  Failsafe creates and owns, so no admin rights should be needed (to measure).
+- Questions to measure:
+  - Can Blender start under it, given the Python runtime, the DLL search and
+    `--factory-startup` (which avoids `%APPDATA%` config)? Can Cycles render on the
+    CPU?
+  - Can it read the Blender install folder? `Program Files` normally grants
+    ALL APPLICATION PACKAGES read access. A portable or zip install in the user's
+    folders would need a read ACL added, which is a persistent change to the user's
+    install. Under fail-closed, the builder recommends refusing there and saying why;
+    that's for Keith to decide.
+  - Does creating an AppContainer profile leave a per-user registry and
+    `%LOCALAPPDATA%\Packages` entry? If so, delete it after the run, or reuse one
+    named profile.
+- CI caveat: GitHub's Windows runners run as an administrator. Each experiment also
+  runs as a standard local user created on the runner, so an admin-only success isn't
+  mistaken for support.
+
+**macOS: `sandbox-exec` is the only no-install option; it's deprecated.**
+- The alternatives, and why each is ruled out:
+  - **App Sandbox** needs entitlements in the signature of the binary that runs.
+    Re-signing Blender is not acceptable.
+  - **Endpoint Security** needs an Apple-granted entitlement and a system extension:
+    a heavy install, and not something an extension can ship.
+  - **A separate unprivileged user** needs an admin to install.
+  - **A virtual machine** (Virtualization.framework) costs too much and brings its
+    own install.
+- So the candidate is `sandbox-exec` with a deny-by-default `file-write*` profile.
+  Its sustainability risk is handled by the runtime check below: if Apple removes or
+  breaks it, the protected tier refuses. It never quietly falls back.
+- To measure:
+  - Does Blender start and render under the profile on 4.2 to 5.2.3?
+  - Does nesting fail when Blender itself was launched sandboxed (App Store or Steam
+    builds)?
+  - Does the profile allow only what Blender needs: its bundle, the mirror and temp?
+
+**Linux: Landlock ABI 3 or later, plus a seccomp filter for metadata.**
+- Landlock is unprivileged: it needs `PR_SET_NO_NEW_PRIVS` and a kernel built with
+  Landlock enabled in the active LSM list.
+- Coverage by ABI version:
+
+  | ABI | Kernel | Adds |
+  |---|---|---|
+  | v1 | 5.13 | write, remove, make |
+  | v2 | 5.19 | REFER: rename or link across folders |
+  | v3 | 6.2 | TRUNCATE |
+  | v5 | — | device ioctl |
+
+- Per the `landlock(7)` man page, Landlock **does not restrict** some metadata calls
+  such as `chmod`. It doesn't meet the "metadata changes" requirement by itself.
+- Proposed answer: add a seccomp-BPF filter (also unprivileged under no-new-privs)
+  that returns `EPERM` for the `chmod`/`chown`/`utime*`/`*xattr` syscall families,
+  whatever the path.
+  - To measure: whether Blender needs any of these on its own temp files.
+  - The BPF program is built in plain Python, which keeps it reviewable.
+- Kernel below 6.2, Landlock disabled, or the seccomp setup fails: refuse.
+- User-namespace sandboxes (bubblewrap) aren't the primary choice: Ubuntu 24.04
+  restricts unprivileged user namespaces.
+
+### Write-denial matrix (each OS, each mechanism, each Blender version)
+
+The child, and a **grandchild process** it starts (to cover subprocesses), each try
+every operation below against a canary folder outside the mirror:
+- create a file;
+- write, and append;
+- `O_TRUNC` open, and `truncate()`;
+- delete a file, and delete a folder;
+- rename within a folder, and across folders;
+- hard link, and symlink create;
+- `mkdir`;
+- `chmod`, `chown`, `utime`;
+- set an extended attribute;
+- on Windows also: alternate data streams, `SetFileInformationByHandle` rename and
+  delete, and ACL change.
+
+**Every one must be denied. As a positive control, every one must succeed inside the
+mirror.** Any gap means that mechanism is unsupported on that OS or version.
+
+### Runtime verification on the user's machine (not only CI)
+
+Every protected run starts with a short probe in the **same** sandbox setup:
+- the parent creates a canary folder in the user's temp folder, never in the project;
+- the child and a grandchild try a reduced matrix (create, write, truncate, delete,
+  rename, a metadata change) against the canary;
+- they write once inside the mirror as the positive control.
+
+If any denial fails, the positive control fails, or the sandbox setup itself fails,
+the whole protected run refuses with "protection could not be confirmed on this
+machine". The probe's cost is measured.
+
+### Selection measurements (before choosing the final architecture)
+
+- **Performance:**
+  - sandbox and probe overhead per run;
+  - copy time per GB of closure;
+  - Blender start time inside the sandbox per file;
+  - batch throughput against today's isolated batch.
+- **Installation friction:**
+  - no admin rights;
+  - no downloads;
+  - no persistent system changes (AppContainer profile leftovers, ACLs on user files);
+  - behaviour for a portable or zip Blender install.
+- **Marketplace compatibility** (extensions.blender.org):
+  - extensions must be self-contained, with no downloaded components and reviewable
+    code. The plan uses plain-Python `ctypes`, with no bundled binaries;
+  - the moderation canned responses point developers to `subprocess` rather than
+    threads;
+  - nothing found addresses `ctypes`, `sandbox-exec` or seccomp directly. Getting a
+    written answer from the moderators is outward communication, and needs Keith's
+    approval;
+  - the platform also allows self-hosting, outside its rules.
+
+### Experiments (all need Keith's authorization; CI only; temporary branches in separate worktrees)
+
+| # | Experiment | Platforms |
+|---|---|---|
+| E1 | Blender 4.2 to 5.2.3 starts, pre-reads, evaluates and renders 1 CPU frame inside each mechanism | 12 combinations |
+| E2 | Full write-denial matrix, including the grandchild, plus the positive control | 12 combinations |
+| E3 | Windows as a standard user, not only as admin; profile and ACL leftovers after the run | Windows |
+| E4 | Linux kernel and Landlock ABI on the runners; seccomp metadata filter compatibility | Linux |
+| E5 | The runtime probe: cost, and that it refuses when the mechanism is deliberately disabled | 12 combinations |
+| E6 | Performance: copy, start-up and throughput | 12 combinations |
+| E7 | Earlier open items: `libraries.load` indirect libraries, the RNA path-property table, junctions and absolute symlinks, the equivalence corpus | as listed above |
+| E8 | The ordinary scan's write audit and static no-open/no-evaluate rows | 12 combinations |
+
+**Not covered by CI:**
+- customer kernels and OS configurations other than the runners';
+- corporate endpoint-security products that may block `sandbox-exec` or AppContainer;
+- marketplace moderation decisions.
+
+The runtime probe (E5) exists because of the first two.
