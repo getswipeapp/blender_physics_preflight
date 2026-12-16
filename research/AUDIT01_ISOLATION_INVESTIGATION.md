@@ -780,3 +780,35 @@ any unclassified entry means refusal (R2).
   inside a scanned project. Absolute paths are refused by design, but only the
   absolute *library* case was exercised.
 - The windowed (non-`-b`) Blender case.
+
+## Reviewer verdict on round two (relayed 2026-12-16)
+
+**Verdict:** round-two feasibility **PASS**. The reviewer recommends implementing
+AUDIT-01, **subject to Keith's authorization**. This is not an owner decision.
+
+**Mandatory implementation requirements** (the reviewer's list; builder notes in brackets):
+1. **Checks #30 and #36 are evaluated against the original project's conditions.**
+   [The parent evaluates them against the original paths, or reports UNKNOWN. They
+   are never taken from the sandboxed child.]
+2. **Fix the Windows refusal delay and the read-only temp-file cleanup.**
+   [Use a short probe timeout and a Job object that kills the whole process tree.
+   Cleanup clears the read-only attribute before deleting.]
+3. **The initial in-session snapshot itself must not damage caches before
+   containment begins.**
+   [Audit every step that runs in the user's open session before handoff: the
+   snapshot and save-copy path (rev 31 `SAVE_COPY_SAFE`), and any `frame_set` or
+   depsgraph evaluation. Prove with a before/after test that original cache
+   directories are byte-identical.]
+4. **Test the remaining simulation types, absolute cache paths and unsupported
+   file systems.**
+   [Covers Geometry Nodes bakes, dynamic paint, ocean, Alembic/USD caches, absolute
+   and external point-cache paths (expected to refuse), and network shares on
+   Linux and macOS where CI allows.]
+5. **Keep ordinary read-only scanning available wherever it is safe.**
+6. **Consolidate AUTO-05, SEC-01 and every later safety correction** (rev 31 fixes included).
+7. **Full cross-platform CI (12 configurations) and independent review before AUDIT-01 is closed.**
+
+**Standing rules:**
+- Unsupported configurations fail closed.
+- GitHub CI only.
+- No merge, publication or spending.
