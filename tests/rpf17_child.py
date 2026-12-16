@@ -254,7 +254,20 @@ def sec(out_json):
     for name, allow in (("control", True), ("product", False)):
         mk = os.path.join(os.path.dirname(out_json), "mk_" + name)
         os.environ["FS_MK"] = mk
-        r = tr.run_test_render(frame=1, _allow_scripts=allow)
+        # The product run uses the public call, exactly as the UI does. The control
+        # asks for scripts; code without that switch never blocked them, so it falls
+        # back to the plain call (a discriminating run against such code then fails
+        # on behaviour: the payload runs in the product run too).
+        try:
+            if allow:
+                try:
+                    r = tr.run_test_render(frame=1, _allow_scripts=True)
+                except TypeError:
+                    r = tr.run_test_render(frame=1)
+            else:
+                r = tr.run_test_render(frame=1)
+        except Exception as exc:
+            r = {"status": "error", "message": "%s: %s" % (type(exc).__name__, exc)}
         rec[name] = {"status": r.get("status"), "text": os.path.exists(mk + ".text"),
                      "driver": os.path.exists(mk + ".drv"),
                      "scripts_blocked": r.get("scripts_blocked"),
