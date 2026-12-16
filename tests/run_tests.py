@@ -11630,7 +11630,7 @@ def test_render_tests():
         ).splitlines()[-3:]
 
     from failsafe import scene_eval as _se
-    safe_copy = tuple(bpy.app.version[:2]) in _se.SAVE_COPY_SAFE
+    safe_copy = tuple(bpy.app.version[:2]) in MEASURED_SAVE_COPY_SAFE
     clean = os.path.join(d, "clean")
     gpu = os.path.join(d, "gpu")
     os.makedirs(clean)
@@ -11966,6 +11966,14 @@ CRASH_VARIANTS = ("open_scene", "new_scene", "new_scene_layer", "new_scene_synce
                   "ops_new_scene", "ops_full_copy")
 
 
+# Blender versions whose session save-copy leaves an unbaked disk cache untouched,
+# as MEASURED in CI (rev 31 audit runs 49661889929/49662413000; 5.2.3 rewrites the
+# current frame). Held here, not read from the product, so the expectations stay
+# the same when these tests run against code that lacks scene_eval.SAVE_COPY_SAFE
+# (a discriminating run must fail on behaviour, not on an AttributeError).
+MEASURED_SAVE_COPY_SAFE = frozenset({(4, 2), (4, 5), (5, 0)})
+
+
 def project_write_audit(ops=AUDIT_OPS):
     """Run the project-write audit (tests/audit_child.py): every experiment on a
     fresh copy of the project, in its own child Blender. Returns a dict."""
@@ -12051,7 +12059,13 @@ def project_write_audit_tests():
         out.append(("AUDIT " + label, bool(ok), got, want))
 
     ver = "%d.%d" % tuple(bpy.app.version[:2])
-    safe = tuple(bpy.app.version[:2]) in se.SAVE_COPY_SAFE
+    safe = tuple(bpy.app.version[:2]) in MEASURED_SAVE_COPY_SAFE
+    prod = getattr(se, "SAVE_COPY_SAFE", None)
+    add("the snapshot guard exists and trusts only versions measured safe "
+        "(scene_eval.SAVE_COPY_SAFE within the CI-measured table)",
+        prod is not None and set(prod) <= set(MEASURED_SAVE_COPY_SAFE) and
+        callable(getattr(se, "snapshot_would_touch_project", None)),
+        sorted(prod) if prod is not None else None, "subset of measured")
     a = project_write_audit()
     add("setup: the project was built (multi.blend + its disk caches)",
         "multi.blend" in (a.get("built") or []) and
@@ -12339,7 +12353,7 @@ EXPECTED_GROUP_COUNTS = {
     "workload_tests": 9,
     "test_render_tests": 21,
     "profiles_tests": 12,
-    "project_write_audit_tests": 16,
+    "project_write_audit_tests": 17,
 }  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 1178
 
 
