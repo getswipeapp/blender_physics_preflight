@@ -186,7 +186,7 @@ results = []  # (name, ok, detail)
 # tests/capture_raw.py: honest log accepted / one invalid UTF-8 byte rejected (one); the
 # raw capture keeps the child's bytes exactly and passes its exit code through (one)
 # -> 138.
-EXPECTED_ACCEPT_CHECKS = 144
+EXPECTED_ACCEPT_CHECKS = 147
 
 # R22-1: the saved cloth fixture structurally guarantees these registered checks
 # EXECUTE (reach a non-N/A verdict), so a scan that ran fewer (e.g. engine.run_all
@@ -387,6 +387,32 @@ def main():
         return p.returncode
     check("CLI --help -> exit 3 (Windows)", cli_exit(["--help"]) == 3)
     check("CLI bad arg -> exit 3 (Windows)", cli_exit(["--nope"]) == 3)
+
+    # AUDIT-01: the INSTALLED extension runs the protected single-file scan
+    # (--file): it copies itself into the throwaway folder, scans a copy in a
+    # contained Blender, and leaves the project byte-identical. A file Blender
+    # opened from its own command line is refused (exit 2, not scanned).
+    _pre = {n: sha(os.path.join(d, n)) for n in os.listdir(d)
+            if os.path.isfile(os.path.join(d, n))}
+    _pf = subprocess.run([binp, "-b", "-Y", "--python-expr", _CHILD_UTF8 +
+                          "import bl_ext.user_default.failsafe.cli as c; c.main()",
+                          "--", "--file", blend, "--json"], capture_output=True,
+                         encoding="utf-8", errors="strict", timeout=900)
+    _po = _pf.stdout or ""
+    check("AUDIT-01 installed CLI --file: a protected scan with a JSON report",
+          _pf.returncode in (0, 1, 2) and '"tool": "failsafe"' in _po and
+          '"scanned": false' not in _po and "failsafe_protect_" not in _po,
+          (_pf.returncode, _po[-200:], (_pf.stderr or "")[-200:]))
+    check("AUDIT-01 installed CLI --file leaves the project folder byte-identical",
+          {n: sha(os.path.join(d, n)) for n in os.listdir(d)
+           if os.path.isfile(os.path.join(d, n))} == _pre)
+    _pr = subprocess.run([binp, "-b", "-Y", blend, "--python-expr", _CHILD_UTF8 +
+                          "import bl_ext.user_default.failsafe.cli as c; c.main()",
+                          "--", "--json"], capture_output=True, encoding="utf-8",
+                         errors="strict", timeout=300)
+    check("AUDIT-01 a file opened on Blender's command line is NOT scanned (exit 2)",
+          _pr.returncode == 2 and '"scanned": false' in (_pr.stdout or ""),
+          (_pr.returncode, (_pr.stdout or "")[-160:]))
 
     # R20-1 / R21: a clean CLI scan must prove it ACTUALLY RAN, not merely that
     # the child exited 0. On this Blender a --python-expr child that raises still

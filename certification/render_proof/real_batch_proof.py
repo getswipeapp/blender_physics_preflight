@@ -2,7 +2,8 @@
 """REAL multi-process batch proof (not the fake-runner unit test).
 
 Run as the PARENT under Blender; it spawns actual child Blender processes via
-failsafe.batch.run_isolated_batch and proves, end to end:
+failsafe.batch.run_isolated_batch (AUDIT-01: every file through the protected
+pipeline, its Blenders contained) and proves, end to end:
   * a good .blend is scanned cleanly in its own process (exit 0),
   * a corrupt .blend is an ACTUAL failed worker, isolated as a per-file error,
   * partial recovery: the good file's result survives the bad one,
@@ -27,7 +28,7 @@ import gate_check  # noqa: E402
 gate_check.utf8_stdio()
 
 import bpy
-from failsafe import batch
+from failsafe import batch, protected_scan
 
 BIN = bpy.app.binary_path
 print("Parent Blender:", BIN)
@@ -56,8 +57,8 @@ print("overall_exit =", agg)
 data = json.loads(txt)
 by = {os.path.basename(f["file"]): f for f in data["files"]}
 g, c = by.get("good.blend", {}), by.get("corrupt.blend", {})
-if not (g.get("exit") == 0 and "error" not in g):
-    fails.append("good.blend not clean: %s" % g)
+if not (g.get("exit") == 0 and "error" not in g and g.get("protected") is True):
+    fails.append("good.blend not clean (protected): %s" % g)
 if "error" not in c:
     fails.append("corrupt.blend not recorded as an error: %s" % c)
 if agg != 3:
@@ -69,16 +70,15 @@ print("partial-recovery:", "OK" if not fails else "FAIL",
 print("\n=== REAL timeout: a child that sleeps 60s, timeout=3s ===")
 d2 = tempfile.mkdtemp(prefix="failsafe_realto_")
 shutil.copy(good, os.path.join(d2, "hang.blend"))
-orig = batch.build_child_argv
+orig = protected_scan._WORKER
 try:
-    # Spawn a genuinely hanging child (real process) so the timeout path kills a
-    # real subprocess, not a simulated one.
-    batch.build_child_argv = lambda b, f, **k: [
-        b, "-b", "--factory-startup", "--python-expr", "import time; time.sleep(60)"]
+    # A genuinely hanging contained worker (real process) so the timeout path
+    # kills a real subprocess tree, not a simulated one.
+    protected_scan._WORKER = "import time; time.sleep(60)"
     agg2, txt2 = batch.run_isolated_batch(
         d2, {"format": "json"}, blender_bin=BIN, timeout=3, source_root=REPO)
 finally:
-    batch.build_child_argv = orig
+    protected_scan._WORKER = orig
 print(txt2)
 data2 = json.loads(txt2)
 err = (data2["files"][0].get("error") or "") if data2.get("files") else ""
@@ -98,24 +98,16 @@ print("Parent Python utf8_mode =", sys.flags.utf8_mode)
 d3 = tempfile.mkdtemp(prefix="failsafe_realenc_")
 uname = "\u3041\u65e5\u672c_\u00e9.blend"
 shutil.copy(good, os.path.join(d3, uname))
-_orig3 = batch.build_child_argv
-
-
-def _noisy_argv(b, f, **k):
-    argv = _orig3(b, f, **k)
-    i = argv.index("--python-expr")
-    argv[i + 1] = ("import sys as _s3\n"
-                   "_s3.stdout.buffer.write(b'worker noise \\xff\\x81\\x9d before the report\\n')\n"
-                   "_s3.stdout.flush()\n" + argv[i + 1])
-    return argv
-
-
+_orig3 = protected_scan._WORKER
 try:
-    batch.build_child_argv = _noisy_argv
+    protected_scan._WORKER = (
+        "import sys as _s3\n"
+        "_s3.stdout.buffer.write(b'worker noise \\xff\\x81\\x9d before the report\\n')\n"
+        "_s3.stdout.flush()\n" + _orig3)
     agg3, txt3 = batch.run_isolated_batch(
         d3, {"format": "json"}, blender_bin=BIN, timeout=180, source_root=REPO)
 finally:
-    batch.build_child_argv = _orig3
+    protected_scan._WORKER = _orig3
 print(txt3)
 data3 = json.loads(txt3)
 f3 = data3["files"][0] if data3.get("files") else {}
