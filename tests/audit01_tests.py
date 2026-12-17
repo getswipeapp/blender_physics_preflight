@@ -342,9 +342,26 @@ def audit01_unit_tests():
         a = location.answer({"q": "w_ok", "path": tmp})
         b = location.answer({"q": "free", "path": tmp})
         c = location.answer({"q": "nope", "path": tmp})
-        add("the oracle answers writability and free space, and nothing else",
-            a.get("w_ok") is True and isinstance(b.get("free"), int) and "error" in c,
-            (a, sorted(b), c), "w_ok, free, error")
+        # The parent answers only READ-ONLY questions about originals (writable?
+        # free space? exists / is file / is dir / is link / link count / listing /
+        # first bytes / SHA-256); every kind is asked and nothing may change.
+        of = os.path.join(tmp, "oracle_f.bin")
+        with open(of, "wb") as fh:
+            fh.write(b"oracle")
+        before = sorted(os.listdir(tmp)), os.stat(of).st_mtime_ns
+        kinds = ("w_ok", "free", "exists", "isfile", "isdir", "islink", "nlink",
+                 "listdir", "read", "sha256")
+        ans = {k: location.answer({"q": k, "path": of if k not in ("listdir", "free",
+                                                                    "w_ok") else tmp})
+               for k in kinds}
+        after = sorted(os.listdir(tmp)), os.stat(of).st_mtime_ns
+        add("the oracle answers only read-only questions (writable, free space, "
+            "existence, type, link count, listing, bytes, hash), changes nothing, and "
+            "refuses anything else",
+            a.get("w_ok") is True and isinstance(b.get("free"), int) and "error" in c
+            and all("error" not in v for v in ans.values()) and before == after,
+            (sorted(k for k, v in ans.items() if "error" in v), before == after, c),
+            "all answered, nothing changed, unknown -> error")
         # CLI and batch wiring
         try:
             cli._parse_args(["--file", "a.blend", "--batch", "x"])
