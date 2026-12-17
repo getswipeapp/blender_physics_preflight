@@ -41,28 +41,39 @@ targets).
 No window, no person — just an exit code a build system can read:
 
 ```bash
-blender -b -Y shot.blend \
-  --python-expr "import bl_ext.user_default.failsafe.cli as c; c.main()" -- --json --strict
+blender -b -Y --factory-startup \
+  --python-expr "import bl_ext.user_default.failsafe.cli as c; c.main()" \
+  -- --file shot.blend --json --strict
 ```
 
-Keep the `-Y` **before** the file name. Blender opens the file before Failsafe
-runs, and `-Y` is what stops the file's own Python (registered text blocks, Python
-drivers) from running if "Auto Run Python Scripts" is on in your preferences.
-`--batch` scans never run a scanned file's scripts, with or without `-Y`.
+Give the file with **`--file`**, not as Blender's own argument. Opening a `.blend`
+in Blender can change the project on disk before any add-on runs (for example it
+deletes unbaked disk-cache frames after the current frame), so Failsafe opens it
+itself, **protected**: it copies the file, its linked libraries and their caches
+into a throwaway folder, and scans the copy in a Blender that the operating system
+stops from writing anywhere else (Linux Landlock, macOS sandbox, Windows
+AppContainer). Your project is then compared with how it was before; it is never
+written. A file given to Blender directly (`blender -b shot.blend ...`) is refused
+with exit `2`: it was opened before Failsafe could protect it. `-Y` keeps the
+scanned file's own Python from running.
+
+**When protection isn't available, nothing is scanned.** On an unsupported setup
+(an old Linux kernel without Landlock, a network or unusual filesystem, a Blender
+in a folder the Windows sandbox can't read such as a portable copy in your user
+folders, absolute cache paths, files on different drives) the result is
+"not scanned" with the reason, exit `2` — never a guess and never a pass.
 
 Exit codes: `0` clean · `1` blocking (a FAIL) · `2` unverified (a "Couldn't
-verify") · `3` usage/internal. **`0` means no FAIL and nothing unverified — WARNINGs
-alone still return `0` unless you pass `--strict`** (which makes a WARNING blocking).
-`--batch <folder>` scans every `.blend` in a folder (worst result wins). Output is
-`--text` (default) or `--json`, printed to **stdout** (redirect it to save a file).
-Everything
-headless is read-only too — it only reads each file and prints a report.
+verify", or not scanned) · `3` usage/internal or a file that can't be opened.
+**`0` means no FAIL and nothing unverified — WARNINGs alone still return `0` unless
+you pass `--strict`** (which makes a WARNING blocking). Output is `--text`
+(default) or `--json`, printed to **stdout** (redirect it to save a file).
 
-**Crash-isolated batch (render farms).** `--batch` runs **each file in its own
-Blender subprocess with a per-file timeout** (`--timeout <secs>`, default 300), so
-one corrupt or hanging `.blend` can't take the whole run down — it's recorded as
-an error and the batch keeps going, preserving every good file's result. Use
-`--in-process` for the faster single-process scan when you don't need isolation.
+**Batch (render farms).** `--batch <folder>` scans every `.blend` in a folder
+(worst result wins), each one protected as above, in its own Blender with a
+per-file timeout (`--timeout <secs>`, default 300), so one corrupt or hanging
+`.blend` can't take the whole run down — it's recorded as an error and the batch
+keeps going. The old unprotected `--in-process` mode was removed.
 
 ## The 27 checks
 

@@ -5,7 +5,7 @@ PHYS-04 and render-preflight gaps." Branch `rpf-table-stakes`.
 
 ## CACHE-10: the upload manifest (`failsafe/manifest.py`)
 
-`blender -b -Y shot.blend --python-expr "…cli.main()" -- --manifest upload_manifest.json [--frames S-E]`
+`blender -b -Y --factory-startup --python-expr "…cli.main()" -- --file shot.blend --manifest upload_manifest.json [--frames S-E]`
 
 ### What it lists
 
@@ -45,7 +45,7 @@ is written atomically.
 
 **With Blender** (on the render node, with the job copy open):
 
-`blender -b -Y job_copy.blend --python-expr "…cli.main()" -- --verify-manifest upload_manifest.json [--root <folder|zip>]`
+`blender -b -Y --factory-startup --python-expr "…cli.main()" -- --file job_copy.blend --verify-manifest upload_manifest.json [--root <folder|zip>]`
 
 **Without Blender** (standard library only):
 

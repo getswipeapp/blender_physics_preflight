@@ -812,3 +812,71 @@ AUDIT-01, **subject to Keith's authorization**. This is not an owner decision.
 - Unsupported configurations fail closed.
 - GitHub CI only.
 - No merge, publication or spending.
+
+## Implementation (branch `rpf-audit01`; Keith-authorized 2026-12-16; builder-reported, pending independent review)
+
+**Status: AUDIT-01 OUTSTANDING until independent review.** Nothing here is merged.
+
+**Authorization (relayed, verbatim):** "Keith: Yes, I authorize building AUDIT-01
+under all seven requirements. Continue through implementation, regression testing,
+cross-platform CI and documentation without unnecessary approval checkpoints.
+Preserve all earlier safety fixes and frozen review candidates. Fail closed whenever
+protection cannot be guaranteed. Free GitHub CI only. No Blender testing on my Mac,
+spending, merging or publication. Submit the completed candidate for independent
+review."
+
+### What a protected scan does (`failsafe/protect.py`, `failsafe/protected_scan.py`)
+1. **Probe** (once per process): a contained child tries every kind of write
+   outside its folder (and so does a grandchild), must be refused every one, must
+   succeed inside, and must recognise itself as contained. Any other outcome
+   refuses ("not scanned", exit 2). Containment: Linux Landlock ABI >= 3 plus
+   seccomp; macOS `sandbox-exec`; Windows AppContainer plus a kill-on-close Job
+   object. A process knows it is contained from a canary folder it may normally
+   write to (POSIX; judged from the folder's own permission bits, because macOS's
+   sandbox answers `access()` itself) or from its own AppContainer token (Windows).
+2. **Inspect** a copy of each .blend (contained, `--factory-startup -Y`, scripts
+   off) to list linked libraries, caches (point, fluid, Geometry Nodes bake,
+   ocean), inputs (Mesh Cache, Alembic/USD CacheFile) and every file-path property.
+   A file-path property Failsafe hasn't classified refuses (`PATH_PROPS`).
+   Libraries are followed by relative path only.
+3. **Refuse** absolute cache paths, files on different drives, unsupported or
+   network filesystems (`SUPPORTED_FS`), overlaps with the work folder, and
+   projects over the size/count limits.
+4. **Mirror** the closure (.blends, caches, inputs) into a throwaway folder padded
+   to the original root's depth, so `//..` paths stay inside it and map back.
+5. **Scan the mirror** in a contained Blender (`-b -Y <mirror> --factory-startup`).
+   Everything not mirrored (textures, output folders, the baseline sidecar) is read
+   at the ORIGINAL through the uncontained parent (`location.py` oracle over
+   stdout/stdin): the contained child never needs read access to user folders
+   (required on Windows), and on every OS a missing answer gives UNKNOWN, never a
+   guess. Writability and free space (#30, #35, #36) are answered by the parent
+   for the original folder (requirement 1).
+6. **Compare** the original project (size, mtime, SHA-256 of every file in the
+   closure) with its state before the scan; then delete the throwaway folder
+   (read-only entries made writable first; requirement 2).
+
+### Paths that use it
+- `--file <f.blend>` (CLI) and `--batch` (each file protected, own process,
+  timeout). A file opened on Blender's own command line is refused with exit 2;
+  `--in-process` was removed.
+- PHYS-04a isolated evaluation and the test render run contained. The in-session
+  snapshot is guarded (`SAVE_COPY_SAFE`) and checked before/after: if writing it
+  changed any cache folder of the session (own or linked library), the result is
+  "couldn't verify" (requirement 3).
+- The ordinary in-session scan of a file the user already has open stays as it
+  was: read-only, no subprocess (requirement 5).
+
+### Tests (`tests/audit01_tests.py`, `tests/audit01_child.py`)
+Four groups: unit (26), runtime (9), scan (26), snapshot (11). The scan group
+builds projects with cloth, particles, rigid body, fluid, dynamic paint,
+Geometry Nodes bake, ocean and Alembic caches, recursive libraries (relative and
+absolute), absolute cache paths, and a read-only output folder, then checks:
+the control (a plain open damages a copy), the protected scan leaves every file
+byte-identical, the report shows original paths, the results equal an in-session
+scan of an opened copy, and unsupported configurations refuse. The earlier batch
+tripwire (a batch removes what an open removes) became a regression: the batch
+leaves every project file byte-identical and really scans.
+
+### CI
+Results are recorded in the handoff for this candidate. Builder-reported CI is
+not independent verification.
