@@ -72,8 +72,9 @@ C_CACHES = ("copying the session would make Blender %s rewrite unbaked disk-cach
 # OS): on these versions saving the session in copy mode leaves the project's unbaked
 # disk-cache files untouched. On 5.2.3 it REWRITES the current frame of every unbaked
 # disk cache (identical bytes, new modification time), so a "read-only" scan would
-# write to the project. A version not listed here is treated like 5.2.3.
-SAVE_COPY_SAFE = frozenset({(4, 2), (4, 5), (5, 0)})
+# write to the project. A version not listed here is treated like 5.2.3. EXACT
+# builds only (major, minor, patch): an unmeasured patch release is not trusted.
+SAVE_COPY_SAFE = frozenset({(4, 2, 9), (4, 5, 9), (5, 0, 1)})
 
 
 def unbaked_disk_caches():
@@ -108,8 +109,8 @@ def snapshot_would_touch_project(version=None):
     """The caches a session copy would rewrite on this Blender, or []. Inside a
     protected scan the session IS the throwaway copy, so nothing of the project
     can be touched."""
-    v = tuple((version or bpy.app.version)[:2])
-    if v in SAVE_COPY_SAFE:
+    v = tuple((version or bpy.app.version)[:3])
+    if len(v) == 3 and v in SAVE_COPY_SAFE:
         return []
     try:
         from . import protect
@@ -226,7 +227,7 @@ def contained_runner(workdir):
     from . import protect
 
     def run(argv, timeout):
-        protect.require(argv[0], tuple(bpy.app.version[:2]))
+        protect.require(argv[0], tuple(bpy.app.version[:3]))
         r = protect.run(argv, [workdir], timeout, env=_tmp_env(workdir))
         if r.timed_out:
             raise subprocess.TimeoutExpired(argv, timeout)

@@ -113,12 +113,27 @@ def audit01_unit_tests():
         add("an unmeasured Blender version refuses", "3.6" in v_old, v_old,
             "refused, naming 3.6")
         try:
-            protect.check_version(tuple(bpy.app.version[:2]))
+            protect.check_version(tuple(bpy.app.version[:3]))
             v_now = "accepted"
         except protect.Refused as exc:
             v_now = exc.reason
         add("this (measured) Blender version is accepted", v_now == "accepted", v_now,
             "accepted")
+        # AUDIT-01 review finding 1: only EXACT measured builds. A synthetic patch
+        # release of every measured family, and a version without its patch number,
+        # must refuse (the 76daf2b code accepted them: it compared major.minor).
+        loose = []
+        for mv in sorted(protect.SUPPORTED_BLENDER):
+            for cand in ((mv[0], mv[1], 999), (mv[0], mv[1], mv[2] + 1), mv[:2]):
+                try:
+                    protect.check_version(cand)
+                    loose.append(cand)
+                except protect.Refused:
+                    pass
+        add("an unmeasured PATCH release (e.g. 5.2.999) or a version without its "
+            "patch number refuses; only exact measured builds pass",
+            not loose and all(len(v) == 3 for v in protect.SUPPORTED_BLENDER),
+            loose or sorted(protect.SUPPORTED_BLENDER), "none accepted")
         try:
             mech = protect.mechanism()
         except protect.Refused as exc:
@@ -146,6 +161,40 @@ def audit01_unit_tests():
             same = same and hashlib.sha256(fh.read()).hexdigest() == sha
         add("copy_checked copies byte-identically and reports the SHA-256", same,
             same, True)
+        # AUDIT-01 review finding 2: a same-size rewrite with the mtime restored
+        # keeps the metadata signature (shown here, so the row discriminates) but
+        # must be seen by Project.changed() for a closure file AND a cache file.
+        pj = os.path.join(tmp, "pj")
+        os.makedirs(os.path.join(pj, "cache"))
+        bf, cf = os.path.join(pj, "a.blend"), os.path.join(pj, "cache", "f.bphys")
+        for f in (bf, cf):
+            with open(f, "wb") as fh:
+                fh.write(b"A" * 4096)
+        proj = ps.Project(os.path.join(tmp, "pjw"), bf)
+        proj.sigs[bf] = protect.copy_checked(bf, os.path.join(tmp, "pjw", "a.blend"))[0]
+        proj.tree_sigs[os.path.join(pj, "cache")] = protect.mirror_tree(
+            os.path.join(pj, "cache"), os.path.join(tmp, "pjw", "cache"))
+        clean = proj.changed()
+
+        def same_size_rewrite(f):
+            st = os.stat(f)
+            with open(f, "r+b") as fh:
+                fh.write(b"B")
+            os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns))
+            return protect._sig(st) == protect._sig(os.stat(f))
+        meta_blind = same_size_rewrite(bf)
+        seen_blend = proj.changed()
+        with open(bf, "r+b") as fh:          # put the .blend back, byte for byte
+            fh.write(b"A")
+        os.utime(bf, ns=(os.stat(bf).st_atime_ns, proj.sigs[bf][1]))
+        meta_blind = same_size_rewrite(cf) and meta_blind
+        seen_cache = proj.changed()
+        add("a same-size rewrite with the mtime restored (metadata unchanged) is "
+            "caught, in a closure .blend and in a cache file",
+            clean is None and meta_blind and bool(seen_blend) and bool(seen_cache)
+            and "a.blend" in seen_blend and "f.bphys" in seen_cache,
+            (clean, meta_blind, seen_blend, seen_cache),
+            "None before; metadata identical; both changes named")
         real_read = os.read
         n = [0]
 
@@ -629,6 +678,57 @@ def audit01_scan_tests():
             protect.MAX_CLOSURE_FILES = saved
         add("a library chain past the limit refuses", o4.status == "refused" and
             "more than" in o4.reason, (o4.status, o4.reason), "refused: limit")
+        # ---- review finding 2: inspection, copy and final check bound to the
+        # CONTENT. A same-size rewrite with the mtime restored, (a) between the
+        # inspection and the copy, (b) after the mirror was built.
+        def _same_size_rewrite(f):
+            st = os.stat(f)
+            with open(f, "r+b") as fh:
+                fh.seek(st.st_size // 2)
+                c = fh.read(1)
+                fh.seek(st.st_size // 2)
+                fh.write(bytes([(c[0] ^ 0xFF) if c else 0]))
+            os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns))
+            return protect._sig(st) == protect._sig(os.stat(f))
+        bd = os.path.join(tmp, "bind_a")
+        shutil.copytree(nd, bd)
+        top_b = os.path.join(bd, "top.blend")
+        meta_same = []
+
+        def inspect_then_tamper(blender, f, work, n, timeout):
+            res = ps._run_inspect(blender, f, work, n, timeout)
+            if os.path.realpath(f) == os.path.realpath(top_b) and not meta_same:
+                meta_same.append(_same_size_rewrite(f))
+            return res
+        try:
+            pb = ps.build(top_b, bpy.app.binary_path, tuple(bpy.app.version),
+                          inspect=inspect_then_tamper)
+            pb.cleanup()
+            bind_a = "built"
+        except protect.Refused as exc:
+            bind_a = exc.reason
+        add("a .blend rewritten (same size, mtime restored) between its inspection "
+            "and its copy is refused: what is scanned is what was inspected",
+            meta_same == [True] and "changed" in bind_a, (meta_same, bind_a),
+            "metadata identical; refused: changed")
+        bd2 = os.path.join(tmp, "bind_b")
+        shutil.copytree(nd, bd2)
+        pb2 = ps.build(os.path.join(bd2, "top.blend"), bpy.app.binary_path,
+                       tuple(bpy.app.version))
+        try:
+            before = pb2.changed()
+            cache_files = [os.path.join(dp, fn) for c in pb2.caches
+                           for dp, _d, fns in os.walk(c) for fn in fns]
+            tampered = cache_files[0] if cache_files else pb2.files[-1]
+            blind = _same_size_rewrite(tampered)
+            after = pb2.changed()
+        finally:
+            pb2.cleanup()
+        add("a closure file rewritten after the copy (same size, mtime restored) is "
+            "reported by the final verification (content re-hashed)",
+            before is None and blind and bool(after), (before, blind, after,
+                                                       os.path.basename(tampered)),
+            "None, then the change named")
         # ---- absolute caches ------------------------------------------------
         ad = os.path.join(tmp, "abscache")
         b = build("abscache", ad)
@@ -718,7 +818,7 @@ def audit01_snapshot_tests():
     from failsafe import scene_eval as se, protect
     out, add = _rows("snapshot")
     tmp = tempfile.mkdtemp(prefix="fs_a01n_")
-    safe = tuple(bpy.app.version[:2]) in se.SAVE_COPY_SAFE
+    safe = tuple(bpy.app.version[:3]) in se.SAVE_COPY_SAFE
     try:
         sd = os.path.join(tmp, "snap")
         b = build("snap", sd)
@@ -739,6 +839,15 @@ def audit01_snapshot_tests():
                 "only unbaked caches")
             add("R3: …and the guard refuses before any copy is written",
                 bool(b.get("would_touch")), b.get("would_touch"), "non-empty")
+        # Review finding 1: the save-copy guard trusts EXACT builds only. On an
+        # unmeasured patch of each "safe" family, and on a version given without
+        # its patch number, it must list the unbaked caches (76daf2b trusted them).
+        wu = b.get("would_touch_unmeasured") or {}
+        add("R3: the guard does NOT trust an unmeasured patch release of a safe "
+            "family (x.y.999) or a version without its patch number",
+            b.get("ok") and bool(wu) and all(bool(v) for v in wu.values())
+            and bool(b.get("would_touch_no_patch")),
+            (wu, b.get("would_touch_no_patch")), "non-empty for every one")
         # PHYS-04a contained: a linked library's cache is never written, even by
         # an evaluation that would write it uncontained.
         nd = os.path.join(tmp, "nested")

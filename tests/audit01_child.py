@@ -395,7 +395,14 @@ def m_snap(d):
     RES.update({"dirs": [os.path.relpath(x, d).replace(os.sep, "/") for x in dirs],
                 "changed": changed, "seconds": round(time.time() - t, 2),
                 "unbaked": se.unbaked_disk_caches(),
-                "would_touch": se.snapshot_would_touch_project()})
+                "would_touch": se.snapshot_would_touch_project(),
+                # review finding 1: an unmeasured patch of a "safe" family is not
+                # trusted (the guard must still list the unbaked caches)
+                "would_touch_unmeasured": {
+                    "%d.%d.999" % v[:2]: se.snapshot_would_touch_project(
+                        (v[0], v[1], 999)) for v in sorted(se.SAVE_COPY_SAFE)},
+                "would_touch_no_patch": se.snapshot_would_touch_project(
+                    tuple(bpy.app.version[:2]))})
     shutil.rmtree(tmpd, ignore_errors=True)
 
 

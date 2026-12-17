@@ -11695,7 +11695,7 @@ def test_render_tests():
         ).splitlines()[-3:]
 
     from failsafe import scene_eval as _se
-    safe_copy = tuple(bpy.app.version[:2]) in MEASURED_SAVE_COPY_SAFE
+    safe_copy = tuple(bpy.app.version[:3]) in MEASURED_SAVE_COPY_SAFE
     clean = os.path.join(d, "clean")
     gpu = os.path.join(d, "gpu")
     os.makedirs(clean)
@@ -12036,7 +12036,7 @@ CRASH_VARIANTS = ("open_scene", "new_scene", "new_scene_layer", "new_scene_synce
 # current frame). Held here, not read from the product, so the expectations stay
 # the same when these tests run against code that lacks scene_eval.SAVE_COPY_SAFE
 # (a discriminating run must fail on behaviour, not on an AttributeError).
-MEASURED_SAVE_COPY_SAFE = frozenset({(4, 2), (4, 5), (5, 0)})
+MEASURED_SAVE_COPY_SAFE = frozenset({(4, 2, 9), (4, 5, 9), (5, 0, 1)})   # exact builds
 
 
 def project_write_audit(ops=AUDIT_OPS):
@@ -12128,7 +12128,7 @@ def project_write_audit_tests():
         out.append(("AUDIT " + label, bool(ok), got, want))
 
     ver = "%d.%d" % tuple(bpy.app.version[:2])
-    safe = tuple(bpy.app.version[:2]) in MEASURED_SAVE_COPY_SAFE
+    safe = tuple(bpy.app.version[:3]) in MEASURED_SAVE_COPY_SAFE
     prod = getattr(se, "SAVE_COPY_SAFE", None)
     add("the snapshot guard exists and trusts only versions measured safe "
         "(scene_eval.SAVE_COPY_SAFE within the CI-measured table)",
@@ -12427,10 +12427,10 @@ EXPECTED_GROUP_COUNTS = {
     "test_render_tests": 21,
     "profiles_tests": 12,
     "project_write_audit_tests": 17,
-    "audit01_unit_tests": 26,
+    "audit01_unit_tests": 28,
     "audit01_runtime_tests": 9,
-    "audit01_scan_tests": 26,
-    "audit01_snapshot_tests": 11,
+    "audit01_scan_tests": 28,
+    "audit01_snapshot_tests": 12,
 }  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 1638
 
 

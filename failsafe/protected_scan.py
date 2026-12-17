@@ -224,7 +224,8 @@ class Project:
         self.base = os.path.join(work, "m")
         self.mirror = None     # the root's copy: base padded by the root's depth
         self.mirror_top = None
-        self.sigs = {}         # original path -> signature at copy time
+        self.sigs = {}         # original path -> content signature at copy time
+        self.inspected = {}    # original .blend -> SHA-256 of the copy inspected
         self.tree_sigs = {}    # original cache folder -> {rel: signature}
         self.links = []
         self.bytes = 0
@@ -240,7 +241,7 @@ class Project:
         or None."""
         for f, s in self.sigs.items():
             try:
-                now = protect._sig(os.stat(f))
+                now = protect.content_sig(f)     # re-read and re-hashed
             except OSError:
                 return "%s can't be read any more" % f
             if now != s:
@@ -261,7 +262,7 @@ def _run_inspect(blender, original, work, n, timeout):
     d = os.path.join(work, "inspect_%d" % n)
     os.makedirs(os.path.join(d, "tmp"))
     cp = os.path.join(d, "copy.blend")
-    protect.copy_checked(original, cp)
+    _sig, sha = protect.copy_checked(original, cp)
     payload = os.path.join(d, "payload.json")
     out = os.path.join(d, "result.json")
     with open(payload, "w", encoding="utf-8") as fh:
@@ -277,6 +278,8 @@ def _run_inspect(blender, original, work, n, timeout):
         res = {"ok": False, "error": "no result (exit %s%s)" % (
             r.rc, ", timed out" if r.timed_out else "")}
     protect.rmtree_force(d)
+    if isinstance(res, dict):
+        res["sha256"] = sha     # the exact bytes this inspection read
     return res
 
 
@@ -326,6 +329,7 @@ def _build(proj, top, blender, timeout, inspect):
         proj.files.append(f)
         n += 1
         res = (inspect or _run_inspect)(blender, f, proj.work, n, timeout)
+        proj.inspected[f] = res.get("sha256") if isinstance(res, dict) else None
         proj.inspections.append({"file": f, "ok": res.get("ok"),
                                  "error": res.get("error")})
         if not res.get("ok"):
@@ -425,8 +429,13 @@ def _build(proj, top, blender, timeout, inspect):
                  .split("/") if c])
     proj.mirror = os.path.join(proj.base, *(["d"] * depth)) if depth else proj.base
     for f in proj.files + proj.inputs:
-        sig, _h = protect.copy_checked(f, os.path.join(proj.mirror,
-                                                       os.path.relpath(f, proj.root)))
+        sig, h = protect.copy_checked(f, os.path.join(proj.mirror,
+                                                      os.path.relpath(f, proj.root)))
+        # Bind what was inspected to what is scanned: the .blend copied into the
+        # mirror must be byte-for-byte the one whose libraries and caches were
+        # listed (no hash recorded = not inspected = refuse).
+        if f in proj.files and proj.inspected.get(f) != h:
+            raise protect.Refused(protect.R_CHANGED % f)
         proj.sigs[f] = sig
     for c in proj.caches:
         proj.tree_sigs[c] = protect.mirror_tree(

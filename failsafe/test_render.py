@@ -179,7 +179,7 @@ def start_test_render(frame=None, timeout=900, binary=None, extra_args=(), keep=
     def not_run(msg):
         return {"status": "not run", "written": [], "redirected": [], "message": msg}
     try:
-        protect.require(binary, tuple(bpy.app.version[:2]))
+        protect.require(binary, tuple(bpy.app.version[:3]))
     except protect.Refused as exc:
         return not_run("Not run: the test render couldn't be protected from changing "
                        "your project (%s)." % exc.reason)

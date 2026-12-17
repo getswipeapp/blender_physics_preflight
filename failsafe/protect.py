@@ -62,7 +62,9 @@ IS_WIN = os.name == "nt"
 
 # Blender versions whose behaviour inside the containment was measured in CI
 # (AUDIT-01 rounds 1 and 2, and the suite on this candidate). Anything else refuses.
-SUPPORTED_BLENDER = frozenset({(4, 2), (4, 5), (5, 0), (5, 2)})
+# EXACT builds measured in CI (every OS). A patch release that wasn't measured is
+# refused like any other unmeasured version (AUDIT-01 review: fail closed).
+SUPPORTED_BLENDER = frozenset({(4, 2, 9), (4, 5, 9), (5, 0, 1), (5, 2, 3)})
 LANDLOCK_MIN_ABI = 3          # ABI 1 and 2 let truncate through (measured)
 PROBE_TIMEOUT = 30            # seconds; a probe that can't start fails long before
 MAX_CLOSURE_FILES = 512       # .blend files in one library closure
@@ -120,10 +122,16 @@ def platform_key():
                                    ("linux" if IS_LINUX else sys.platform))
 
 
+def version_text(version):
+    return ".".join(str(x) for x in tuple(version)[:3])
+
+
 def check_version(version):
-    v = tuple(version[:2])
-    if v not in SUPPORTED_BLENDER:
-        raise Refused(R_VERSION % ("%d.%d" % v))
+    """Refuses unless ``version`` is exactly a measured build (major, minor,
+    patch). A version given without its patch number is refused too."""
+    v = tuple(version)[:3]
+    if len(v) != 3 or v not in SUPPORTED_BLENDER:
+        raise Refused(R_VERSION % version_text(version))
 
 
 def mechanism():
@@ -350,14 +358,40 @@ def _ident(st):
 
 
 def _sig(st):
+    """Metadata only (size, mtime, identity). Never enough on its own to say a
+    file is unchanged: a same-size rewrite with its mtime restored keeps it."""
     return (st.st_size, st.st_mtime_ns, st.st_dev, st.st_ino)
+
+
+def content_sig(path):
+    """(size, mtime, dev, ino, sha256) of a file, from ONE open descriptor, with
+    the metadata checked before and after the read. A file that changes while it
+    is read gets a signature that equals nothing (so a comparison fails closed).
+    Raises OSError when it can't be read."""
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+    try:
+        s1 = os.fstat(fd)
+        h = hashlib.sha256()
+        while True:
+            b = os.read(fd, 1 << 20)
+            if not b:
+                break
+            h.update(b)
+        s2 = os.fstat(fd)
+    finally:
+        os.close(fd)
+    s3 = os.stat(path)
+    if not (_sig(s1) == _sig(s2) == _sig(s3)):
+        return ("unstable", path, time.time_ns())
+    return _sig(s1) + (h.hexdigest(),)
 
 
 def copy_checked(src, dst, retries=1):
     """Copy ``src`` to ``dst`` from one open descriptor. The source's size, mtime
     and identity are recorded before and after the read, and checked again by
     path; a source that changes during the copy is copied once more, then refused.
-    Returns (signature, sha256)."""
+    Returns (content signature, sha256): the signature includes the SHA-256 of
+    the bytes actually copied (see ``content_sig``)."""
     for _attempt in range(retries + 1):
         fd = os.open(src, os.O_RDONLY | getattr(os, "O_BINARY", 0))
         try:
@@ -378,7 +412,7 @@ def copy_checked(src, dst, retries=1):
             os.close(fd)
         s3 = os.stat(src)
         if _sig(s1) == _sig(s2) == _sig(s3):
-            return _sig(s1), h.hexdigest()
+            return _sig(s1) + (h.hexdigest(),), h.hexdigest()
     raise Refused(R_CHANGED % src)
 
 
@@ -416,8 +450,9 @@ def mirror_tree(src, dst, _seen=None, _depth=0, notes=None):
 
 
 def tree_sigs(root):
-    """{relpath: signature} of every file under ``root`` (links followed), for the
-    after-scan comparison."""
+    """{relpath: content signature} of every file under ``root`` (links followed),
+    for the after-scan comparison: every file is read and hashed (AUDIT-01 review:
+    metadata alone misses a same-size rewrite with its mtime restored)."""
     out = {}
     seen = set()
     for dp, dns, fns in os.walk(root, followlinks=True):
@@ -436,7 +471,7 @@ def tree_sigs(root):
         for f in fns:
             p = os.path.join(dp, f)
             try:
-                out[os.path.relpath(p, root)] = _sig(os.stat(p))
+                out[os.path.relpath(p, root)] = content_sig(p)
             except OSError:
                 out[os.path.relpath(p, root)] = None
     return out
