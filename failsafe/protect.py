@@ -192,6 +192,16 @@ def rmtree_force(path):
     if not os.path.lexists(path):
         return True
     for _ in range(3):
+        # A read-only FOLDER (POSIX) blocks deleting what's in it: open every
+        # folder for its owner first (links aren't followed by os.walk).
+        for root, _dirs, _files in os.walk(path):
+            try:
+                st = os.lstat(root)
+                if stat.S_ISDIR(st.st_mode) and not _is_link(root) and \
+                        (st.st_mode & 0o700) != 0o700:
+                    os.chmod(root, stat.S_IMODE(st.st_mode) | 0o700)
+            except OSError:
+                pass
         for root, dirs, files in os.walk(path, topdown=False):
             for n in files + dirs:
                 p = os.path.join(root, n)

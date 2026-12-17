@@ -1,0 +1,398 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""AUDIT-01 fixture builder, run in child Blenders by tests/audit01_tests.py.
+
+    blender -b --factory-startup -P tests/audit01_child.py -- <mode> <dir> <out.json>
+
+Modes (each writes a project into <dir> and a JSON summary to <out.json>):
+
+``sim``      sim.blend: UNBAKED disk caches with frames past the current one
+             (cloth, particles, rigid body, a fluid with a relative cache folder),
+             plus, where this Blender can make them: a Geometry Nodes bake, an
+             ocean cache, a dynamic paint vertex surface on disk, and an Alembic
+             CacheFile + Mesh Sequence Cache read by a relative path.
+``nested``   top.blend -> libs/lib1.blend -> libs/deep/lib2.blend (relative), the
+             deepest with an unbaked cloth/particle disk cache; top_abs.blend links
+             the same library by an ABSOLUTE path.
+``abscache`` abs_point.blend (an External point cache at an absolute path) and
+             abs_fluid.blend (a fluid cache_directory at an absolute path).
+``equiv``    eq.blend: no caches; a present and a missing texture, a render output
+             in a read-only folder (POSIX), a File Output node.
+``snap``     the session-copy audit (AUDIT-01 R3): builds every cache kind in one
+             session, saves, then writes the session copy exactly as Failsafe
+             does and records, per cache folder, what the copy changed.
+"""
+import hashlib
+import json
+import os
+import shutil
+import stat
+import sys
+import time
+
+import bpy
+
+ARGS = sys.argv[sys.argv.index("--") + 1:]
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+RES = {}
+
+
+def reset():
+    bpy.ops.wm.read_factory_settings(use_empty=True)
+
+
+def walk(root):
+    snap = {}
+    for dp, _dns, fns in os.walk(root):
+        for f in fns:
+            p = os.path.join(dp, f)
+            st = os.lstat(p)
+            with open(p, "rb") as fh:
+                h = hashlib.sha256(fh.read()).hexdigest()[:16]
+            snap[os.path.relpath(p, root).replace(os.sep, "/")] = [
+                st.st_size, st.st_mtime_ns, h]
+    return snap
+
+
+def cam_light():
+    sc = bpy.context.scene
+    cd = bpy.data.cameras.new("Cam")
+    co = bpy.data.objects.new("Cam", cd)
+    sc.collection.objects.link(co)
+    co.location = (0, -12, 5)
+    co.rotation_euler = (1.2, 0, 0)
+    sc.camera = co
+    ld = bpy.data.lights.new("Sun", "SUN")
+    sc.collection.objects.link(bpy.data.objects.new("Sun", ld))
+    sc.render.resolution_x, sc.render.resolution_y = 64, 48
+    sc.render.engine = "CYCLES"
+    sc.cycles.device = "CPU"
+    sc.cycles.samples = 1
+
+
+def cloth_plane(name, z=3.0):
+    bpy.ops.mesh.primitive_plane_add(size=2, location=(0, 0, z))
+    o = bpy.context.active_object
+    o.name = name
+    bpy.ops.object.modifier_add(type="SUBSURF")
+    o.modifiers[-1].levels = 2
+    bpy.ops.object.modifier_apply(modifier=o.modifiers[-1].name)
+    m = o.modifiers.new("Cloth", "CLOTH")
+    m.point_cache.frame_end = 30
+    return o
+
+
+def disk_on():
+    for ob in bpy.data.objects:
+        if ob.library is not None:
+            continue
+        for md in ob.modifiers:
+            if hasattr(md, "point_cache"):
+                md.point_cache.use_disk_cache = True
+            cs = getattr(md, "canvas_settings", None)
+            for s in (getattr(cs, "canvas_surfaces", None) or []):
+                if getattr(s, "point_cache", None) is not None:
+                    s.point_cache.use_disk_cache = True
+        for ps in ob.particle_systems:
+            ps.point_cache.use_disk_cache = True
+
+
+def play_and_save(n=10):
+    sc = bpy.context.scene
+    for f in range(1, n + 1):
+        sc.frame_set(f)
+    sc.frame_set(1)
+    bpy.ops.wm.save_mainfile()
+    d = os.path.dirname(bpy.data.filepath)
+    for f in os.listdir(d):
+        if f.endswith(".blend1"):
+            os.remove(os.path.join(d, f))
+
+
+def _try(name, fn):
+    try:
+        RES[name] = fn() or True
+    except Exception as exc:
+        RES[name] = "failed: %s: %s" % (type(exc).__name__, exc)
+
+
+def _fluid(rel_dir="//cache_fluid"):
+    bpy.ops.mesh.primitive_cube_add(size=2, location=(6, 0, 1.5))
+    dom = bpy.context.active_object
+    dom.name = "FluidDomain"
+    md = dom.modifiers.new("Fluid", "FLUID")
+    md.fluid_type = "DOMAIN"
+    ds = md.domain_settings
+    ds.domain_type = "GAS"
+    ds.resolution_max = 12
+    ds.cache_type = "REPLAY"
+    ds.cache_directory = rel_dir
+    ds.cache_frame_end = 10
+    bpy.ops.mesh.primitive_ico_sphere_add(radius=0.3, location=(6, 0, 1))
+    fl = bpy.context.active_object
+    mf = fl.modifiers.new("Fluid", "FLUID")
+    mf.fluid_type = "FLOW"
+    mf.flow_settings.flow_type = "SMOKE"
+
+
+def _gn_bake():
+    """A Geometry Nodes Bake node, baked to //gn_bake (best effort per version)."""
+    bpy.ops.mesh.primitive_cube_add(size=0.5, location=(0, 4, 1))
+    o = bpy.context.active_object
+    o.name = "GNBaked"
+    ng = bpy.data.node_groups.new("GNB", "GeometryNodeTree")
+    if hasattr(ng, "interface"):
+        ng.interface.new_socket("Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
+        ng.interface.new_socket("Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+    gi = ng.nodes.new("NodeGroupInput")
+    go = ng.nodes.new("NodeGroupOutput")
+    bk = ng.nodes.new("GeometryNodeBake")
+    ng.links.new(gi.outputs[0], bk.inputs[0])
+    ng.links.new(bk.outputs[0], go.inputs[0])
+    md = o.modifiers.new("GN", "NODES")
+    md.node_group = ng
+    md.bake_directory = "//gn_bake"
+    bid = md.bakes[0].bake_id
+    with bpy.context.temp_override(object=o, active_object=o):
+        r = bpy.ops.object.geometry_node_bake_single(
+            session_uid=o.session_uid, modifier_name=md.name, bake_id=bid)
+    d = os.path.join(os.path.dirname(bpy.data.filepath), "gn_bake")
+    if not os.path.isdir(d) or not any(os.scandir(d)):
+        raise RuntimeError("no bake written (%s)" % sorted(r))
+    return "baked"
+
+
+def _ocean():
+    bpy.ops.mesh.primitive_plane_add(size=2, location=(-6, 0, 0))
+    o = bpy.context.active_object
+    o.name = "Ocean"
+    md = o.modifiers.new("Ocean", "OCEAN")
+    md.resolution = 4
+    md.filepath = "//ocean_cache"
+    md.frame_start, md.frame_end = 1, 3
+    with bpy.context.temp_override(object=o, active_object=o):
+        bpy.ops.object.ocean_bake(modifier=md.name)
+    d = os.path.join(os.path.dirname(bpy.data.filepath), "ocean_cache")
+    if not os.path.isdir(d) or not any(os.scandir(d)):
+        raise RuntimeError("no ocean cache written")
+    return "baked"
+
+
+def _dynpaint():
+    bpy.ops.mesh.primitive_plane_add(size=2, location=(0, -4, 0))
+    o = bpy.context.active_object
+    o.name = "Canvas"
+    md = o.modifiers.new("DP", "DYNAMIC_PAINT")
+    md.ui_type = "CANVAS"
+    with bpy.context.temp_override(object=o, active_object=o):
+        bpy.ops.dpaint.type_toggle(type="CANVAS")
+    s = md.canvas_settings.canvas_surfaces[0]
+    s.surface_format = "VERTEX"
+    s.frame_end = 10
+    return "vertex surface"
+
+
+def _alembic():
+    d = os.path.dirname(bpy.data.filepath)
+    os.makedirs(os.path.join(d, "abc"), exist_ok=True)
+    abc = os.path.join(d, "abc", "anim.abc")
+    bpy.ops.mesh.primitive_cube_add(size=0.3, location=(2, 4, 0))
+    src = bpy.context.active_object
+    src.name = "AbcSrc"
+    src.location.x = 2.0
+    src.keyframe_insert("location", frame=1)
+    src.location.x = 3.0
+    src.keyframe_insert("location", frame=3)
+    for ob in bpy.context.selected_objects:
+        ob.select_set(False)
+    src.select_set(True)
+    bpy.ops.wm.alembic_export(filepath=abc, start=1, end=3, selected=True)
+    bpy.data.objects.remove(src)
+    bpy.ops.wm.alembic_import(filepath=abc, relative_path=True)
+    cf = list(bpy.data.cache_files)
+    if not cf:
+        raise RuntimeError("no CacheFile")
+    cf[0].filepath = "//abc/anim.abc"
+    return cf[0].filepath
+
+
+def m_sim(d):
+    reset()
+    os.makedirs(d, exist_ok=True)
+    cam_light()
+    sc = bpy.context.scene
+    sc.frame_start, sc.frame_end = 1, 30
+    cloth_plane("ClothSheet")
+    bpy.ops.mesh.primitive_uv_sphere_add(radius=0.6, location=(0, 0, 1))
+    bpy.ops.object.modifier_add(type="COLLISION")
+    bpy.ops.mesh.primitive_cube_add(size=0.5, location=(3, 0, 1))
+    em = bpy.context.active_object
+    em.name = "Emitter"
+    em.modifiers.new("Parts", "PARTICLE_SYSTEM")
+    ps = em.particle_systems[0]
+    ps.settings.count = 100
+    ps.settings.frame_end = 10
+    bpy.ops.mesh.primitive_cube_add(size=0.5, location=(-3, 0, 4))
+    bpy.ops.rigidbody.object_add()
+    bpy.ops.mesh.primitive_plane_add(size=20, location=(0, 0, 0))
+    bpy.ops.rigidbody.object_add()
+    bpy.context.active_object.rigid_body.type = "PASSIVE"
+    _try("fluid", _fluid)
+    _try("dynpaint", _dynpaint)
+    blend = os.path.join(d, "sim.blend")
+    bpy.ops.wm.save_as_mainfile(filepath=blend)
+    _try("gn_bake", _gn_bake)
+    _try("ocean", _ocean)
+    _try("alembic", _alembic)
+    disk_on()
+    play_and_save(10)
+    RES.update({"blend": blend, "files": walk(d)})
+
+
+def m_nested(d):
+    libs = os.path.join(d, "libs")
+    deep = os.path.join(libs, "deep")
+    os.makedirs(deep, exist_ok=True)
+    reset()
+    cloth_plane("L2Cloth", z=1)
+    bpy.ops.mesh.primitive_uv_sphere_add(radius=0.4, location=(0, 0, 0))
+    bpy.ops.object.modifier_add(type="COLLISION")
+    bpy.ops.mesh.primitive_ico_sphere_add(location=(2, 0, 0))
+    em = bpy.context.active_object
+    em.name = "L2Emitter"
+    pset = em.modifiers.new("P", "PARTICLE_SYSTEM").particle_system.settings
+    pset.count, pset.frame_end = 50, 5
+    col = bpy.data.collections.new("L2Col")
+    bpy.context.scene.collection.children.link(col)
+    for ob in list(bpy.context.scene.collection.objects):
+        col.objects.link(ob)
+        bpy.context.scene.collection.objects.unlink(ob)
+    lib2 = os.path.join(deep, "lib2.blend")
+    bpy.ops.wm.save_as_mainfile(filepath=lib2)
+    disk_on()
+    play_and_save(20)
+    reset()
+    with bpy.data.libraries.load(lib2, link=True, relative=True) as (src, dst):
+        dst.collections = ["L2Col"]
+    c1 = bpy.data.collections.new("L1Col")
+    bpy.context.scene.collection.children.link(c1)
+    for c in dst.collections:
+        c1.children.link(c)
+    lib1 = os.path.join(libs, "lib1.blend")
+    bpy.ops.wm.save_as_mainfile(filepath=lib1, relative_remap=True)
+    for name, rel in (("top.blend", True), ("top_abs.blend", False)):
+        reset()
+        cam_light()
+        with bpy.data.libraries.load(lib1, link=True, relative=rel) as (src, dst):
+            dst.collections = ["L1Col"]
+        for c in dst.collections:
+            bpy.context.scene.collection.children.link(c)
+        bpy.ops.wm.save_as_mainfile(filepath=os.path.join(d, name),
+                                    relative_remap=rel)
+    RES.update({"files": walk(d)})
+
+
+def m_abscache(d):
+    os.makedirs(d, exist_ok=True)
+    ext = os.path.join(d, "ext_point")
+    os.makedirs(ext, exist_ok=True)
+    reset()
+    cam_light()
+    o = cloth_plane("AbsCloth")
+    pc = o.modifiers["Cloth"].point_cache
+    bpy.ops.wm.save_as_mainfile(filepath=os.path.join(d, "abs_point.blend"))
+    pc.use_disk_cache = True
+    pc.use_external = True
+    pc.filepath = ext            # absolute on purpose
+    pc.name = "abs"
+    bpy.ops.wm.save_mainfile()
+    reset()
+    cam_light()
+    _try("fluid", lambda: _fluid(os.path.join(d, "abs_fluid_cache")))
+    bpy.ops.wm.save_as_mainfile(filepath=os.path.join(d, "abs_fluid.blend"),
+                                relative_remap=False)
+    RES["fluid_dir"] = [o.modifiers["Fluid"].domain_settings.cache_directory
+                        for o in bpy.data.objects if "Fluid" in o.modifiers
+                        and o.modifiers["Fluid"].fluid_type == "DOMAIN"]
+    for f in os.listdir(d):
+        if f.endswith(".blend1"):
+            os.remove(os.path.join(d, f))
+    RES.update({"files": walk(d)})
+
+
+def m_equiv(d):
+    reset()
+    os.makedirs(os.path.join(d, "tex"), exist_ok=True)
+    cam_light()
+    img = bpy.data.images.new("present", 8, 8)
+    p = os.path.join(d, "tex", "present.png")
+    img.filepath_raw = p
+    img.file_format = "PNG"
+    img.save()
+    bpy.ops.mesh.primitive_cube_add()
+    ob = bpy.context.active_object
+    mat = bpy.data.materials.new("M")
+    mat.use_nodes = True
+    nt = mat.node_tree
+    for nm, path in (("present", "//tex/present.png"), ("missing", "//tex/missing.png")):
+        n = nt.nodes.new("ShaderNodeTexImage")
+        im = bpy.data.images.load(p, check_existing=False)
+        im.name = nm
+        im.filepath = path
+        n.image = im
+        nt.links.new(n.outputs[0], nt.nodes["Principled BSDF"].inputs[0])
+    ob.data.materials.append(mat)
+    sc = bpy.context.scene
+    ro = os.path.join(d, "ro_out")
+    os.makedirs(ro, exist_ok=True)
+    sc.render.filepath = "//ro_out/frame_"
+    blend = os.path.join(d, "eq.blend")
+    bpy.ops.wm.save_as_mainfile(filepath=blend, relative_remap=True)
+    if os.name != "nt":
+        os.chmod(ro, stat.S_IRUSR | stat.S_IXUSR)
+    RES.update({"blend": blend, "files": walk(d)})
+
+
+def m_snap(d):
+    """Build every cache kind, save, then write the session copy as Failsafe does
+    (scene_eval.write_snapshot) and record what changed in each cache folder."""
+    from failsafe import scene_eval as se
+    m_sim(d)
+    blend = os.path.join(d, "sim.blend")
+    bpy.ops.wm.open_mainfile(filepath=blend, load_ui=False, use_scripts=False)
+    # Re-create the in-session state a user has: play forward a little so the
+    # unbaked caches are live in memory, as in the GUI.
+    sc = bpy.context.scene
+    for f in range(1, 4):
+        sc.frame_set(f)
+    dirs = se.session_cache_dirs()
+    before = walk(d)
+    tmpd = os.path.join(os.path.dirname(d), "snapcopy")
+    os.makedirs(tmpd, exist_ok=True)
+    t = time.time()
+    se.write_snapshot(os.path.join(tmpd, "snapshot.blend"))
+    after = walk(d)
+    changed = sorted(k for k in set(before) | set(after) if before.get(k) != after.get(k))
+    RES.update({"dirs": [os.path.relpath(x, d).replace(os.sep, "/") for x in dirs],
+                "changed": changed, "seconds": round(time.time() - t, 2),
+                "unbaked": se.unbaked_disk_caches(),
+                "would_touch": se.snapshot_would_touch_project()})
+    shutil.rmtree(tmpd, ignore_errors=True)
+
+
+def main():
+    mode, d, out = ARGS[0], ARGS[1], ARGS[2]
+    try:
+        {"sim": m_sim, "nested": m_nested, "abscache": m_abscache,
+         "equiv": m_equiv, "snap": m_snap}[mode](d)
+        RES["ok"] = True
+    except Exception as exc:
+        import traceback
+        RES["ok"] = False
+        RES["error"] = "%s: %s" % (type(exc).__name__, exc)
+        RES["trace"] = traceback.format_exc()[-1500:]
+    with open(out, "w", encoding="utf-8") as fh:
+        json.dump(RES, fh, indent=1, default=str)
+
+
+main()

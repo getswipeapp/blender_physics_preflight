@@ -30,6 +30,8 @@ from failsafe import engine  # noqa: E402
 from failsafe.engine import Status  # noqa: E402
 
 import fixtures  # noqa: E402
+from audit01_tests import (audit01_unit_tests, audit01_runtime_tests,  # noqa: E402
+                           audit01_scan_tests, audit01_snapshot_tests)
 
 SEV = {Status.FAIL: 4, Status.WARNING: 3, Status.UNKNOWN: 2,
        Status.NA: 1, Status.PASS: 0}
@@ -1658,11 +1660,11 @@ def baseline_tests():
 
 
 def batch_adversarial_tests():
-    """The IN-PROCESS batch scanner (--in-process) must survive bad input: a
-    corrupt/non-blend file must become a per-file error (not a crash, not a silent
-    mis-scan), and a mixed folder must still scan the good files and report the
-    worst exit. (In-process is the fast path; the crash-isolated default path is
-    covered by batch_isolation_tests below.)"""
+    """The batch scanner must survive bad input: a corrupt/non-blend file must
+    become a per-file error (not a crash, not a silent mis-scan), and a mixed
+    folder must still scan the good files and report the worst exit. AUDIT-01: run
+    through the DEFAULT protected batch (real Blenders, contained); the old
+    --in-process batch opened every project unprotected and now refuses."""
     import json as _json
     from failsafe import cli
     out = []
@@ -1671,7 +1673,7 @@ def batch_adversarial_tests():
     bad_dir = tempfile.mkdtemp(prefix="failsafe_badbatch_")
     with open(os.path.join(bad_dir, "garbage.blend"), "wb") as fh:
         fh.write(b"this is definitely not a blend file" * 20)
-    code, txt = cli.run(argv=["--batch", bad_dir, "--in-process", "--json"])
+    code, txt = cli.run(argv=["--batch", bad_dir, "--json"])
     try:
         data = _json.loads(txt)
         parsed = True
@@ -1692,7 +1694,7 @@ def batch_adversarial_tests():
     bpy.ops.wm.save_as_mainfile(filepath=good)
     with open(os.path.join(mixed, "bad.blend"), "wb") as fh:
         fh.write(b"nope not a blend")
-    code, txt = cli.run(argv=["--batch", mixed, "--in-process", "--json"])
+    code, txt = cli.run(argv=["--batch", mixed, "--json"])
     data = _json.loads(txt)
     fls = data.get("files", [])
     exits = sorted(f.get("exit") for f in fls)
@@ -1704,10 +1706,20 @@ def batch_adversarial_tests():
     out.append(("batch partial: good file has no error key",
                 any("error" not in f for f in fls), exits, "a clean file present"))
 
-    # R20: in-process empty folder must not report clean either.
+    # R20: an empty folder must not report clean either.
     empty = tempfile.mkdtemp(prefix="failsafe_inproc_empty_")
-    code, txt = cli.run(argv=["--batch", empty, "--in-process", "--json"])
-    out.append(("R20 in-process empty folder -> exit 3", code == 3, code, 3))
+    code, txt = cli.run(argv=["--batch", empty, "--json"])
+    out.append(("R20 empty folder -> exit 3", code == 3, code, 3))
+    # AUDIT-01: --in-process is refused (not scanned, exit 2), never run.
+    code, txt = cli.run(argv=["--batch", mixed, "--in-process", "--json"])
+    try:
+        data = _json.loads(txt)
+    except ValueError:
+        data = {}
+    out.append(("AUDIT-01 --in-process batch is NOT scanned (exit 2, nothing opened)",
+                code == 2 and data.get("scanned") is False
+                and "--in-process" in data.get("error", ""), (code, data.get("error")),
+                "exit 2, scanned false"))
     return out
 
 
@@ -8339,12 +8351,12 @@ def stale_transform_tests():
     before = (bpy.data.is_dirty, bpy.data.filepath, bpy.context.scene.name,
               sorted(s_.name for s_ in bpy.data.scenes), sorted(x.name for x in bpy.data.objects),
               tuple(o.scale), sorted(os.listdir(tmpd)))
-    tmp_before = set(glob.glob(os.path.join(tempfile.gettempdir(), "failsafe_eval_*")))
+    tmp_before = set(glob.glob(os.path.join(tempfile.gettempdir(), "failsafe_protect_eval_*")))
     eng.run_all(bpy.context)
     after = (bpy.data.is_dirty, bpy.data.filepath, bpy.context.scene.name,
              sorted(s_.name for s_ in bpy.data.scenes), sorted(x.name for x in bpy.data.objects),
              tuple(o.scale), sorted(os.listdir(tmpd)))
-    tmp_after = set(glob.glob(os.path.join(tempfile.gettempdir(), "failsafe_eval_*")))
+    tmp_after = set(glob.glob(os.path.join(tempfile.gettempdir(), "failsafe_protect_eval_*")))
     add("read-only: session state, the .blend's folder and stored values are unchanged, "
         "and the temp snapshot is deleted", before == after and tmp_after <= tmp_before,
         (after == before, sorted(tmp_after - tmp_before)), (True, []))
@@ -9424,7 +9436,7 @@ def guard02r_tests():
     def spy(argv, t):
         snap = json.loads(argv[-1])["snap"]
         seen.append((t, os.path.getsize(snap)))
-        return se._default_runner(argv, t)
+        return se.contained_runner(os.path.dirname(json.loads(argv[-1])["snap"]))(argv, t)
     r = se.evaluate(req, runner=spy)
     add("the runner gets the timeout scaled to the real snapshot size, and the exact "
         "result comes back", len(seen) == 1 and seen[0][0] == se.scaled_timeout(se.TIMEOUT, seen[0][1])
@@ -9460,7 +9472,7 @@ def guard02r_tests():
         calls.append(1)
         if len(calls) == 1:
             return ("", 3221225477)
-        return se._default_runner(argv, t)
+        return se.contained_runner(os.path.dirname(json.loads(argv[-1])["snap"]))(argv, t)
     r = se.evaluate(req, runner=flaky)
     v = r.values.get("Sim", {}).get("R")
     add("a transient crash followed by a good run gives the EXACT result",
@@ -9491,13 +9503,13 @@ def guard02r_tests():
     calls = []
     real_cap = se.MAX_SNAPSHOT_MB
     import tempfile as _tf
-    before = set(glob.glob(os.path.join(_tf.gettempdir(), "failsafe_eval_*")))
+    before = set(glob.glob(os.path.join(_tf.gettempdir(), "failsafe_protect_eval_*")))
     se.MAX_SNAPSHOT_MB = 0
     try:
         r = se.evaluate(req, runner=lambda argv, t: calls.append(1) or "")
     finally:
         se.MAX_SNAPSHOT_MB = real_cap
-    after = set(glob.glob(os.path.join(_tf.gettempdir(), "failsafe_eval_*")))
+    after = set(glob.glob(os.path.join(_tf.gettempdir(), "failsafe_protect_eval_*")))
     add("a session past the size cap is not evaluated, says so, and leaves no temp copy",
         calls == [] and "too large to evaluate in isolation" in reason(r) and after <= before,
         (calls, reason(r)), ([], "too large … limit"))
@@ -9647,31 +9659,47 @@ def sec01_regression_tests():
             "error" not in res and res.get("summary") is not None,
             res.get("error") or sorted(res), "a summary, no error")
 
-        # --in-process batch with NO -Y: the code fix alone must hold.
+        # The default (AUDIT-01 protected) batch with NO -Y on the outer command.
+        # Its Blenders are contained, so a payload couldn't write a marker outside
+        # anyway; the argv check below proves -Y is passed regardless.
         got, o, r = launch(["-b", "--python-expr", cli_expr, "--", "--batch", folder,
-                            "--in-process", "--json"])
-        add("the --in-process batch (cli.py open_mainfile) runs nothing with "
-            "auto-run ON and no -Y", got == none, got, none)
+                            "--json"])
+        add("the protected batch runs nothing with auto-run ON and no -Y",
+            got == none, got, none)
         try:
             j = json.loads(o[o.rfind("{", 0, o.index('"tool"')):o.rindex("}") + 1])
             scanned = [os.path.basename(f.get("file", "")) for f in j.get("files", [])
                        if "error" not in f]
         except Exception as exc:
             scanned = "unparsed: %s" % exc
-        add("the --in-process batch did scan the file (not vacuous)",
+        add("the protected batch did scan the file (not vacuous)",
             scanned == ["armed.blend"], scanned, ["armed.blend"])
+        from failsafe import protected_scan as _ps
+        import inspect as _insp
+        src_ps = _insp.getsource(_ps)
+        add("every Blender the protected scan starts gets -Y and --factory-startup",
+            src_ps.count('"-b", "--factory-startup", "-Y"') == 1
+            and src_ps.count('"-b", "-Y", proj.mirror_top, "--factory-startup"') == 1
+            and "-y" not in re.findall(r'"(-y)"', src_ps),
+            "inspect + worker argv", "both carry -Y")
 
         # The documented single-file command, exactly as README/--help give it.
         got, _o, _r = launch(["-b", armed, "--python-expr", cli_expr, "--", "--json"])
         add("control: WITHOUT -Y Blender runs the file's scripts before Failsafe "
             "starts (why every documented command passes -Y)", got == both, got, both)
+        got, o, r = launch(["-b", "-Y", "--python-expr", cli_expr, "--", "--file",
+                            armed, "--json"])
+        add("the documented single-file command (blender -b -Y ... -- --file f.blend) "
+            "runs nothing with auto-run ON", got == none, got, none)
+        add("the documented command did scan the file (not vacuous)",
+            '"tool": "failsafe"' in o and r in (0, 1, 2) and '"scanned": false' not in o,
+            (r, '"tool": "failsafe"' in o, '"scanned": false' in o),
+            "exit 0-2 and a JSON report")
         got, o, r = launch(["-b", "-Y", armed, "--python-expr", cli_expr, "--",
                             "--json"])
-        add("the documented single-file command (blender -b -Y f.blend ...) runs "
-            "nothing with auto-run ON", got == none, got, none)
-        add("the documented command did scan the file (not vacuous)",
-            '"tool": "failsafe"' in o and r in (0, 1, 2), (r, '"tool": "failsafe"' in o),
-            "exit 0-2 and a JSON report")
+        add("AUDIT-01: a file opened on Blender's own command line is NOT scanned "
+            "(exit 2)", r == 2 and '"scanned": false' in o, (r, o[-160:]),
+            "exit 2, scanned false")
 
         # Every documented command passes -Y before the file.
         from failsafe import cli as _cli
@@ -12351,7 +12379,7 @@ EXPECTED_GROUP_COUNTS = {
     "title_tests": 15,
     "new_feature_tests": 61,
     "baseline_tests": 25,
-    "batch_adversarial_tests": 8,
+    "batch_adversarial_tests": 9,
     "batch_isolation_tests": 35,
     "review_blocker_tests": 18,
     "integrity_header_tests": 10,
@@ -12376,7 +12404,7 @@ EXPECTED_GROUP_COUNTS = {
     "phys04d_tests": 10,
     "phys04c_tests": 4,
     "followup_tripwire_tests": 3,
-    "sec01_regression_tests": 14,
+    "sec01_regression_tests": 16,
     "rpf12b_volume_tests": 17,
     "render_readiness_tests": 26,
     "render_basics_tests": 23,
@@ -12391,7 +12419,11 @@ EXPECTED_GROUP_COUNTS = {
     "test_render_tests": 21,
     "profiles_tests": 12,
     "project_write_audit_tests": 17,
-}  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 1180
+    "audit01_unit_tests": 25,
+    "audit01_runtime_tests": 9,
+    "audit01_scan_tests": 26,
+    "audit01_snapshot_tests": 11,
+}  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 1637
 
 
 
@@ -12535,6 +12567,10 @@ def main():
         ("test_render_tests", test_render_tests),
         ("profiles_tests", profiles_tests),
         ("project_write_audit_tests", project_write_audit_tests),
+        ("audit01_unit_tests", audit01_unit_tests),
+        ("audit01_runtime_tests", audit01_runtime_tests),
+        ("audit01_scan_tests", audit01_scan_tests),
+        ("audit01_snapshot_tests", audit01_snapshot_tests),
     ]
     unit_results = []
     group_counts = {}

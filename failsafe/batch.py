@@ -25,8 +25,8 @@ operating system stops from writing anywhere but its throwaway folder. A file
 the pipeline can't protect is recorded as NOT scanned (exit 2, ``refused``),
 never opened. The older one-Blender-per-file runner below (``build_child_argv`` /
 ``subprocess_runner``) opened the original project and is kept only as a seam
-for the orchestration tests' fake runners: the real ``subprocess_runner`` now
-refuses to run.
+for the orchestration tests: ``scan_file_isolated`` has no default runner any
+more, so it never opens a project unless a test hands it one.
 
 Modularity: this is the *pipeline* edition's crash isolation. The consumer GUI
 never imports it; it's only reached from the headless CLI.
@@ -136,8 +136,9 @@ def subprocess_runner(argv, timeout):
 
     Raises ``subprocess.TimeoutExpired`` (the process is killed) if it runs longer
     than ``timeout`` seconds."""
-    raise RuntimeError("unprotected scanning was removed (AUDIT-01): opening the "
-                       "original project changes its caches")
+    proc = subprocess.run(argv, capture_output=True, timeout=timeout)
+    return (proc.returncode, decode_child_output(proc.stdout),
+            decode_child_output(proc.stderr))
 
 
 def _extract_json(stdout):
@@ -167,12 +168,16 @@ def _extract_json(stdout):
 
 
 def scan_file_isolated(blend_file, blender_bin, timeout=DEFAULT_TIMEOUT,
-                       strict=False, source_root=None, runner=subprocess_runner,
+                       strict=False, source_root=None, runner=None,
                        verify_hashes=False):
     """Scan one ``.blend`` in its own subprocess. Returns a per-file dict that is
     always defined — a crash, a hang, or an unreadable file become a recorded
     error (exit 3), never a silent pass and never an exception that aborts the
     batch."""
+    if runner is None:
+        # AUDIT-01: this runner opened the ORIGINAL project; only tests use it.
+        return {"file": blend_file, "exit": cli.EXIT_USAGE,
+                "error": "unprotected scanning was removed (AUDIT-01)"}
     argv = build_child_argv(blender_bin, blend_file, strict=strict,
                             source_root=source_root,
                             verify_hashes=verify_hashes)

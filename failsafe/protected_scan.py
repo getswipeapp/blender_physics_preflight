@@ -46,6 +46,8 @@ P = json.load(open(sys.argv[sys.argv.index("--") + 1], encoding="utf-8"))
 res = {"ok": False}
 try:
     r = bpy.ops.wm.open_mainfile(filepath=P["copy"], load_ui=False, use_scripts=False)
+    if "FINISHED" not in r:
+        raise RuntimeError("could not open (result: %s)" % ", ".join(sorted(r)))
     res["open"] = sorted(r)
     res["libraries"] = [{"filepath": l.filepath,
                          "parent": bool(getattr(l, "parent", None))}
@@ -202,6 +204,11 @@ def unclassified(path_props):
     return sorted(set(path_props) - _KNOWN_PROPS)
 
 
+class CantOpen(Exception):
+    """Blender couldn't open a file of the closure (a corrupt or non-.blend file):
+    an error about the file, not about the protection."""
+
+
 class Project:
     """A mirrored library closure. ``changed()`` compares the originals with what
     was copied; ``cleanup()`` removes the throwaway folder."""
@@ -282,7 +289,7 @@ def build(top, blender, version, timeout=INSPECT_TIMEOUT, inspect=None):
     try:
         _build(proj, top, blender, timeout, inspect)
         return proj
-    except protect.Refused:
+    except (protect.Refused, CantOpen):
         proj.cleanup()
         raise
     except Exception as exc:
@@ -321,6 +328,10 @@ def _build(proj, top, blender, timeout, inspect):
         proj.inspections.append({"file": f, "ok": res.get("ok"),
                                  "error": res.get("error")})
         if not res.get("ok"):
+            if res.get("error") and "open" not in res:
+                # Blender ran and reported why it couldn't open this file.
+                raise CantOpen("Blender couldn't open %s (%s)" % (
+                    f, res["error"]))
             raise protect.Refused(protect.R_INSPECT % ("%s: %s" % (
                 os.path.basename(f), res.get("error") or "no result")))
         unknown = unclassified(res.get("path_props") or [])
@@ -476,6 +487,8 @@ def scan(path, args, blender=None, version=None, timeout=300, facts=None,
         proj = build(path, blender, version)
     except protect.Refused as exc:
         return Outcome("refused", reason=exc.reason)
+    except CantOpen as exc:
+        return Outcome("error", reason=str(exc))
     try:
         code = _copy_code(proj.work)
         outdir = os.path.join(proj.work, "out")

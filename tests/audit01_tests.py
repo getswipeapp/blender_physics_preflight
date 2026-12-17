@@ -1,0 +1,782 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""AUDIT-01 regression groups (imported by tests/run_tests.py).
+
+* ``audit01_unit_tests``     the protection's building blocks, no Blender child;
+* ``audit01_runtime_tests``  the containment on THIS machine: the probe, its
+                             deliberately broken variants, fast refusal, cleanup;
+* ``audit01_scan_tests``     the protected scan end to end on real projects
+                             (unbaked caches, nested and absolute libraries,
+                             absolute caches, every cache kind, check-by-check
+                             equivalence incl. #30/#35/#36, CLI, batch, manifest);
+* ``audit01_snapshot_tests`` requirement 3: the in-session copy across cache
+                             kinds, and PHYS-04a / the test render contained.
+
+Every group returns the same number of rows on every OS and version (a row that
+doesn't apply passes with "n/a"), so the inventory count is fixed.
+"""
+import glob
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+import bpy
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+CHILD = os.path.join(HERE, "audit01_child.py")
+IS_WIN = os.name == "nt"
+IS_LINUX = sys.platform.startswith("linux")
+
+
+def _rows(prefix):
+    out = []
+
+    def add(label, ok, got, want):
+        out.append(("AUDIT-01 %s %s" % (prefix, label), bool(ok), got, want))
+    return out, add
+
+
+def walk(root):
+    snap = {}
+    for dp, _dns, fns in os.walk(root):
+        for f in fns:
+            p = os.path.join(dp, f)
+            st = os.lstat(p)
+            with open(p, "rb") as fh:
+                h = hashlib.sha256(fh.read()).hexdigest()[:16]
+            snap[os.path.relpath(p, root).replace(os.sep, "/")] = (
+                st.st_size, st.st_mtime_ns, h)
+    return snap
+
+
+def changes(a, b):
+    return sorted(k for k in set(a) | set(b) if a.get(k) != b.get(k))
+
+
+def build(mode, d):
+    """Build a fixture project in a child Blender; returns its summary."""
+    os.makedirs(d, exist_ok=True)
+    out = os.path.join(os.path.dirname(d), os.path.basename(d) + "_%s.json" % mode)
+    p = subprocess.run([bpy.app.binary_path, "-b", "--factory-startup", "-P", CHILD,
+                        "--", mode, d, out], capture_output=True, timeout=900)
+    try:
+        with open(out, encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return {"ok": False, "error": (p.stderr or p.stdout or b"").decode(
+            "utf-8", "replace")[-600:]}
+
+
+def plain_open(blend, frames=0):
+    """The UNPROTECTED control: a plain Blender opens ``blend`` (a throwaway copy)."""
+    expr = ("import bpy\nsc = bpy.context.scene\n"
+            "for f in range(sc.frame_current, sc.frame_current + %d):\n"
+            "    sc.frame_set(f)\n" % frames)
+    subprocess.run([bpy.app.binary_path, "-b", "--factory-startup", "-Y", blend,
+                    "--python-expr", expr], capture_output=True, timeout=600)
+
+
+def leftovers():
+    """Throwaway folders THIS process made that still exist."""
+    from failsafe import protect
+    return sorted(n for n in os.listdir(protect.work_base())
+                  if n.startswith(protect.WORK_PREFIX) and
+                  _owner(os.path.join(protect.work_base(), n)) == os.getpid())
+
+
+def _owner(p):
+    try:
+        with open(os.path.join(p, ".failsafe_owner"), encoding="ascii") as fh:
+            pid = int(fh.read().split()[0])
+        return pid if pid == os.getpid() else -1
+    except (OSError, ValueError, IndexError):
+        return -1
+
+
+# ======================================================================== unit
+def audit01_unit_tests():
+    from failsafe import protect, location, cli, batch, protected_scan as ps
+    out, add = _rows("unit")
+    tmp = tempfile.mkdtemp(prefix="fs_a01u_")
+    try:
+        # versions and platform
+        try:
+            protect.check_version((3, 6))
+            v_old = "accepted"
+        except protect.Refused as exc:
+            v_old = exc.reason
+        add("an unmeasured Blender version refuses", "3.6" in v_old, v_old,
+            "refused, naming 3.6")
+        try:
+            protect.check_version(tuple(bpy.app.version[:2]))
+            v_now = "accepted"
+        except protect.Refused as exc:
+            v_now = exc.reason
+        add("this (measured) Blender version is accepted", v_now == "accepted", v_now,
+            "accepted")
+        try:
+            mech = protect.mechanism()
+        except protect.Refused as exc:
+            mech = "refused: " + exc.reason
+        want = {"linux": "landlock", "darwin": "sandbox", "win32": "appcontainer"}
+        add("this CI machine has the measured containment",
+            want[protect.platform_key()] in str(mech).lower(), mech,
+            want[protect.platform_key()])
+        # relative paths
+        h = os.path.join(tmp, "proj", "shot.blend")
+        add("rel_resolve: '//' paths resolve next to their holder; absolute -> None",
+            protect.rel_resolve(h, "//../lib/x.blend") == os.path.normpath(
+                os.path.join(tmp, "lib", "x.blend"))
+            and protect.rel_resolve(h, os.path.join(tmp, "x.blend")) is None
+            and protect.rel_resolve(h, "") is None,
+            protect.rel_resolve(h, "//../lib/x.blend"), "resolved / None")
+        # copy_checked
+        src = os.path.join(tmp, "src.bin")
+        with open(src, "wb") as fh:
+            fh.write(os.urandom(3 << 20))
+        sig, sha = protect.copy_checked(src, os.path.join(tmp, "c", "dst.bin"))
+        with open(os.path.join(tmp, "c", "dst.bin"), "rb") as fh:
+            same = hashlib.sha256(fh.read()).hexdigest() == sha
+        with open(src, "rb") as fh:
+            same = same and hashlib.sha256(fh.read()).hexdigest() == sha
+        add("copy_checked copies byte-identically and reports the SHA-256", same,
+            same, True)
+        real_read = os.read
+        n = [0]
+
+        def racing_read(fd, k):
+            n[0] += 1
+            if n[0] == 2:
+                with open(src, "ab") as fh:
+                    fh.write(b"changed while copied")
+            return real_read(fd, k)
+        os.read = racing_read
+        try:
+            protect.copy_checked(src, os.path.join(tmp, "c", "race.bin"), retries=0)
+            race = "copied"
+        except protect.Refused as exc:
+            race = exc.reason
+        finally:
+            os.read = real_read
+        add("a file that changes while it is copied is refused", "changed" in race,
+            race, "refused: changed")
+        # mirror_tree: links dereferenced, dangling and cycles refused
+        t = os.path.join(tmp, "tree")
+        os.makedirs(os.path.join(t, "real"))
+        with open(os.path.join(t, "real", "f"), "w") as fh:
+            fh.write("x")
+        can_link = True
+        try:
+            os.symlink(os.path.join(t, "real"), os.path.join(t, "lnk"),
+                       target_is_directory=True)
+        except (OSError, NotImplementedError):
+            can_link = False
+        if can_link:
+            sigs = protect.mirror_tree(t, os.path.join(tmp, "m1"))
+            ok = os.path.isfile(os.path.join(tmp, "m1", "lnk", "f")) and \
+                not os.path.islink(os.path.join(tmp, "m1", "lnk")) and \
+                os.path.join("lnk", "f") in sigs
+            add("mirror_tree copies a linked folder as real files", ok,
+                sorted(sigs), "lnk/f a real file")
+            os.symlink(os.path.join(t, "nowhere"), os.path.join(t, "dangling"))
+            try:
+                protect.mirror_tree(t, os.path.join(tmp, "m2"))
+                r = "copied"
+            except protect.Refused as exc:
+                r = exc.reason
+            add("a dangling link refuses", "dangling" in r, r, "refused: dangling")
+            os.remove(os.path.join(t, "dangling"))
+            os.symlink(t, os.path.join(t, "real", "loop"), target_is_directory=True)
+            try:
+                protect.mirror_tree(t, os.path.join(tmp, "m3"))
+                r = "copied"
+            except protect.Refused as exc:
+                r = exc.reason
+            add("a link cycle refuses", "cycle" in r, r, "refused: cycle")
+        else:
+            for lbl in ("mirror_tree copies a linked folder as real files",
+                        "a dangling link refuses", "a link cycle refuses"):
+                add(lbl + " (n/a: this account can't make links)", True, "n/a", "n/a")
+        # rmtree_force: read-only files and folders
+        rt = os.path.join(tmp, "ro")
+        os.makedirs(os.path.join(rt, "sub"))
+        f = os.path.join(rt, "sub", "ro.txt")
+        with open(f, "w") as fh:
+            fh.write("x")
+        os.chmod(f, 0o444)
+        if not IS_WIN:
+            os.chmod(os.path.join(rt, "sub"), 0o555)
+        else:
+            subprocess.run(["attrib", "+R", f], capture_output=True)
+        add("rmtree_force removes read-only files and folders completely",
+            protect.rmtree_force(rt) and not os.path.lexists(rt),
+            os.path.lexists(rt), False)
+        # overlap
+        proj = os.path.join(tmp, "p")
+        os.makedirs(os.path.join(proj, "inner"))
+        r1 = r2 = "accepted"
+        try:
+            protect.overlap_check([os.path.join(proj, "inner", "x.blend")], [proj])
+        except protect.Refused as exc:
+            r1 = exc.reason
+        try:
+            protect.overlap_check([proj], [os.path.join(proj, "inner")])
+        except protect.Refused as exc:
+            r2 = exc.reason
+        add("a project inside (or containing) a writable folder refuses",
+            r1 != "accepted" and r2 != "accepted", (r1, r2), "both refused")
+        # file systems
+        k = protect.fs_kind(tmp)
+        add("the CI temp folder's file system is a measured one",
+            k in protect.SUPPORTED_FS[protect.platform_key()], k, "supported")
+        saved = protect.SUPPORTED_FS
+        protect.SUPPORTED_FS = {key: frozenset() for key in saved}
+        try:
+            protect.check_fs(tmp)
+            r = "accepted"
+        except protect.Refused as exc:
+            r = exc.reason
+        finally:
+            protect.SUPPORTED_FS = saved
+        add("a file system that isn't on the measured list refuses",
+            "file system" in r, r, "refused")
+        if IS_WIN:
+            unc = protect.fs_kind(r"\\localhost\C$\Windows")
+            add("a network (UNC) path is classed as network (refused)",
+                unc.startswith("network"), unc, "network")
+        else:
+            add("a network (UNC) path is classed as network (n/a on this OS)", True,
+                "n/a", "n/a")
+        # probe decision
+        okr = {p: {o: "denied: x" for o in ("create", "write")} for p in
+               ("outside", "grand_outside")}
+        okr.update({p: {o: "allowed" for o in protect.CORE_INSIDE} for p in
+                    ("inside", "grand_inside")})
+        okr["nested_contained"] = True
+        leak = json.loads(json.dumps(okr))
+        leak["grand_outside"]["write"] = "allowed"
+        nest = json.loads(json.dumps(okr))
+        nest["nested_contained"] = False
+        add("probe_decide: protected only when every outside write is refused, the "
+            "inside works and the grandchild sees itself contained",
+            protect.probe_decide(okr, False) == "protected"
+            and protect.probe_decide(leak, False).startswith("refuse")
+            and protect.probe_decide(okr, True).startswith("refuse")
+            and protect.probe_decide(nest, False).startswith("refuse")
+            and protect.probe_decide(None, False).startswith("refuse"),
+            [protect.probe_decide(x, c)[:20] for x, c in
+             ((okr, False), (leak, False), (okr, True), (nest, False))],
+            "protected, refuse x3")
+        # already_contained never trusts the variable alone
+        old = os.environ.get(protect.ENV_CONTAINED)
+        os.environ[protect.ENV_CONTAINED] = tmp
+        a1 = protect.already_contained()
+        os.environ[protect.ENV_CONTAINED] = os.path.join(tmp, "no_such_dir")
+        a2 = protect.already_contained()
+        if old is None:
+            os.environ.pop(protect.ENV_CONTAINED, None)
+        else:
+            os.environ[protect.ENV_CONTAINED] = old
+        add("already_contained is False when the canary is writable or missing "
+            "(the variable alone proves nothing)", a1 is False and a2 is False,
+            (a1, a2), (False, False))
+        # path table
+        add("an unclassified file-path setting refuses (the table is closed)",
+            ps.unclassified(["Image.filepath", "NewThing.path"]) == ["NewThing.path"],
+            ps.unclassified(["Image.filepath", "NewThing.path"]), ["NewThing.path"])
+        # location mapping
+        mroot = os.path.join(tmp, "w", "m", "d", "d")
+        oroot = os.path.join(tmp, "orig", "proj")
+        location.set_map(mroot, oroot, os.path.join(mroot, "shot.blend"),
+                         os.path.join(oroot, "shot.blend"),
+                         ["shot.blend", "blendcache_shot"],
+                         {"node_types": [], "cycles": None},
+                         mirror_base=os.path.join(tmp, "w", "m"))
+        try:
+            rows = [
+                location.to_original(os.path.join(mroot, "tex", "a.png")) ==
+                os.path.join(oroot, "tex", "a.png"),
+                location.resolve(os.path.join(mroot, "tex", "a.png")) ==
+                os.path.join(oroot, "tex", "a.png"),
+                location.resolve(os.path.join(mroot, "blendcache_shot", "x.bphys")) ==
+                os.path.join(mroot, "blendcache_shot", "x.bphys"),
+                location.resolve(os.path.join(tmp, "w", "m", "d", "shared", "t.png")) ==
+                os.path.join(tmp, "orig", "shared", "t.png"),
+                location.resolve(os.path.join(tmp, "elsewhere", "t.png")) ==
+                os.path.join(tmp, "elsewhere", "t.png"),
+                location.blend_filepath() == os.path.join(oroot, "shot.blend"),
+            ]
+            disp = location.display(json.dumps({"p": os.path.join(mroot, "x")}))
+            rows.append(json.loads(disp)["p"] == os.path.join(oroot, "x"))
+        finally:
+            location.clear()
+        add("location: unmirrored paths read at the original, mirrored ones in the "
+            "mirror, climbing paths mapped, outside paths untouched, display shows "
+            "originals (also inside JSON)", all(rows), rows, "all True")
+        add("location is off outside a protected scan",
+            location.blend_filepath() == bpy.data.filepath and not location.mapped(),
+            location.mapped(), False)
+        a = location.answer({"q": "w_ok", "path": tmp})
+        b = location.answer({"q": "free", "path": tmp})
+        c = location.answer({"q": "nope", "path": tmp})
+        add("the oracle answers writability and free space, and nothing else",
+            a.get("w_ok") is True and isinstance(b.get("free"), int) and "error" in c,
+            (a, sorted(b), c), "w_ok, free, error")
+        # CLI and batch wiring
+        try:
+            cli._parse_args(["--file", "a.blend", "--batch", "x"])
+            r = "accepted"
+        except ValueError as exc:
+            r = str(exc)
+        add("--file and --batch together is a usage error", "--file" in r, r, "error")
+        wa = cli.worker_args(cli._parse_args(["--file", "a.blend", "--json", "--strict",
+                                              "--manifest", "m.json", "--frames",
+                                              "2-4"]))
+        add("the contained scan gets the user's options, its manifest written into "
+            "its own folder", wa == ["--json", "--strict", "--manifest",
+                                     "@OUT@/manifest.json", "--frames", "2-4"],
+            wa, "json strict manifest@OUT frames")
+
+        class O:
+            def __init__(self, status, **kw):
+                self.status, self.exit, self.out, self.reason = status, None, "", ""
+                self.files, self.extra = [], {}
+                self.__dict__.update(kw)
+        r_ref = batch.scan_file_protected("x.blend", {}, scan=lambda f, a, timeout:
+                                          O("refused", reason="why"))
+        r_err = batch.scan_file_protected("x.blend", {}, scan=lambda f, a, timeout:
+                                          O("error", reason="crashed"))
+        r_ok = batch.scan_file_protected("x.blend", {"strict": True},
+                                         scan=lambda f, a, timeout: O(
+                                             "scanned", exit=1, out=json.dumps(
+                                                 {"overall": "FAIL", "summary": {},
+                                                  "checks": [{"status": "FAIL"}]})))
+        r_bad = batch.scan_file_protected("x.blend", {}, scan=lambda f, a, timeout:
+                                          O("scanned", exit=0, out="\u00e9 not json"))
+        add("batch: refused -> exit 2 'not scanned'; error -> 3; scanned -> its exit; "
+            "a garbled result -> 3, never clean",
+            r_ref["exit"] == 2 and r_ref.get("refused") and "not scanned" in
+            r_ref["error"] and r_err["exit"] == 3 and r_ok["exit"] == 1 and
+            r_ok.get("protected") and r_bad["exit"] == 3,
+            [r_ref["exit"], r_err["exit"], r_ok["exit"], r_bad["exit"]], [2, 3, 1, 3])
+        res = batch.scan_file_isolated("x.blend", "blender")
+        add("the old unprotected per-file runner has no default (never opens a "
+            "project)", res["exit"] == 3 and "AUDIT-01" in res["error"], res, "exit 3")
+        add("protected-scan result markers: non-ASCII or malformed payloads rejected",
+            ps._extract(ps._START + json.dumps({"exit": 0, "out": "x"}) + ps._END)
+            is not None and ps._extract(ps._START + '{"exit": 0, "out": "\u00e9"}' +
+                                        ps._END) is None
+            and ps._extract(ps._START + '{"exit": "0", "out": ""}' + ps._END) is None
+            and ps._extract("no markers") is None, "checked", "accept 1, reject 3")
+    finally:
+        location.clear()
+        shutil.rmtree(tmp, ignore_errors=True)
+    return out
+
+
+# ===================================================================== runtime
+def audit01_runtime_tests():
+    from failsafe import protect
+    out, add = _rows("runtime")
+    binary = bpy.app.binary_path
+    v = protect.verify(binary, force=True)
+    add("the runtime probe proves the containment on this machine",
+        v.get("decision") == "protected", (v.get("decision"), v.get("log", "")[-200:]),
+        "protected")
+    add("the probe is quick (under 10 s)", (v.get("seconds") or 99) < 10,
+        v.get("seconds"), "< 10 s")
+    res = v.get("result") or {}
+    leaks = sorted(k for part in ("outside", "grand_outside")
+                   for k, x in (res.get(part) or {}).items() if x == "allowed")
+    add("every kind of write outside was refused, directly and from a grandchild",
+        not leaks and bool(res.get("outside")) and bool(res.get("grand_outside")),
+        leaks, [])
+    h = protect.verify(binary, force=True, hole=True)
+    add("deliberate failure: a hole in the containment is caught (refuse)",
+        str(h.get("decision", "")).startswith("refuse") and "writes outside" in
+        h.get("decision", ""), h.get("decision"), "refuse: writes outside")
+    if IS_LINUX:
+        w = protect.verify(binary, spec={"abi": 2}, force=True)
+        add("deliberate failure: Landlock ABI 2 (truncate not covered) refuses",
+            str(w.get("decision", "")).startswith("refuse"), w.get("decision"),
+            "refuse")
+        w = protect.verify(binary, spec={"seccomp": False}, force=True)
+        add("deliberate failure: no seccomp filter (chmod/utime let through) refuses",
+            str(w.get("decision", "")).startswith("refuse"), w.get("decision"),
+            "refuse")
+    elif IS_WIN:
+        add("deliberate failure: platform variant 1 (n/a on Windows; the hole above "
+            "and the fast refusal below cover it)", True, "n/a", "n/a")
+        add("deliberate failure: platform variant 2 (n/a on Windows)", True, "n/a",
+            "n/a")
+    else:
+        w = protect.verify(binary, spec={"sandbox_exec": "/no/such/sandbox-exec"},
+                           force=True)
+        add("deliberate failure: sandbox-exec missing refuses",
+            str(w.get("decision", "")).startswith("refuse"), w.get("decision"),
+            "refuse")
+        add("deliberate failure (second variant n/a on macOS)", True, "n/a", "n/a")
+    # fast refusal: a program that can't start inside the containment
+    fw = protect.new_workdir("fast")
+    t0 = time.time()
+    try:
+        r = protect.run([os.path.join(tempfile.gettempdir(), "no_such_program.exe")],
+                        [fw], 20)
+        fast = ("ran", r.rc, r.timed_out)
+    except protect.Refused as exc:
+        fast = ("refused", exc.reason)
+    secs = round(time.time() - t0, 2)
+    protect.rmtree_force(fw)
+    add("a contained program that can't start fails fast (no hang, no dialog)",
+        secs < 10 and (fast[0] == "refused" or (fast[1] not in (0, None)
+                                                 and not fast[2])),
+        (fast, secs), "< 10 s, not a success")
+    # cleanup of read-only files a contained child leaves
+    wd = protect.new_workdir("rocleanup")
+    # (Linux's filter refuses chmod even inside; then the files stay writable.)
+    code = ("import os, stat, sys\nd = sys.argv[1]\nos.makedirs(os.path.join(d, 's'))\n"
+            "f = os.path.join(d, 's', 'ro.bin')\nopen(f, 'wb').write(b'x')\n"
+            "for p, m in ((f, stat.S_IREAD), (os.path.join(d, 's'), stat.S_IREAD | "
+            "stat.S_IEXEC)):\n"
+            "    try:\n        os.chmod(p, m)\n    except OSError:\n        pass\n")
+    py = protect.python_for(binary)
+    r = protect.run([py, "-I", "-c", code, wd], [wd], 60)
+    made = os.path.isfile(os.path.join(wd, "s", "ro.bin"))
+    gone = protect.rmtree_force(wd) and not os.path.lexists(wd)
+    add("read-only files a contained child leaves are removed completely",
+        made and gone, (r.rc, made, gone), (True, True))
+    # stale throwaway folders of a dead Failsafe are swept
+    stale = os.path.join(protect.work_base(), protect.WORK_PREFIX + "stale_test")
+    os.makedirs(os.path.join(stale, "x"), exist_ok=True)
+    with open(os.path.join(stale, protect.OWNER_FILE), "w") as fh:
+        fh.write("999999 1\n")
+    with open(os.path.join(stale, "x", "ro"), "w") as fh:
+        fh.write("x")
+    os.chmod(os.path.join(stale, "x", "ro"), 0o444)
+    swept = protect.sweep_stale(min_age=0)
+    add("a dead Failsafe's throwaway folder is swept (read-only files too)",
+        os.path.basename(stale) in swept and not os.path.lexists(stale), swept[:3],
+        "swept")
+    return out
+
+
+# ======================================================================== scan
+def _scan(path, args=("--json",), **kw):
+    from failsafe import protected_scan as ps
+    return ps.scan(path, list(args), **kw)
+
+
+def _statuses(report_text):
+    try:
+        d = json.loads(report_text)
+    except ValueError:
+        return None
+    got = {}
+    for c in d.get("checks") or []:
+        got.setdefault(str(c.get("id")), set()).add(c.get("status"))
+    return {k: sorted(v) for k, v in got.items()}
+
+
+def audit01_scan_tests():
+    from failsafe import protect, protected_scan as ps, cli
+    out, add = _rows("scan")
+    tmp = tempfile.mkdtemp(prefix="fs_a01s_")
+    try:
+        # ---- unbaked caches + every cache kind ----------------------------
+        simd = os.path.join(tmp, "sim")
+        b = build("sim", simd)
+        blend = os.path.join(simd, "sim.blend")
+        kinds = {k: b.get(k) for k in ("fluid", "dynpaint", "gn_bake", "ocean",
+                                       "alembic")}
+        add("setup: a project with unbaked disk caches past the current frame",
+            b.get("ok") and any(k.startswith("blendcache_sim/") for k in b.get(
+                "files", {})), (b.get("error"), sorted(b.get("files", {}))[:4]),
+            "built")
+        add("setup: every cache kind this Blender makes is in the project",
+            all(v is True or (isinstance(v, str) and not v.startswith("failed"))
+                for v in kinds.values()), kinds, "all built")
+        ctl = os.path.join(tmp, "sim_control")
+        shutil.copytree(simd, ctl)
+        c0 = walk(ctl)
+        plain_open(os.path.join(ctl, "sim.blend"), frames=3)
+        ctl_changed = changes(c0, walk(ctl))
+        add("control: a plain Blender opening a copy changes its caches (the fixture "
+            "can catch damage)", any(k.startswith("blendcache_sim/") for k in
+                                     ctl_changed), ctl_changed[:5], "blendcache changes")
+        s0 = walk(simd)
+        o = _scan(blend)
+        s1 = walk(simd)
+        add("the protected scan scans the project", o.status == "scanned" and
+            o.exit in (0, 1, 2), (o.status, o.exit, o.reason), "scanned")
+        add("…and leaves EVERY project file byte-identical (size, mtime, SHA-256)",
+            changes(s0, s1) == [], changes(s0, s1)[:6], [])
+        add("…and the report shows original paths only, never the throwaway copy",
+            protect.WORK_PREFIX not in o.out and blend.replace("\\", "\\\\") in
+            o.out, protect.WORK_PREFIX in o.out, "original paths")
+        add("…and every cache kind was copied for the scan",
+            (o.extra.get("caches") or 0) >= 2, o.extra, ">= 2 cache folders")
+        # equivalence on the cache project: an in-session scan of a COPY that a
+        # Blender opened (what opening does) vs the protected scan of the original
+        eqc = os.path.join(tmp, "sim_eq")
+        shutil.copytree(simd, eqc)
+        bpy.ops.wm.open_mainfile(filepath=os.path.join(eqc, "sim.blend"),
+                                 load_ui=False, use_scripts=False)
+        _c, ref = cli.run(["--json"])
+        a, bb = _statuses(ref), _statuses(o.out)
+        diff = sorted(k for k in set(a or {}) | set(bb or {}) if (a or {}).get(k)
+                      != (bb or {}).get(k))
+        add("check-by-check equivalence with an ordinary scan (cache project)",
+            a is not None and bb is not None and not diff,
+            [(k, (a or {}).get(k), (bb or {}).get(k)) for k in diff][:6], [])
+        bpy.ops.wm.read_homefile(use_empty=True)
+        # ---- equivalence incl. #30/#35/#36 --------------------------------
+        eqd = os.path.join(tmp, "eq")
+        b = build("equiv", eqd)
+        e0 = walk(eqd)
+        o = _scan(os.path.join(eqd, "eq.blend"))
+        bpy.ops.wm.open_mainfile(filepath=os.path.join(eqd, "eq.blend"), load_ui=False,
+                                 use_scripts=False)
+        _c, ref = cli.run(["--json"])
+        bpy.ops.wm.read_homefile(use_empty=True)
+        a, bb = _statuses(ref), _statuses(o.out)
+        diff = sorted(k for k in set(a or {}) | set(bb or {}) if (a or {}).get(k)
+                      != (bb or {}).get(k))
+        add("check-by-check equivalence with an ordinary scan, incl. output folder "
+            "(#30), File Output (#35), disk space (#36), textures",
+            o.status == "scanned" and a is not None and not diff,
+            (o.status, o.reason, [(k, (a or {}).get(k), (bb or {}).get(k))
+                                  for k in diff][:6]), [])
+        want30 = ["PASS"] if IS_WIN else ["FAIL"]
+        add("#30 sees the ORIGINAL read-only output folder (asked outside the "
+            "containment)%s" % (" (n/a: Windows has no read-only folders)" if IS_WIN
+                                else ""), (bb or {}).get("30") == want30,
+            (bb or {}).get("30"), want30)
+        add("#36 measures the ORIGINAL drive's free space",
+            (bb or {}).get("36") == (a or {}).get("36") and (bb or {}).get("36")
+            not in (None, ["UNKNOWN"]), (bb or {}).get("36"), (a or {}).get("36"))
+        add("the equivalence project is unchanged", changes(e0, walk(eqd)) == [],
+            changes(e0, walk(eqd)), [])
+        # ---- nested and absolute libraries --------------------------------
+        nd = os.path.join(tmp, "nested")
+        b = build("nested", nd)
+        n0 = walk(nd)
+        o = _scan(os.path.join(nd, "top.blend"))
+        add("a two-level relative library chain is scanned",
+            o.status == "scanned" and o.extra.get("files") == 3,
+            (o.status, o.reason, o.extra), "scanned, 3 files")
+        o2 = _scan(os.path.join(nd, "top_abs.blend"))
+        add("a library linked by an ABSOLUTE path is NOT scanned (refused, nothing "
+            "opened)", o2.status == "refused" and "absolute path" in o2.reason,
+            (o2.status, o2.reason), "refused: absolute")
+        add("the library caches are unchanged after both",
+            changes(n0, walk(nd)) == [], changes(n0, walk(nd))[:5], [])
+        os.rename(os.path.join(nd, "libs", "deep", "lib2.blend"),
+                  os.path.join(nd, "libs", "deep", "lib2.moved"))
+        o3 = _scan(os.path.join(nd, "top.blend"))
+        add("a missing library refuses", o3.status == "refused" and "missing"
+            in o3.reason, (o3.status, o3.reason), "refused: missing")
+        os.rename(os.path.join(nd, "libs", "deep", "lib2.moved"),
+                  os.path.join(nd, "libs", "deep", "lib2.blend"))
+        saved = protect.MAX_CLOSURE_FILES
+        protect.MAX_CLOSURE_FILES = 2
+        try:
+            o4 = _scan(os.path.join(nd, "top.blend"))
+        finally:
+            protect.MAX_CLOSURE_FILES = saved
+        add("a library chain past the limit refuses", o4.status == "refused" and
+            "more than" in o4.reason, (o4.status, o4.reason), "refused: limit")
+        # ---- absolute caches ------------------------------------------------
+        ad = os.path.join(tmp, "abscache")
+        b = build("abscache", ad)
+        a0 = walk(ad)
+        o5 = _scan(os.path.join(ad, "abs_point.blend"))
+        o6 = _scan(os.path.join(ad, "abs_fluid.blend"))
+        add("an External point cache at an absolute path refuses",
+            o5.status == "refused" and "absolute" in o5.reason, (o5.status, o5.reason),
+            "refused")
+        add("a fluid cache at an absolute path refuses",
+            o6.status == "refused" and "absolute" in o6.reason, (o6.status, o6.reason,
+                                                                 b.get("fluid_dir")),
+            "refused")
+        add("nothing in the absolute-cache project changed", changes(a0, walk(ad)) == [],
+            changes(a0, walk(ad)), [])
+        # ---- unsupported file system / changed project ----------------------
+        saved = protect.SUPPORTED_FS
+        protect.SUPPORTED_FS = {k: frozenset() for k in saved}
+        try:
+            o7 = _scan(os.path.join(eqd, "eq.blend"))
+        finally:
+            protect.SUPPORTED_FS = saved
+        add("a project on an unmeasured file system is NOT scanned",
+            o7.status == "refused" and "file system" in o7.reason, (o7.status,
+                                                                   o7.reason),
+            "refused")
+        proj = ps.build(os.path.join(nd, "top.blend"), bpy.app.binary_path,
+                        bpy.app.version)
+        try:
+            with open(os.path.join(nd, "libs", "lib1.blend"), "ab") as fh:
+                fh.write(b"\0")
+            ch = proj.changed()
+        finally:
+            proj.cleanup()
+        add("a project file changed during the scan is detected (result: not "
+            "scanned)", ch is not None and "lib1.blend" in ch, ch, "lib1.blend changed")
+        # ---- CLI, manifest, batch -----------------------------------------
+        man = os.path.join(tmp, "m.json")
+        code, txt = cli.run(["--file", os.path.join(eqd, "eq.blend"), "--manifest",
+                             man, "--json"])
+        try:
+            m = json.load(open(man, encoding="utf-8"))
+        except (OSError, ValueError):
+            m = {}
+        add("--file --manifest writes the manifest of the ORIGINAL project",
+            m.get("blend") == "eq.blend" and any(f.get("path") == "eq.blend" for f in
+                                                 m.get("files", []))
+            and protect.WORK_PREFIX not in json.dumps(m), (code, sorted(m)[:5]),
+            "eq.blend listed")
+        code, txt = cli.run(["--file", os.path.join(nd, "top_abs.blend"), "--json"])
+        try:
+            d = json.loads(txt)
+        except ValueError:
+            d = {}
+        add("--file on a refused project: exit 2, 'not scanned', the reason",
+            code == 2 and d.get("scanned") is False and "absolute" in d.get("error", ""),
+            (code, d.get("error")), "exit 2")
+        bd = os.path.join(tmp, "batch")
+        os.makedirs(bd)
+        shutil.copy(os.path.join(eqd, "eq.blend"), os.path.join(bd, "a_clean.blend"))
+        shutil.copytree(os.path.join(nd, "libs"), os.path.join(bd, "libs"))
+        shutil.copy(os.path.join(nd, "top_abs.blend"), os.path.join(bd, "b_abs.blend"))
+        code, txt = cli.run(["--batch", bd, "--json"])
+        try:
+            d = json.loads(txt)
+        except ValueError:
+            d = {}
+        fl = {os.path.basename(f["file"]): f for f in d.get("files", [])}
+        add("batch: a refused file is NOT scanned (exit 2) and the others are",
+            fl.get("b_abs.blend", {}).get("refused") is True and
+            fl.get("b_abs.blend", {}).get("exit") == 2 and
+            fl.get("a_clean.blend", {}).get("protected") is True,
+            {k: (v.get("exit"), v.get("error")) for k, v in fl.items()},
+            "b_abs refused, a_clean protected")
+        add("no throwaway folder is left behind", leftovers() == [], leftovers(), [])
+    finally:
+        try:
+            bpy.ops.wm.read_homefile(use_empty=True)
+        except Exception:
+            pass
+        shutil.rmtree(tmp, ignore_errors=True)
+    return out
+
+
+# ==================================================================== snapshot
+def audit01_snapshot_tests():
+    from failsafe import scene_eval as se, protect
+    out, add = _rows("snapshot")
+    tmp = tempfile.mkdtemp(prefix="fs_a01n_")
+    safe = tuple(bpy.app.version[:2]) in se.SAVE_COPY_SAFE
+    try:
+        sd = os.path.join(tmp, "snap")
+        b = build("snap", sd)
+        add("setup: every cache kind built and listed for the before/after check",
+            b.get("ok") and len(b.get("dirs") or []) >= 2,
+            (b.get("error"), b.get("dirs")), ">= 2 cache folders")
+        ch = b.get("changed") or []
+        if safe:
+            add("R3: on this Blender the session copy changes NO project cache file, "
+                "for every cache kind", b.get("ok") and ch == [], ch[:6], [])
+            add("R3: …so the guard lets it run", b.get("would_touch") == [],
+                b.get("would_touch"), [])
+        else:
+            unb = {"blendcache_sim", "cache_fluid"}
+            add("R3: on this Blender the copy only touches unbaked point/fluid caches "
+                "(never GN bakes, ocean, Alembic, baked files)",
+                b.get("ok") and all(c.split("/")[0] in unb for c in ch), ch[:6],
+                "only unbaked caches")
+            add("R3: …and the guard refuses before any copy is written",
+                bool(b.get("would_touch")), b.get("would_touch"), "non-empty")
+        # PHYS-04a contained: a linked library's cache is never written, even by
+        # an evaluation that would write it uncontained.
+        nd = os.path.join(tmp, "nested")
+        build("nested", nd)
+        n0 = walk(nd)
+        bpy.ops.wm.open_mainfile(filepath=os.path.join(nd, "top.blend"),
+                                 load_ui=False, use_scripts=False)
+        n1 = walk(nd)
+        sc = bpy.context.scene
+        other = bpy.data.scenes.new("Other")
+        for c in sc.collection.children:
+            other.collection.children.link(c)
+        objs = [o for o in bpy.data.objects if o.library is not None and
+                o.type == "MESH"]
+        r = se.evaluate({"Other": objs})
+        n2 = walk(nd)
+        if safe:
+            add("PHYS-04a: the isolated evaluation runs contained and answers",
+                r.error is None and bool(r.values.get("Other")),
+                (r.error, sorted(r.values.get("Other", {}))[:3]), "values")
+        else:
+            add("PHYS-04a: on this Blender the unbaked library cache stops the copy "
+                "(couldn't verify, nothing written)", "rewrite unbaked" in
+                str(r.error) and not r.values, r.error, "refused: caches")
+        add("PHYS-04a: the library caches are unchanged by it", changes(n1, n2) == [],
+            changes(n1, n2)[:5], [])
+        bpy.ops.wm.read_homefile(use_empty=True)
+        add("(the in-session open itself is the user's own; recorded only)", True,
+            len(changes(n0, n1)), "recorded")
+        # PHYS-04a refuses rather than run uncontained
+        saved = protect.SUPPORTED_BLENDER
+        protect.SUPPORTED_BLENDER = frozenset()
+        try:
+            fx = os.path.join(tmp, "fx.blend")
+            bpy.ops.mesh.primitive_cube_add()
+            bpy.ops.wm.save_as_mainfile(filepath=fx)
+            o2 = bpy.data.scenes.new("O2")
+            ob = bpy.context.active_object
+            o2.collection.objects.link(ob)
+            r = se.evaluate({"O2": [ob]})
+        finally:
+            protect.SUPPORTED_BLENDER = saved
+        add("PHYS-04a refuses (couldn't verify) when protection isn't available",
+            "couldn't be protected" in str(r.error) and not r.values,
+            r.error, "couldn't be protected")
+        # test render contained: a linked library with an unbaked cache
+        from failsafe import test_render as tr
+        bpy.ops.wm.open_mainfile(filepath=os.path.join(nd, "top.blend"),
+                                 load_ui=False, use_scripts=False)
+        t0 = walk(nd)
+        res = tr.run_test_render(frame=5, timeout=600)
+        t1 = walk(nd)
+        if safe:
+            add("the test render runs contained (passes, or names missing add-ons)",
+                res.get("status") in ("passed", "unverified"), (res.get("status"),
+                                                               res.get("message")),
+                "passed/unverified")
+        else:
+            add("the test render doesn't copy a session with unbaked caches on this "
+                "Blender", res.get("status") == "not run" and "rewrite" in
+                res.get("message", ""), res.get("message"), "not run: caches")
+        add("…and leaves the linked library's caches unchanged",
+            changes(t0, t1) == [], changes(t0, t1)[:5], [])
+        saved = protect.SUPPORTED_BLENDER
+        protect.SUPPORTED_BLENDER = frozenset()
+        try:
+            res = tr.run_test_render(frame=1, timeout=60)
+        finally:
+            protect.SUPPORTED_BLENDER = saved
+        add("the test render doesn't run when it can't be protected",
+            res.get("status") == "not run" and "protected" in res.get("message", ""),
+            res.get("message"), "not run")
+        add("no throwaway folder is left behind", leftovers() == [], leftovers(), [])
+    finally:
+        try:
+            bpy.ops.wm.read_homefile(use_empty=True)
+        except Exception:
+            pass
+        shutil.rmtree(tmp, ignore_errors=True)
+    return out
