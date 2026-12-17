@@ -740,10 +740,10 @@ def audit01_snapshot_tests():
         n2 = walk(nd)
         if safe:
             unk = (getattr(r, "unknown", None) or {}).get("Other") or {}
-            # Windows AppContainer can't read the user's folders, so a linked
-            # library outside the throwaway folder is unreadable there: each such
-            # object must then be "couldn't verify" NAMING the library (fail
-            # closed, never a value from a placeholder). Recorded as a known limit.
+            # On Windows + Blender 5.0 (CI) the contained evaluation couldn't read
+            # a linked library at its original location (4.2/4.5 could; cause not
+            # established): each such object must then be "couldn't verify"
+            # NAMING the library (fail closed, never a value). A known limit.
             win_lib_unread = (protect.IS_WIN and r.error is None and unk and
                               all("couldn't be read there" in str(v) for v in unk.values()))
             add("PHYS-04a: the isolated evaluation runs contained and answers (Windows: "
