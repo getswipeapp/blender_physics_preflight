@@ -177,15 +177,24 @@ def audit01_unit_tests():
             os.path.join(pj, "cache"), os.path.join(tmp, "pjw", "cache"))
         clean = proj.changed()
 
+        meta_diag = []
+
         def same_size_rewrite(f):
             st = os.stat(f)
             with open(f, "r+b") as fh:
+                fh.seek(st.st_size // 2)
                 fh.write(b"B")
-            os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns))
-            return protect._sig(st) == protect._sig(os.stat(f))
+            for _i in range(3):       # some file systems need the restore repeated
+                os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns))
+                if protect._sig(st) == protect._sig(os.stat(f)):
+                    return True
+            meta_diag.append((os.path.basename(f), protect._sig(st),
+                              protect._sig(os.stat(f))))
+            return False
         meta_blind = same_size_rewrite(bf)
         seen_blend = proj.changed()
         with open(bf, "r+b") as fh:          # put the .blend back, byte for byte
+            fh.seek(2048)
             fh.write(b"A")
         os.utime(bf, ns=(os.stat(bf).st_atime_ns, proj.sigs[bf][1]))
         meta_blind = same_size_rewrite(cf) and meta_blind
@@ -230,7 +239,7 @@ def audit01_unit_tests():
             "caught, in a closure .blend and in a cache file",
             clean is None and meta_blind and bool(seen_blend) and bool(seen_cache)
             and "a.blend" in seen_blend and "f.bphys" in seen_cache,
-            (clean, meta_blind, seen_blend, seen_cache),
+            (clean, meta_blind, meta_diag, seen_blend, seen_cache),
             "None before; metadata identical; both changes named")
         real_read = os.read
         n = [0]
