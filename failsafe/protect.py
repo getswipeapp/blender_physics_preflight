@@ -919,7 +919,11 @@ def python_for(blender_binary):
 def already_contained():
     """True when this process runs inside Failsafe's containment (then children
     inherit it). Never trusted from the environment alone: the canary named in
-    FAILSAFE_CONTAINED must be unwritable from here."""
+    FAILSAFE_CONTAINED must be unwritable from here. On Windows the answer is
+    the process's own token (an AppContainer token can't be faked by a child and
+    can't be dropped), since inside the AppContainer the canary isn't visible."""
+    if IS_WIN:
+        return bool(os.environ.get(ENV_CONTAINED)) and _win_token_is_appcontainer()
     canary = os.environ.get(ENV_CONTAINED)
     if not canary or not os.path.isdir(canary) or not _owner_writable(canary):
         # Only a folder this user may normally write to proves anything: a refused
@@ -936,6 +940,33 @@ def already_contained():
     except OSError:
         pass
     return False
+
+
+def _win_token_is_appcontainer():
+    """TokenIsAppContainer for this process; False when it can't be read."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        adv = ctypes.WinDLL("advapi32", use_last_error=True)
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.GetCurrentProcess.restype = wintypes.HANDLE
+        adv.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD,
+                                         ctypes.POINTER(wintypes.HANDLE)]
+        adv.GetTokenInformation.argtypes = [wintypes.HANDLE, ctypes.c_int,
+                                            ctypes.c_void_p, wintypes.DWORD,
+                                            ctypes.POINTER(wintypes.DWORD)]
+        tok = wintypes.HANDLE()
+        if not adv.OpenProcessToken(k32.GetCurrentProcess(), 0x0008, ctypes.byref(tok)):
+            return False
+        try:
+            val = wintypes.DWORD(0)
+            n = wintypes.DWORD(0)
+            ok = adv.GetTokenInformation(tok, 29, ctypes.byref(val), 4, ctypes.byref(n))
+            return bool(ok) and val.value == 1
+        finally:
+            k32.CloseHandle(tok)
+    except Exception:
+        return False
 
 
 def _owner_writable(d):
