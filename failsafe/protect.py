@@ -419,7 +419,20 @@ def tree_sigs(root):
     """{relpath: signature} of every file under ``root`` (links followed), for the
     after-scan comparison."""
     out = {}
+    seen = set()
     for dp, dns, fns in os.walk(root, followlinks=True):
+        try:
+            ident = _ident(os.stat(dp))
+        except OSError:
+            dns[:] = []
+            continue
+        if ident in seen or len(seen) > 100000:
+            # A link cycle (or an absurd tree): don't descend again; the entry
+            # itself marks the tree as different from any earlier listing.
+            out[os.path.relpath(dp, root) + os.sep + "<cycle>"] = None
+            dns[:] = []
+            continue
+        seen.add(ident)
         for f in fns:
             p = os.path.join(dp, f)
             try:
