@@ -186,6 +186,9 @@ results = []  # (name, ok, detail)
 # tests/capture_raw.py: honest log accepted / one invalid UTF-8 byte rejected (one); the
 # raw capture keeps the child's bytes exactly and passes its exit code through (one)
 # -> 138.
+# AUDIT-01 adds THREE: the installed --file protected scan reports (one) and leaves
+# the project byte-identical (one); a file opened on Blender's command line is not
+# scanned (one).
 EXPECTED_ACCEPT_CHECKS = 147
 
 # R22-1: the saved cloth fixture structurally guarantees these registered checks
