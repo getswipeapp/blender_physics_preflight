@@ -18,10 +18,20 @@ It is opt-in only: no scan, check or render handler ever starts it. Isolation:
     render doesn't run at all;
   * the child is crash-isolated and killed after ``timeout`` seconds.
 
+AUDIT-01: the child runs CONTAINED (failsafe/protect.py): the operating system
+lets it write only inside its throwaway folder, so nothing it opens, links or
+simulates can change the project, whatever the cache settings. Where that can't
+be set up, the test render doesn't run ("not run", with the reason). The session
+copy itself is checked: if writing it changed any of the project's cache files,
+nothing more is run.
+
 The file's own Python never runs (SEC-01): the child is started with -Y, whatever
 the user's auto-run preference. A frame that depends on a Python driver or a
 registered script may therefore differ from a real render; the result says when
-Blender blocked any. Add-ons the user has installed still load, as in any render.
+Blender blocked any. Add-ons the user has installed still load where the
+containment lets the child read them; when an enabled add-on doesn't load (on
+Windows the containment can't read the user's settings folder), the result is
+"unverified", naming the add-ons.
 """
 import json
 import os
@@ -108,6 +118,10 @@ try:
     bpy.ops.render.render(write_still=True)
     res["seconds"] = round(time.perf_counter() - t0, 3)
     res["stage"] = "rendered"
+    try:
+        res["addons"] = sorted(bpy.context.preferences.addons.keys())
+    except Exception:
+        res["addons"] = None
     res["scripts_blocked"] = bool(getattr(bpy.app, "autoexec_fail", False))
     written = []
     for root, _dirs, files in os.walk(out_dir):
@@ -158,15 +172,23 @@ def start_test_render(frame=None, timeout=900, binary=None, extra_args=(), keep=
     ``log`` the last lines Blender printed. The throwaway folder is removed unless
     ``keep`` (then ``folder`` names it)."""
     import bpy
+    from . import protect
     if binary is None:
         binary = bpy.app.binary_path
+
+    def not_run(msg):
+        return {"status": "not run", "written": [], "redirected": [], "message": msg}
+    try:
+        protect.require(binary, tuple(bpy.app.version[:2]))
+    except protect.Refused as exc:
+        return not_run("Not run: the test render couldn't be protected from changing "
+                       "your project (%s)." % exc.reason)
     risky = ["%s: %s" % (o.name, md.name) for o, md, pc in _point_caches(bpy.data.objects)
              if getattr(pc, "use_external", False) and not pc.is_baked]
     if risky:
-        return {"status": "not run", "written": [], "redirected": [],
-                "message": "Not run: unbaked external caches (%s) would be written at "
-                           "their own path, which the test render can't redirect "
-                           "safely. Bake them or turn off External." % ", ".join(risky)}
+        return not_run("Not run: unbaked external caches (%s) would be written at "
+                       "their own path, which the test render can't redirect "
+                       "safely. Bake them or turn off External." % ", ".join(risky))
     from . import scene_eval
     touched = scene_eval.snapshot_would_touch_project()
     if touched:
@@ -176,23 +198,37 @@ def start_test_render(frame=None, timeout=900, binary=None, extra_args=(), keep=
                            "turn off Disk Cache, then test again." % (
                                "%d.%d" % tuple(bpy.app.version[:2]),
                                ", ".join(touched[:5]))}
-    work = tempfile.mkdtemp(prefix="failsafe_testrender_")
+    try:
+        work = protect.new_workdir("testrender")
+    except Exception as exc:
+        return not_run("Not run: no throwaway folder could be made (%s)." % exc)
     out_dir = os.path.join(work, "out")
     os.makedirs(out_dir)
     src = bpy.data.filepath
     base = os.path.splitext(os.path.basename(src))[0] if src else "untitled"
     copy_path = os.path.join(work, base + ".blend")
     try:
+        protect.overlap_check([src] if src else [], [work])
+        dirs = scene_eval.session_cache_dirs()
+        before = scene_eval.cache_state(dirs)
         # The same copy PHYS-04a uses: Blender's own save in copy mode, with other
         # add-ons' save handlers held back. NOT bpy.data.libraries.write: on 5.2.3
         # it crashes Blender for a scene made with bpy.data.scenes.new, which would
         # take the user's session down (reproduced, project_write_audit_tests).
         scene_eval.write_snapshot(copy_path)
+        changed = scene_eval.state_changes(before, scene_eval.cache_state(dirs))
+    except protect.Refused as exc:
+        protect.rmtree_force(work)
+        return not_run("Not run: the test render couldn't be protected from changing "
+                       "your project (%s)." % exc.reason)
     except Exception as exc:
-        shutil.rmtree(work, ignore_errors=True)
-        return {"status": "not run", "written": [], "redirected": [],
-                "message": "Not run: the scene couldn't be copied for the test "
-                           "render (%s)." % exc}
+        protect.rmtree_force(work)
+        return not_run("Not run: the scene couldn't be copied for the test "
+                       "render (%s)." % exc)
+    if changed:
+        protect.rmtree_force(work)
+        return not_run("Not run: copying the scene changed files in your project's "
+                       "caches (%s), so nothing more was run." % ", ".join(changed[:3]))
     copied = 0
     if src:
         orig_cache = os.path.join(os.path.dirname(src), "blendcache_" + base)
@@ -211,6 +247,9 @@ def start_test_render(frame=None, timeout=900, binary=None, extra_args=(), keep=
         fh.write(_CHILD)
     result = os.path.join(work, "result.json")
     env = dict(os.environ)
+    tmpd = os.path.join(work, "tmp")
+    os.makedirs(tmpd, exist_ok=True)
+    env.update({"TMPDIR": tmpd, "TEMP": tmpd, "TMP": tmpd})
     env.update({"FS_TR_OUT": out_dir, "FS_TR_RESULT": result,
                 "FS_TR_FRAME": str(int(frame if frame is not None
                                        else bpy.context.scene.frame_current)),
@@ -221,7 +260,17 @@ def start_test_render(frame=None, timeout=900, binary=None, extra_args=(), keep=
     # for the regression's positive control.
     guard = [] if _allow_scripts else ["-Y"]
     cmd = [binary, "-b"] + list(extra_args) + guard + [copy_path, "-P", script]
-    return TestRenderJob(cmd, env, work, result, timeout, keep, copied)
+    try:
+        addons = sorted(bpy.context.preferences.addons.keys())
+    except Exception:
+        addons = None
+    try:
+        return TestRenderJob(cmd, env, work, result, timeout, keep, copied,
+                             addons=addons)
+    except protect.Refused as exc:
+        protect.rmtree_force(work)
+        return not_run("Not run: the test render couldn't be protected from changing "
+                       "your project (%s)." % exc.reason)
 
 
 class TestRenderJob:
@@ -229,14 +278,16 @@ class TestRenderJob:
     result dict; ``cancel()`` stops it. Output goes to a file, so a chatty child
     can never block on a full pipe."""
 
-    def __init__(self, cmd, env, work, result, timeout, keep, copied):
+    def __init__(self, cmd, env, work, result, timeout, keep, copied, addons=None):
+        from . import protect
         self.work, self.result, self.timeout = work, result, timeout
         self.keep, self.copied = keep, copied
+        self.addons = addons
         self.log_path = os.path.join(work, "child.log")
-        self._log = open(self.log_path, "wb")
         self.t0 = time.perf_counter()
-        self.proc = subprocess.Popen(cmd, stdout=self._log, stderr=subprocess.STDOUT,
-                                     env=env, cwd=work)
+        # AUDIT-01: contained; it may write only inside ``work``.
+        self.proc = protect.Process(cmd, [work], env=env, cwd=work,
+                                    log_path=self.log_path)
         self._done = None
 
     def elapsed(self):
@@ -267,7 +318,7 @@ class TestRenderJob:
         return self._done
 
     def _finish(self, stopped=None):
-        self._log.close()
+        self.proc.poll()
         rc = self.proc.returncode
         wall = round(self.elapsed(), 3)
         try:
@@ -296,6 +347,15 @@ class TestRenderJob:
         elif stopped == "cancelled":
             out["status"] = "cancelled"
             out["message"] = "The test render was cancelled."
+        elif res.get("stage") == "rendered" and res.get("ok") and \
+                self._missing_addons(res):
+            missing = self._missing_addons(res)
+            out["status"] = "unverified"
+            out["message"] = ("Frame %s rendered in %.1f s, but these enabled add-ons "
+                              "didn't load in the protected test render: %s. A frame "
+                              "that depends on them may differ." % (
+                                  res.get("frame"), res.get("seconds") or 0,
+                                  ", ".join(missing[:6])))
         elif res.get("stage") == "rendered" and res.get("ok"):
             out["status"] = "passed"
             out["scripts_blocked"] = bool(res.get("scripts_blocked"))
@@ -316,8 +376,19 @@ class TestRenderJob:
         if self.keep:
             out["folder"] = self.work
         else:
-            shutil.rmtree(self.work, ignore_errors=True)
+            from . import protect
+            protect.rmtree_force(self.work)
         return out
+
+    def _missing_addons(self, res):
+        """Enabled add-ons of the user's session that the child didn't have; a
+        child that couldn't list its own counts as missing all of them."""
+        if not self.addons:
+            return []
+        got = res.get("addons")
+        if not isinstance(got, list):
+            return list(self.addons)
+        return [a for a in self.addons if a not in got]
 
 
 def run_test_render(frame=None, timeout=900, binary=None, extra_args=(), keep=False,

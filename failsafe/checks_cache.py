@@ -15,6 +15,8 @@ import os
 
 import bpy
 
+from . import location
+
 from .engine import check, Status, GROUP_CACHE
 from . import cache_inspect as ci
 from . import baseline as bl
@@ -580,7 +582,7 @@ def c23_fps_timescale(ctx, mk):
                    "Failsafe (schema %s), so its frame rate can't be compared "
                    "safely." % data.get("schema"),
                    hint="Click Save Baseline again to write a fresh one.")]
-    foreign = bl.foreign_file_name(data, bpy.data.filepath)
+    foreign = bl.foreign_file_name(data, location.blend_filepath())
     if foreign:
         return [mk(Status.UNKNOWN,
                    "The saved baseline was taken for a different file ('%s'), so "
@@ -795,7 +797,7 @@ def c26_settings_baseline(ctx, mk):
                    "(schema %s), so it can't be compared safely."
                    % data.get("schema"),
                    hint="Click Save Baseline again to write a fresh one.")]
-    foreign = bl.foreign_file_name(data, bpy.data.filepath)
+    foreign = bl.foreign_file_name(data, location.blend_filepath())
     if foreign:
         return [mk(Status.UNKNOWN,
                    "This baseline was saved for a different file ('%s'), so its "

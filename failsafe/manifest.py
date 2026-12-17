@@ -140,12 +140,15 @@ def build(context=None, frame_start=None, frame_end=None):
     from . import cache_inspect as ci
     from . import checks_render as cr
     from . import engine
+    from . import location
 
     context = context or bpy.context
     scene = context.scene
     fs = scene.frame_start if frame_start is None else int(frame_start)
     fe = scene.frame_end if frame_end is None else int(frame_end)
-    blend = bpy.data.filepath
+    # AUDIT-01: in a protected scan, the ORIGINAL project (the files to upload);
+    # every path below is mapped back to it before it is keyed and hashed.
+    blend = location.blend_filepath()
     blend_dir = os.path.dirname(blend) if blend else ""
     times = render_times(fs, fe, scene.frame_step,
                          bool(getattr(scene.render, "use_motion_blur", False)))
@@ -155,6 +158,7 @@ def build(context=None, frame_start=None, frame_end=None):
     def add(kind, owner, abspath, frame=None):
         if abspath is None:
             return
+        abspath = location.to_original(abspath)
         key, outside = _key(abspath, blend_dir)
         if key in seen:
             return
@@ -205,7 +209,8 @@ def build(context=None, frame_start=None, frame_end=None):
                                 "reason": "relative path in an unsaved .blend"})
                 continue
             if seq_unknown:
-                unknown.append({"path": _key(p, blend_dir)[0], "kind": kind.lower(),
+                unknown.append({"path": _key(location.to_original(p), blend_dir)[0],
+                                "kind": kind.lower(),
                                 "owner": owner, "reason": "which sequence frames the "
                                 "render reads couldn't be determined"})
             add(kind.lower().replace(" ", "_"), owner, p)
@@ -226,7 +231,8 @@ def build(context=None, frame_start=None, frame_end=None):
                 add("cache", rec.identity, present[tok], f)
             elif tok in req:
                 missing.append({"path": "%s (frame %s)" % (
-                    _key(rec.cache_dir, blend_dir)[0], tok), "kind": "cache",
+                    _key(location.to_original(rec.cache_dir), blend_dir)[0], tok),
+                    "kind": "cache",
                     "owner": rec.identity, "frame": f})
     return {
         "format": FORMAT, "version": VERSION,

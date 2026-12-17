@@ -20,6 +20,7 @@ import os
 import bpy
 
 from .engine import (check, Status, GROUP_RENDER, ROLE_RENDER)
+from . import location
 
 
 def _role(ctx):
@@ -27,7 +28,7 @@ def _role(ctx):
 
 
 def _blend_saved():
-    return bool(bpy.data.filepath)
+    return bool(location.blend_filepath())
 
 
 def _abs(path, library=None):
@@ -38,8 +39,8 @@ def _abs(path, library=None):
     if path.startswith("//") and library is None and not _blend_saved():
         return None
     try:
-        p = bpy.path.abspath(path, library=library) if library is not None \
-            else bpy.path.abspath(path)
+        # AUDIT-01: in a protected scan, the path to read (location.py).
+        p = location.abspath(path, library=library)
     except Exception:
         return None
     if p.startswith("//"):
@@ -439,7 +440,7 @@ def c30_output_location(ctx, mk):
                    "isn't saved, so where frames go isn't known yet." % raw,
                    hint="Save the .blend, then scan again.")]
     try:
-        target = scene.render.frame_path(frame=scene.frame_start)
+        target = location.frame_path(scene, scene.frame_start)
     except Exception as exc:
         return [mk(Status.UNKNOWN, "Couldn't resolve the output path: %s" % exc,
                    hint="Check Output Properties > Output.")]
@@ -452,7 +453,13 @@ def c30_output_location(ctx, mk):
         return [mk(Status.FAIL, "The output path goes through a FILE, not a folder "
                    "(%s), so no frame can be saved." % anc,
                    hint="Choose a different output folder.")]
-    if not os.access(anc, os.W_OK):
+    try:
+        # AUDIT-01: the ORIGINAL folder, asked outside the protected scan.
+        can_write = location.writable(anc)
+    except OSError as exc:
+        return [mk(Status.UNKNOWN, "Couldn't check whether the output folder (%s) is "
+                   "writable: %s" % (anc, exc))]
+    if not can_write:
         return [mk(Status.FAIL, "The output folder is read-only (%s), so no frame can "
                    "be saved." % anc,
                    hint="Choose a folder you can write to.")]
@@ -492,9 +499,9 @@ def c31_existing_frames(ctx, mk):
     movie = bool(getattr(r, "is_movie_format", False))
     try:
         if movie:
-            paths = [r.frame_path(frame=fs)]
+            paths = [location.frame_path(scene, fs)]
         else:
-            paths = [r.frame_path(frame=f) for f in frames]
+            paths = [location.frame_path(scene, f) for f in frames]
     except Exception as exc:
         return [mk(Status.UNKNOWN, "Couldn't resolve output frame names: %s" % exc)]
     listing = {}
@@ -863,9 +870,16 @@ def c35_compositor_outputs(ctx, mk):
                           "every file fails to save, while the render still reports "
                           "success." % (n.name, anc),
                           hint="Point the node at a folder."))
-        elif not os.access(anc, os.W_OK):
-            out.append(mk(Status.FAIL, "File Output node '%s' writes into a read-only "
-                          "folder (%s)." % (n.name, anc)))
+        else:
+            try:
+                can_write = location.writable(anc)
+            except OSError as exc:
+                out.append(mk(Status.UNKNOWN, "File Output node '%s': couldn't check "
+                              "whether %s is writable: %s" % (n.name, anc, exc)))
+                continue
+            if not can_write:
+                out.append(mk(Status.FAIL, "File Output node '%s' writes into a "
+                              "read-only folder (%s)." % (n.name, anc)))
     if not out:
         return [mk(Status.PASS, "%d compositor File Output node(s) will be written."
                    % len(nodes))]
@@ -917,14 +931,14 @@ def c36_disk_space(ctx, mk):
                    "saved, so the output drive isn't known.",
                    hint="Save the .blend, then scan again.")]
     try:
-        target = scene.render.frame_path(frame=scene.frame_start)
+        target = location.frame_path(scene, scene.frame_start)
     except Exception as exc:
         return [mk(Status.UNKNOWN, "Couldn't resolve the output path: %s" % exc)]
     anc, _m = _first_existing_ancestor(os.path.dirname(os.path.normpath(target)))
     if anc is None or not os.path.isdir(anc):
         return []    # #30 reports an unusable output location
     try:
-        free = shutil.disk_usage(anc).free
+        free = location.disk_free(anc)    # AUDIT-01: the ORIGINAL drive
     except OSError as exc:
         return [mk(Status.UNKNOWN, "Couldn't read free space at %s: %s" % (anc, exc))]
     gib = 1024.0 ** 3
@@ -975,6 +989,12 @@ def gpu_request_falls_back(scene, prefs=None):
     cy = getattr(scene, "cycles", None)
     if cy is None or getattr(cy, "device", "CPU") != "GPU":
         return False
+    if prefs is None and location.mapped():
+        # AUDIT-01: the protected scan's Blender starts with factory settings; the
+        # user's own Cycles preferences come from the Failsafe that started it.
+        prefs = location.cycles_prefs()
+        if prefs is None:
+            return False
     if prefs is None:
         try:
             ad = bpy.context.preferences.addons.get("cycles")
@@ -1478,6 +1498,36 @@ def _names(items):
        name_warn="The scene uses an add-on that isn't installed",
        name_unknown="A node from a missing add-on: its effect couldn't be verified")
 def c39_addon_dependencies(ctx, mk):
+    out = _c39_core(ctx, mk)
+    diff = location.node_type_difference()
+    if diff is None or _role(ctx) != ROLE_RENDER:
+        return out
+    # AUDIT-01: a protected scan's Blender runs with factory settings, so it
+    # registers exactly Blender's own node types, not the user's add-ons. Its
+    # verdict stands only where the two Blenders agree on what is defined.
+    extra, missing = diff
+    used = set()
+    for t in list(bpy.data.node_groups) + [m.node_tree for m in bpy.data.materials
+                                           if getattr(m, "node_tree", None)] + \
+            [w.node_tree for w in bpy.data.worlds if getattr(w, "node_tree", None)] + \
+            [lt.node_tree for lt in bpy.data.lights if getattr(lt, "node_tree", None)] + \
+            [getattr(sc, "compositing_node_group", None) or getattr(sc, "node_tree", None)
+             for sc in bpy.data.scenes]:
+        if t is None:
+            continue
+        used.add(getattr(t, "bl_idname", ""))
+        for n in getattr(t, "nodes", ()):
+            used.add(getattr(n, "bl_idname", ""))
+    undefined_here = any(r.status != Status.PASS for r in out)
+    if (used & extra) or (missing and undefined_here):
+        return [mk(Status.UNKNOWN, "The protected scan runs without your add-ons, so "
+                   "whether every node comes from Blender or an installed add-on "
+                   "couldn't be verified here.",
+                   hint="Open the file in Blender with your add-ons and scan it there.")]
+    return out
+
+
+def _c39_core(ctx, mk):
     if _role(ctx) != ROLE_RENDER:
         return []
     out = []
@@ -2033,7 +2083,7 @@ def image_floor_bytes(img):
         if img.packed_file is not None:
             data = bytes(img.packed_file.data[:1 << 20])
         else:
-            path = bpy.path.abspath(img.filepath, library=img.library)
+            path = location.abspath(img.filepath, library=img.library)
             with open(path, "rb") as fh:
                 data = fh.read(1 << 20)
     except Exception:

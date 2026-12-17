@@ -12,22 +12,34 @@ system can read:
 
 With ``--strict``, a WARNING also blocks (exit 1).
 
-Always pass ``-Y`` BEFORE the file. Blender opens the file before any Failsafe
-code runs, so only ``-Y`` stops the file's own Python (registered text blocks,
-Python drivers) from running when "Auto Run Python Scripts" is on.
+Give the file with ``--file``, NOT on Blender's command line (AUDIT-01). Opening
+a .blend makes Blender itself change the project: it deletes unbaked simulation
+cache frames after the current frame and can write into a linked library's
+caches. With ``--file``, Failsafe never lets Blender open the project: it copies
+the file, its libraries and their caches into a throwaway folder and scans the
+copy in a Blender that the operating system stops from writing anywhere else
+(failsafe/protect.py, failsafe/protected_scan.py). Where that protection can't
+be guaranteed (an unmeasured Blender, operating system or file system, an
+absolute library or cache path, a project that changes during the scan, ...) the
+file is NOT scanned (exit 2) and nothing is opened. A .blend that Blender already
+opened from its own command line is refused the same way: by then Blender has
+already done what opening does.
 
 Example (extension installed and enabled):
 
-    blender -b -Y shot.blend \\
+    blender -b -Y --factory-startup \\
       --python-expr "import bl_ext.user_default.failsafe.cli as c; c.main()" \\
-      -- --json --strict
+      -- --file shot.blend --json --strict
 
 Example (running the source package directly, e.g. in tests/CI):
 
-    blender -b -Y shot.blend --python-expr "import failsafe.cli as c; c.main()" -- --text
+    blender -b -Y --python-expr "import failsafe.cli as c; c.main()" -- --file shot.blend
 
-Everything here is read-only: it never writes to the scene or the .blend. It only
-prints a report to stdout and sets the exit code.
+Pass ``-Y`` too: the scan's own Blender never runs the file's Python (registered
+text blocks, Python drivers) whatever "Auto Run Python Scripts" says (SEC-01).
+
+Nothing here writes to the project: it prints a report and sets the exit code
+(``--manifest`` writes only the manifest file you name).
 """
 import sys
 
@@ -45,13 +57,13 @@ def _parse_args(argv):
     opts = {"format": "text", "strict": False, "batch": None,
             "isolated": True, "timeout": 300, "verify_hashes": False,
             "manifest": None, "frames": None, "verify_manifest": None, "root": None,
-            "profile": None}
+            "profile": None, "file": None}
     expect_batch = False
     expect_timeout = False
     expect = None           # an option that takes a value (CACHE-09/10)
     valued = {"--manifest": "manifest", "--frames": "frames",
               "--verify-manifest": "verify_manifest", "--root": "root",
-              "--profile": "profile"}
+              "--profile": "profile", "--file": "file"}
     for a in argv:
         if expect is not None:
             opts[expect] = a
@@ -108,6 +120,8 @@ def _parse_args(argv):
         raise ValueError("%s needs a value" % [k for k, v in valued.items() if v == expect][0])
     if opts["frames"] is not None:
         opts["frames"] = _parse_frames(opts["frames"])
+    if opts["file"] is not None and opts["batch"]:
+        raise ValueError("use either --file or --batch, not both")
     if (opts["manifest"] or opts["verify_manifest"]) and opts["batch"]:
         raise ValueError("--manifest/--verify-manifest can't be combined with --batch")
     if opts["manifest"] and opts["verify_manifest"]:
@@ -155,9 +169,12 @@ _HELP = (
     "  --strict          treat WARNING as blocking (exit 1)\n"
     "  --profile <name>  gate for a kind of work: default, animation, still,\n"
     "                    archviz, farm, game, print3d (single-file scan only)\n"
-    "  --batch <folder>  scan every .blend in a folder (recursively)\n"
-    "  --timeout <secs>  per-file timeout in isolated batch mode (default 300)\n"
-    "  --in-process      batch in one process (faster; NOT crash-isolated)\n"
+    "  --file <path>     the .blend to scan (always give it here, not to Blender):\n"
+    "                    it is scanned as a protected copy; the project is never\n"
+    "                    opened (AUDIT-01)\n"
+    "  --batch <folder>  scan every .blend in a folder (recursively), each as a\n"
+    "                    protected copy\n"
+    "  --timeout <secs>  per-file timeout (default 300)\n"
     "  --verify-hashes   also re-hash every baked frame vs the baseline (#27;\n"
     "                    reads every cache byte — can be slow on big caches)\n"
     "  --manifest <out.json>  write the upload manifest (CACHE-10): every file a\n"
@@ -170,10 +187,11 @@ _HELP = (
     "  --root <folder|zip>  what to verify (default: the open .blend's folder)\n"
     "  --help            this message\n"
     "Exit codes: 0 clean, 1 blocking (FAIL), 2 unverified (UNKNOWN), 3 usage.\n"
-    "Pass -Y before the .blend, so the file's own scripts never run:\n"
-    "  blender -b -Y shot.blend --python-expr \"import bl_ext.user_default."
-    "failsafe.cli as c; c.main()\" -- --json\n"
-    "Batch mode must be run WITHOUT a .blend on the command line, e.g.\n"
+    "A file Failsafe can't protect is NOT scanned (exit 2); nothing is opened.\n"
+    "Never put the .blend on Blender's own command line (opening it changes the\n"
+    "project's caches); pass -Y and give the file to Failsafe:\n"
+    "  blender -b -Y --python-expr \"import bl_ext.user_default."
+    "failsafe.cli as c; c.main()\" -- --file shot.blend --json\n"
     "  blender -b -Y --python-expr \"import bl_ext.user_default.failsafe.cli as c; "
     "c.main()\" -- --batch /shots --json\n"
 )
@@ -426,6 +444,14 @@ def run(argv=None, context=None):
         return EXIT_USAGE, _HELP
     try:
         import bpy
+        if opts.get("batch") and not opts.get("isolated", True):
+            # AUDIT-01: the in-process batch opened every project in this
+            # Blender, unprotected. Refused, never silently switched.
+            return not_scanned(opts, opts["batch"], "--in-process opens each project "
+                               "in this Blender without protection; run the batch "
+                               "without --in-process")
+        if opts.get("file") is not None:
+            return _scan_file(opts)
         if opts.get("verify_manifest") or opts.get("manifest"):
             return _manifest_mode(opts, context or bpy.context)
         if opts.get("batch"):
@@ -445,11 +471,96 @@ def run(argv=None, context=None):
             exc, traceback.format_exc()[-800:])
 
 
-def main(argv=None):
-    """Entry point for ``blender -b ... --python-expr "...cli.main()"``.
+def not_scanned(opts, what, reason):
+    """The result for a file (or batch) that was NOT scanned: exit 2."""
+    if opts.get("format") == "json":
+        import json as _json
+        return EXIT_UNVERIFIED, _json.dumps(
+            {"tool": "failsafe", "schema": 1, "file": what, "scanned": False,
+             "overall_exit": EXIT_UNVERIFIED, "error": "not scanned: %s" % reason},
+            indent=2)
+    return EXIT_UNVERIFIED, "Failsafe: NOT scanned: %s\n  (%s)\n" % (what, reason)
 
-    Prints the report and exits with the verdict code."""
-    code, out = run(argv)
+
+def worker_args(opts):
+    """The CLI options a protected scan runs on the copy (``@OUT@``: its own
+    output folder, the only place it may write)."""
+    a = ["--" + opts["format"]] if opts["format"] in ("json", "html", "text") else []
+    if opts.get("strict"):
+        a.append("--strict")
+    if opts.get("verify_hashes"):
+        a.append("--verify-hashes")
+    if opts.get("profile"):
+        a += ["--profile", opts["profile"]]
+    if opts.get("manifest"):
+        a += ["--manifest", "@OUT@/manifest.json"]
+    if opts.get("frames"):
+        a += ["--frames", "%d-%d" % tuple(opts["frames"])]
+    return a
+
+
+def _scan_file(opts):
+    """``--file``: the protected scan (AUDIT-01)."""
+    import os
+    from . import location
+    f = opts["file"]
+    if location.mapped():
+        return EXIT_USAGE, "Failsafe: --file can't be used inside a protected scan\n"
+    if not os.path.isfile(f):
+        return EXIT_USAGE, "Failsafe: not a file: %s\n" % f
+    if opts.get("verify_manifest"):
+        # Verifying a job copy reads files only; Blender opens nothing.
+        from . import manifest as mf
+        try:
+            man = mf.load(opts["verify_manifest"])
+        except (OSError, ValueError) as exc:
+            return EXIT_USAGE, "Failsafe: can't read the manifest: %s\n" % exc
+        root = opts.get("root") or os.path.dirname(os.path.abspath(f))
+        code, res = mf.verify(man, root)
+        return code, mf.verify_report(man, res, code, root,
+                                      opts["format"] == "json")
+    from . import protected_scan
+    outputs = {"manifest.json": opts["manifest"]} if opts.get("manifest") else None
+    if opts.get("manifest"):
+        d = os.path.dirname(os.path.abspath(opts["manifest"]))
+        if not os.path.isdir(d) or not os.access(d, os.W_OK):
+            return EXIT_USAGE, "Failsafe: can't write the manifest into %s\n" % d
+    o = protected_scan.scan(f, worker_args(opts), timeout=opts.get("timeout", 300),
+                            outputs=outputs)
+    if o.status == "refused":
+        return not_scanned(opts, f, o.reason)
+    if o.status != "scanned":
+        if opts.get("format") == "json":
+            import json as _json
+            return EXIT_USAGE, _json.dumps(
+                {"tool": "failsafe", "schema": 1, "file": f, "scanned": False,
+                 "overall_exit": EXIT_USAGE, "error": o.reason}, indent=2)
+        return EXIT_USAGE, "Failsafe: error scanning %s: %s\n" % (f, o.reason)
+    if opts.get("manifest") and opts["manifest"] not in o.files:
+        return EXIT_USAGE, "Failsafe: the manifest wasn't produced\n" + o.out
+    return o.exit, o.out
+
+
+def main(argv=None):
+    """Entry point for ``blender -b -Y --python-expr "...cli.main()" -- --file X``.
+
+    Prints the report and exits with the verdict code. A .blend that Blender
+    opened from its own command line is refused (AUDIT-01): by the time this runs,
+    opening it has already deleted unbaked cache frames."""
+    try:
+        import bpy
+        from . import location
+        opened = bool(bpy.data.filepath) and not location.mapped()
+    except Exception:
+        opened = False
+    if opened:
+        opts = {"format": "json" if any(a in ("--json", "-j") for a in (
+            _args_after_dashdash() if argv is None else argv)) else "text"}
+        code, out = not_scanned(
+            opts, bpy.data.filepath, "it was opened by Blender before Failsafe could "
+            "protect it; give it with --file instead of on Blender's command line")
+    else:
+        code, out = run(argv)
     sys.stdout.write(out)
     if not out.endswith("\n"):
         sys.stdout.write("\n")

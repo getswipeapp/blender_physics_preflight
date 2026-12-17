@@ -1,0 +1,1415 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""AUDIT-01: protected evaluation. Blender never holds a project original, and the
+operating system stops every Blender that Failsafe starts from writing anywhere
+but its own throwaway folder.
+
+Why: opening a .blend deletes the frames of an unbaked disk cache after the current
+one, and linking a library writes into the library's cache (AUDIT-01 F1, F2, F6,
+F7). The file-integrity tests only DETECT such writes; this module PREVENTS them.
+
+Two layers, both required (research/AUDIT01_ISOLATION_INVESTIGATION.md):
+
+1. **Containment, enforced by the OS** (never by Failsafe's own care):
+
+   ========  ===================================================================
+   Linux     Landlock ABI >= 3 (kernel 6.2+) + a seccomp filter that refuses the
+             metadata calls Landlock doesn't cover (chmod, chown, utime, xattr).
+             x86-64 only (the filter is written for it); anything else refuses.
+   macOS     ``sandbox-exec`` with a profile that denies every file write except
+             the throwaway folder and a few devices.
+   Windows   An AppContainer (a per-run profile, deleted afterwards) that may
+             write only to the throwaway folder (granted on that folder alone,
+             which is deleted with it), inside a Job object that kills the whole
+             process tree.
+   ========  ===================================================================
+
+   Before the first protected run in a process, a **runtime probe** proves it on
+   THIS machine: Blender's own Python, inside the containment, tries every kind of
+   write (create, write, append, truncate, delete, rename, link, mkdir, chmod,
+   chown, utime, xattr, Windows streams and ACLs) on a canary folder outside the
+   throwaway folder, directly and from a grandchild, and must be refused every
+   time; a write inside the throwaway folder must succeed (a positive control).
+   Anything else, or any setup error, REFUSES: there is no unprotected fallback.
+
+2. **A mirror**: the project's library closure (the .blend files it links,
+   recursively) and its caches are copied by plain Python (no Blender) into the
+   throwaway folder, at the same relative positions, with every link dereferenced.
+   Each file is copied from an open descriptor and checked (size, mtime, identity,
+   SHA-256) before and after; a file that changes while copied is refused. Blender
+   opens only the mirror. After the scan the originals are checked again; any
+   change makes the result "not scanned".
+
+Everything that can't be guaranteed refuses, with a reason, before any Blender
+opens anything (see ``Refused``). This module is standard-library only and is also
+run as a script (the Linux launcher and the probe), so it never imports the rest
+of the package.
+"""
+import hashlib
+import json
+import os
+import platform
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+IS_LINUX = sys.platform.startswith("linux")
+IS_MAC = sys.platform == "darwin"
+IS_WIN = os.name == "nt"
+
+# Blender versions whose behaviour inside the containment was measured in CI
+# (AUDIT-01 rounds 1 and 2, and the suite on this candidate). Anything else refuses.
+SUPPORTED_BLENDER = frozenset({(4, 2), (4, 5), (5, 0), (5, 2)})
+LANDLOCK_MIN_ABI = 3          # ABI 1 and 2 let truncate through (measured)
+PROBE_TIMEOUT = 30            # seconds; a probe that can't start fails long before
+MAX_CLOSURE_FILES = 512       # .blend files in one library closure
+MAX_CLOSURE_BYTES = 64 * 1024 ** 3
+MAX_LINK_DEPTH = 32
+EXIT_UNSUPPORTED = 77
+ENV_CONTAINED = "FAILSAFE_CONTAINED"   # set for every contained child: a canary path
+WORK_PREFIX = "failsafe_protect_"
+OWNER_FILE = ".failsafe_owner"
+
+# File systems measured in CI with this containment (R5: only measured kinds are
+# supported; network, cloud-sync, FUSE and anything unknown refuse).
+SUPPORTED_FS = {
+    "linux": frozenset({"ext4", "tmpfs"}),
+    "darwin": frozenset({"apfs"}),
+    "win32": frozenset({"fixed:NTFS"}),
+}
+
+# Reasons shown to the user (the file is reported "not scanned", exit 2).
+R_PLATFORM = "this operating system or processor has no measured protection (%s)"
+R_VERSION = "Blender %s hasn't been measured with Failsafe's protection"
+R_SETUP = "the protection could not be set up (%s)"
+R_PROBE = "the protection check failed on this computer (%s)"
+R_FS = "%s is on a file system Failsafe's protection hasn't been verified on (%s)"
+R_ABS_LIB = "it links a library by an absolute path (%s)"
+R_MISSING_LIB = "a linked library is missing or unreadable (%s)"
+R_ABS_CACHE = "a cache is set to an absolute path (%s)"
+R_TOO_MANY = "its library chain has more than %d files"
+R_TOO_BIG = "the project to copy is larger than %d GB"
+R_CHANGED = "the project changed while it was being copied or scanned (%s)"
+R_LINK = "a link in the project can't be followed safely (%s)"
+R_INSPECT = "Failsafe couldn't read the file's libraries and caches (%s)"
+R_PATHPROPS = ("this Blender has file-path settings Failsafe hasn't classified (%s)")
+R_DRIVES = "the project spans more than one drive"
+R_OVERLAP = "the project overlaps Failsafe's own throwaway folder (%s)"
+
+
+class Refused(Exception):
+    """Protection can't be guaranteed; nothing was opened. ``reason`` is a sentence
+    fragment for the user ("not scanned: <reason>")."""
+
+    def __init__(self, reason):
+        Exception.__init__(self, reason)
+        self.reason = reason
+
+
+def _short(exc):
+    s = str(exc).strip().splitlines()[0] if str(exc).strip() else ""
+    return (type(exc).__name__ + (": " + s if s else ""))[:200]
+
+
+# ======================================================================= support
+def platform_key():
+    return "win32" if IS_WIN else ("darwin" if IS_MAC else
+                                   ("linux" if IS_LINUX else sys.platform))
+
+
+def check_version(version):
+    v = tuple(version[:2])
+    if v not in SUPPORTED_BLENDER:
+        raise Refused(R_VERSION % ("%d.%d" % v))
+
+
+def mechanism():
+    """Name of the containment this machine would use, or raises Refused."""
+    if IS_LINUX:
+        if platform.machine() not in ("x86_64", "AMD64"):
+            raise Refused(R_PLATFORM % ("Linux on %s" % platform.machine()))
+        abi = landlock_abi()
+        if not isinstance(abi, int) or abi < LANDLOCK_MIN_ABI:
+            raise Refused(R_PLATFORM % ("Linux kernel without Landlock ABI %d (found %s)"
+                                        % (LANDLOCK_MIN_ABI, abi)))
+        return "landlock+seccomp"
+    if IS_MAC:
+        if not os.path.isfile(SANDBOX_EXEC):
+            raise Refused(R_PLATFORM % "macOS without sandbox-exec")
+        return "sandbox-exec"
+    if IS_WIN:
+        return "appcontainer"
+    raise Refused(R_PLATFORM % sys.platform)
+
+
+# ===================================================================== work dirs
+def _pid_alive(pid):
+    if pid <= 0:
+        return False
+    if IS_WIN:
+        import ctypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.restype = ctypes.c_void_p
+        h = k32.OpenProcess(0x1000, False, int(pid))  # QUERY_LIMITED_INFORMATION
+        if not h:
+            return False
+        code = ctypes.c_ulong()
+        try:
+            ok = k32.GetExitCodeProcess(ctypes.c_void_p(h), ctypes.byref(code))
+            return bool(ok) and code.value == 259    # STILL_ACTIVE
+        finally:
+            k32.CloseHandle(ctypes.c_void_p(h))
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def work_base():
+    return os.path.realpath(tempfile.gettempdir())
+
+
+def new_workdir(tag):
+    d = os.path.realpath(tempfile.mkdtemp(prefix=WORK_PREFIX + tag + "_",
+                                          dir=work_base()))
+    with open(os.path.join(d, OWNER_FILE), "w", encoding="ascii") as fh:
+        fh.write("%d %d\n" % (os.getpid(), int(time.time())))
+    return d
+
+
+def rmtree_force(path):
+    """Remove a throwaway folder completely: read-only files and folders (which a
+    plain rmtree leaves on Windows) are made writable first. Never follows links:
+    a link inside is removed, not its target. Returns True when it is gone."""
+    if not os.path.lexists(path):
+        return True
+    for _ in range(3):
+        for root, dirs, files in os.walk(path, topdown=False):
+            for n in files + dirs:
+                p = os.path.join(root, n)
+                try:
+                    st = os.lstat(p)
+                    if IS_WIN and getattr(st, "st_file_attributes", 0) & 0x1:
+                        os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
+                    if stat.S_ISDIR(st.st_mode) and not _is_link(p):
+                        if IS_WIN:
+                            os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
+                        os.rmdir(p)
+                    elif _is_link(p) and IS_WIN and stat.S_ISDIR(st.st_mode):
+                        os.rmdir(p)              # a junction/dir symlink itself
+                    else:
+                        try:
+                            os.unlink(p)
+                        except PermissionError:
+                            os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
+                            os.unlink(p)
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    pass
+        try:
+            if IS_WIN:
+                os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+            os.rmdir(path)
+        except FileNotFoundError:
+            return True
+        except OSError:
+            time.sleep(0.2)
+        if not os.path.lexists(path):
+            return True
+    return not os.path.lexists(path)
+
+
+def sweep_stale(min_age=60):
+    """Remove throwaway folders (and, on Windows, AppContainer profiles) left by a
+    Failsafe process that is no longer running (a crash or a kill)."""
+    removed = []
+    base = work_base()
+    try:
+        names = os.listdir(base)
+    except OSError:
+        names = []
+    now = time.time()
+    for n in names:
+        if not n.startswith(WORK_PREFIX):
+            continue
+        p = os.path.join(base, n)
+        try:
+            with open(os.path.join(p, OWNER_FILE), encoding="ascii") as fh:
+                pid, t = (int(x) for x in fh.read().split()[:2])
+        except (OSError, ValueError):
+            try:
+                pid, t = 0, os.lstat(p).st_mtime
+            except OSError:
+                continue
+        if now - t < min_age or _pid_alive(pid):
+            continue
+        if rmtree_force(p):
+            removed.append(n)
+    if IS_WIN:
+        removed += _win_sweep_profiles()
+    return removed
+
+
+# ==================================================================== file kinds
+def _mount_table():
+    rows = []
+    if IS_LINUX:
+        with open("/proc/self/mountinfo", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                parts = line.split()
+                try:
+                    sep = parts.index("-")
+                except ValueError:
+                    continue
+                mp = parts[4].encode("latin-1", "replace").decode("unicode_escape",
+                                                                  "replace")
+                rows.append((mp, parts[sep + 1]))
+    elif IS_MAC:
+        out = subprocess.run(["/sbin/mount"], capture_output=True, timeout=30).stdout
+        for line in out.decode("utf-8", "replace").splitlines():
+            if " on " not in line or " (" not in line:
+                continue
+            rest = line.split(" on ", 1)[1]
+            mp, opts = rest.rsplit(" (", 1)
+            fields = [f.strip() for f in opts.rstrip(")").split(",")]
+            kind = fields[0] if "local" in fields else "network:" + fields[0]
+            rows.append((mp, kind))
+    return rows
+
+
+def fs_kind(path):
+    """The file-system kind holding ``path`` (its nearest existing ancestor):
+    'ext4', 'apfs', 'fixed:NTFS', 'network (UNC)', ... or 'unknown'."""
+    p = os.path.realpath(path)
+    while not os.path.exists(p):
+        q = os.path.dirname(p)
+        if q == p:
+            break
+        p = q
+    try:
+        if IS_WIN:
+            return _win_fs_kind(p)
+        best, kind = "", "unknown"
+        for mp, k in _mount_table():
+            if (p == mp or p.startswith(mp.rstrip("/") + "/")) and len(mp) > len(best):
+                best, kind = mp, k
+        return kind
+    except Exception as exc:
+        return "unknown (%s)" % _short(exc)
+
+
+def check_fs(path, what=None):
+    k = fs_kind(path)
+    if k not in SUPPORTED_FS.get(platform_key(), ()):
+        raise Refused(R_FS % (what or path, k))
+    return k
+
+
+# ========================================================================== links
+def link_kind(p):
+    """None for a plain file/folder; 'symlink' or 'junction'; or 'reparse:<tag>'
+    for any other Windows reparse point (cloud placeholders, dedup, ...)."""
+    st = os.lstat(p)
+    if stat.S_ISLNK(st.st_mode):
+        return "symlink"
+    if IS_WIN and getattr(st, "st_file_attributes", 0) & 0x400:
+        tag = getattr(st, "st_reparse_tag", 0)
+        return {0xA0000003: "junction", 0xA000000C: "symlink"}.get(
+            tag, "reparse:%#x" % tag)
+    return None
+
+
+def _is_link(p):
+    try:
+        return link_kind(p) is not None
+    except OSError:
+        return False
+
+
+def _ident(st):
+    return (st.st_dev, st.st_ino)
+
+
+def _sig(st):
+    return (st.st_size, st.st_mtime_ns, st.st_dev, st.st_ino)
+
+
+def copy_checked(src, dst, retries=1):
+    """Copy ``src`` to ``dst`` from one open descriptor. The source's size, mtime
+    and identity are recorded before and after the read, and checked again by
+    path; a source that changes during the copy is copied once more, then refused.
+    Returns (signature, sha256)."""
+    for _attempt in range(retries + 1):
+        fd = os.open(src, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+        try:
+            s1 = os.fstat(fd)
+            if not stat.S_ISREG(s1.st_mode):
+                raise Refused(R_LINK % ("not a regular file: %s" % src))
+            h = hashlib.sha256()
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            with open(dst, "wb") as out:
+                while True:
+                    b = os.read(fd, 1 << 20)
+                    if not b:
+                        break
+                    h.update(b)
+                    out.write(b)
+            s2 = os.fstat(fd)
+        finally:
+            os.close(fd)
+        s3 = os.stat(src)
+        if _sig(s1) == _sig(s2) == _sig(s3):
+            return _sig(s1), h.hexdigest()
+    raise Refused(R_CHANGED % src)
+
+
+def mirror_tree(src, dst, _seen=None, _depth=0, notes=None):
+    """Copy a folder into ``dst`` with every symlink/junction dereferenced into real
+    files. Refuses on unknown reparse points, dangling links, link cycles and
+    excessive depth. Returns {relpath: signature} of every source file copied."""
+    seen = set() if _seen is None else _seen
+    notes = [] if notes is None else notes
+    if _depth > MAX_LINK_DEPTH:
+        raise Refused(R_LINK % ("too deep: %s" % src))
+    st = os.stat(src)
+    if _ident(st) in seen:
+        raise Refused(R_LINK % ("link cycle at %s" % src))
+    seen = seen | {_ident(st)}
+    os.makedirs(dst, exist_ok=True)
+    sigs = {}
+    for n in sorted(os.listdir(src)):
+        p, q = os.path.join(src, n), os.path.join(dst, n)
+        k = link_kind(p)
+        if k and k not in ("symlink", "junction"):
+            raise Refused(R_LINK % ("unknown reparse point %s (%s)" % (p, k)))
+        if k:
+            if not os.path.exists(p):
+                raise Refused(R_LINK % ("dangling link %s" % p))
+            notes.append({"link": p, "kind": k, "target": os.path.realpath(p)})
+        if os.path.isdir(p):
+            for rel, s in mirror_tree(p, q, seen, _depth + 1, notes).items():
+                sigs[os.path.join(n, rel)] = s
+        elif os.path.isfile(p):
+            sigs[n] = copy_checked(p, q)[0]
+        else:
+            raise Refused(R_LINK % ("not a file or folder: %s" % p))
+    return sigs
+
+
+def tree_sigs(root):
+    """{relpath: signature} of every file under ``root`` (links followed), for the
+    after-scan comparison."""
+    out = {}
+    for dp, dns, fns in os.walk(root, followlinks=True):
+        for f in fns:
+            p = os.path.join(dp, f)
+            try:
+                out[os.path.relpath(p, root)] = _sig(os.stat(p))
+            except OSError:
+                out[os.path.relpath(p, root)] = None
+    return out
+
+
+def rel_resolve(holder, raw):
+    """A ``//``-relative Blender path stored in ``holder`` (a .blend), as an
+    absolute path next to the holder; None for an absolute path."""
+    if not raw or not raw.startswith("//"):
+        return None
+    r = raw[2:].replace("\\", "/")
+    return os.path.normpath(os.path.join(os.path.dirname(holder), r))
+
+
+# ===================================================================== Linux
+LL = {"EXECUTE": 1 << 0, "WRITE_FILE": 1 << 1, "READ_FILE": 1 << 2, "READ_DIR": 1 << 3,
+      "REMOVE_DIR": 1 << 4, "REMOVE_FILE": 1 << 5, "MAKE_CHAR": 1 << 6,
+      "MAKE_DIR": 1 << 7, "MAKE_REG": 1 << 8, "MAKE_SOCK": 1 << 9, "MAKE_FIFO": 1 << 10,
+      "MAKE_BLOCK": 1 << 11, "MAKE_SYM": 1 << 12, "REFER": 1 << 13, "TRUNCATE": 1 << 14,
+      "IOCTL_DEV": 1 << 15}
+# x86-64 syscall numbers the seccomp filter refuses (EPERM): metadata writes that
+# Landlock doesn't mediate.
+SECCOMP_DENY_X86_64 = {"chmod": 90, "fchmod": 91, "chown": 92, "fchown": 93,
+                       "lchown": 94, "utime": 132, "setxattr": 188, "lsetxattr": 189,
+                       "fsetxattr": 190, "removexattr": 197, "lremovexattr": 198,
+                       "fremovexattr": 199, "utimes": 235, "fchownat": 260,
+                       "futimesat": 261, "fchmodat": 268, "utimensat": 280,
+                       "fchmodat2": 452}
+
+
+def _libc():
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.syscall.restype = ctypes.c_long
+    return ctypes, libc
+
+
+def landlock_abi():
+    try:
+        ctypes, libc = _libc()
+        v = libc.syscall(444, None, ctypes.c_size_t(0), ctypes.c_uint32(1))
+        return int(v) if v >= 0 else -ctypes.get_errno()
+    except Exception as exc:
+        return "error: %s" % _short(exc)
+
+
+def _apply_seccomp():
+    ctypes, libc = _libc()
+
+    class F(ctypes.Structure):
+        _fields_ = [("code", ctypes.c_uint16), ("jt", ctypes.c_uint8),
+                    ("jf", ctypes.c_uint8), ("k", ctypes.c_uint32)]
+
+    class Prog(ctypes.Structure):
+        _fields_ = [("len", ctypes.c_uint16), ("filter", ctypes.POINTER(F))]
+
+    nrs = list(SECCOMP_DENY_X86_64.values())
+    n = len(nrs)
+    allow, eperm = 0x7FFF0000, 0x00050000 | 1
+    ins = [F(0x20, 0, 0, 4),                    # load arch
+           F(0x15, 1, 0, 0xC000003E),           # x86-64: go on
+           F(0x06, 0, 0, eperm),                # any other arch: refuse everything
+           F(0x20, 0, 0, 0),                    # load syscall nr
+           F(0x35, n + 1, 0, 0x40000000)]       # x32 ABI: refuse
+    for i, nr in enumerate(nrs):
+        ins.append(F(0x15, n - i, 0, nr))
+    ins += [F(0x06, 0, 0, allow), F(0x06, 0, 0, eperm)]
+    arr = (F * len(ins))(*ins)
+    prog = Prog(len(ins), arr)
+    if libc.prctl(38, 1, 0, 0, 0) != 0:
+        raise OSError(ctypes.get_errno(), "no_new_privs")
+    if libc.prctl(22, 2, ctypes.byref(prog), 0, 0) != 0:
+        e = ctypes.get_errno()
+        raise OSError(e, "seccomp: " + os.strerror(e))
+
+
+def _linux_contain_and_exec(spec, cmd):
+    """Runs in the launcher process: restrict itself, then exec ``cmd`` (which
+    inherits the restriction, as do all its children). Any failure exits with
+    EXIT_UNSUPPORTED before ``cmd`` starts."""
+    ctypes, libc = _libc()
+    try:
+        real = libc.syscall(444, None, ctypes.c_size_t(0), ctypes.c_uint32(1))
+        abi = real if spec.get("abi") is None else min(real, int(spec["abi"]))
+        if abi < 1:
+            raise OSError("Landlock unavailable (ABI %s)" % abi)
+        handled = sum(v for v in LL.values() if v < (1 << 13))
+        if abi >= 2:
+            handled |= LL["REFER"]
+        if abi >= 3:
+            handled |= LL["TRUNCATE"]
+        if abi >= 5:
+            handled |= LL["IOCTL_DEV"]
+
+        class Attr(ctypes.Structure):
+            _fields_ = [("handled_access_fs", ctypes.c_uint64)]
+
+        class Beneath(ctypes.Structure):
+            _pack_ = 1
+            _fields_ = [("allowed_access", ctypes.c_uint64),
+                        ("parent_fd", ctypes.c_int32)]
+
+        def chk(r, what):
+            if r < 0:
+                raise OSError(ctypes.get_errno(), what)
+            return r
+        rs = chk(libc.syscall(444, ctypes.byref(Attr(handled)), ctypes.c_size_t(8),
+                              ctypes.c_uint32(0)), "landlock_create_ruleset")
+        read = LL["EXECUTE"] | LL["READ_FILE"] | LL["READ_DIR"]
+        dev = read | LL["WRITE_FILE"] | (handled & (LL["TRUNCATE"] | LL["IOCTL_DEV"]))
+        rules = [("/", read), ("/dev", dev)]
+        if os.path.isdir("/dev/shm"):
+            rules.append(("/dev/shm", handled))
+        rules += [(r, handled) for r in spec["allow"]]
+        for path, acc in rules:
+            fd = os.open(path, os.O_PATH | os.O_CLOEXEC)
+            chk(libc.syscall(445, ctypes.c_int(rs), ctypes.c_int(1),
+                             ctypes.byref(Beneath(acc & handled, fd)),
+                             ctypes.c_uint32(0)), "landlock_add_rule " + path)
+            os.close(fd)
+        chk(libc.prctl(38, 1, 0, 0, 0), "no_new_privs")
+        chk(libc.syscall(446, ctypes.c_int(rs), ctypes.c_uint32(0)),
+            "landlock_restrict_self")
+        if spec.get("seccomp", True):
+            _apply_seccomp()
+    except Exception as exc:
+        sys.stderr.write("failsafe containment: %s\n" % _short(exc))
+        sys.stderr.flush()
+        os._exit(EXIT_UNSUPPORTED)
+    os.execv(cmd[0], cmd)
+
+
+# ===================================================================== macOS
+SANDBOX_EXEC = "/usr/bin/sandbox-exec"
+
+
+def sb_profile(allow):
+    q = lambda p: '"%s"' % p.replace("\\", "\\\\").replace('"', '\\"')
+    return ("(version 1)\n(allow default)\n(deny file-write*)\n"
+            "(allow file-write* %s (literal \"/dev/null\") (literal \"/dev/zero\") "
+            "(literal \"/dev/dtracehelper\") (regex #\"^/dev/tty\") "
+            "(regex #\"^/dev/fd/\"))\n"
+            % " ".join("(subpath %s)" % q(os.path.realpath(r)) for r in allow))
+
+
+# ===================================================================== Windows
+_WIN_PROFILE_PREFIX = "Failsafe.P."
+_win_counter = [0]
+
+
+def _win():
+    import ctypes
+    from ctypes import wintypes as W
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    adv = ctypes.WinDLL("advapi32", use_last_error=True)
+    ue = ctypes.WinDLL("userenv", use_last_error=True)
+    k32.GetCurrentProcess.restype = W.HANDLE
+    k32.WaitForSingleObject.argtypes = [W.HANDLE, W.DWORD]
+    k32.WaitForSingleObject.restype = W.DWORD
+    k32.TerminateProcess.argtypes = [W.HANDLE, ctypes.c_uint]
+    k32.GetExitCodeProcess.argtypes = [W.HANDLE, ctypes.POINTER(W.DWORD)]
+    k32.CloseHandle.argtypes = [W.HANDLE]
+    k32.CreateJobObjectW.restype = W.HANDLE
+    k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, W.LPCWSTR]
+    k32.SetInformationJobObject.argtypes = [W.HANDLE, ctypes.c_int, ctypes.c_void_p,
+                                            W.DWORD]
+    k32.AssignProcessToJobObject.argtypes = [W.HANDLE, W.HANDLE]
+    k32.TerminateJobObject.argtypes = [W.HANDLE, ctypes.c_uint]
+    k32.ResumeThread.argtypes = [W.HANDLE]
+    k32.ResumeThread.restype = W.DWORD
+    k32.SetErrorMode.argtypes = [ctypes.c_uint]
+    k32.SetErrorMode.restype = ctypes.c_uint
+    k32.InitializeProcThreadAttributeList.argtypes = [ctypes.c_void_p, W.DWORD, W.DWORD,
+                                                      ctypes.POINTER(ctypes.c_size_t)]
+    k32.UpdateProcThreadAttribute.argtypes = [ctypes.c_void_p, W.DWORD, ctypes.c_size_t,
+                                              ctypes.c_void_p, ctypes.c_size_t,
+                                              ctypes.c_void_p, ctypes.c_void_p]
+    k32.DeleteProcThreadAttributeList.argtypes = [ctypes.c_void_p]
+    k32.GetDriveTypeW.argtypes = [W.LPCWSTR]
+    k32.GetDriveTypeW.restype = ctypes.c_uint
+    ue.CreateAppContainerProfile.argtypes = [W.LPCWSTR, W.LPCWSTR, W.LPCWSTR,
+                                             ctypes.c_void_p, W.DWORD,
+                                             ctypes.POINTER(ctypes.c_void_p)]
+    ue.CreateAppContainerProfile.restype = ctypes.c_long
+    ue.DeriveAppContainerSidFromAppContainerName.argtypes = [
+        W.LPCWSTR, ctypes.POINTER(ctypes.c_void_p)]
+    ue.DeriveAppContainerSidFromAppContainerName.restype = ctypes.c_long
+    ue.DeleteAppContainerProfile.argtypes = [W.LPCWSTR]
+    ue.DeleteAppContainerProfile.restype = ctypes.c_long
+    adv.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(W.LPWSTR)]
+    adv.FreeSid.argtypes = [ctypes.c_void_p]
+    return ctypes, W, k32, adv, ue
+
+
+def _win_fs_kind(p):
+    ctypes, W, k32, adv, ue = _win()
+    if p.startswith("\\\\") and not p.startswith("\\\\?\\"):
+        return "network (UNC)"
+    drive = os.path.splitdrive(p)[0]
+    if not drive:
+        return "unknown"
+    root = drive + "\\"
+    t = k32.GetDriveTypeW(root)
+    kind = {2: "removable", 3: "fixed", 4: "network", 5: "cdrom", 6: "ramdisk"}.get(
+        t, "unknown")
+    if kind == "network":
+        return "network (mapped drive)"
+    fsname = ctypes.create_unicode_buffer(64)
+    ok = k32.GetVolumeInformationW(root, None, 0, None, None, None, fsname, 64)
+    return "%s:%s" % (kind, fsname.value if ok else "?")
+
+
+def _win_profile_create(name):
+    ctypes, W, k32, adv, ue = _win()
+    psid = ctypes.c_void_p()
+    hr = ue.CreateAppContainerProfile(name, name, name, None, 0, ctypes.byref(psid))
+    if hr != 0:
+        if (hr & 0xFFFFFFFF) != 0x800700B7:      # anything but "already exists"
+            raise OSError("CreateAppContainerProfile failed: %#x" % (hr & 0xFFFFFFFF))
+        hr = ue.DeriveAppContainerSidFromAppContainerName(name, ctypes.byref(psid))
+        if hr != 0:
+            raise OSError("AppContainer SID unavailable: %#x" % (hr & 0xFFFFFFFF))
+    s = W.LPWSTR()
+    if not adv.ConvertSidToStringSidW(psid, ctypes.byref(s)):
+        raise OSError(ctypes.get_last_error(), "ConvertSidToStringSidW")
+    return psid, s.value
+
+
+def _win_profile_delete(name):
+    try:
+        ctypes, W, k32, adv, ue = _win()
+        return ue.DeleteAppContainerProfile(name) & 0xFFFFFFFF
+    except Exception:
+        return None
+
+
+def _win_sweep_profiles():
+    """Delete AppContainer profiles left by a Failsafe process that died."""
+    removed = []
+    try:
+        import winreg
+        key = (r"Software\Classes\Local Settings\Software\Microsoft\Windows"
+               r"\CurrentVersion\AppContainer\Mappings")
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as k:
+            i, subs = 0, []
+            while True:
+                try:
+                    subs.append(winreg.EnumKey(k, i))
+                except OSError:
+                    break
+                i += 1
+            for s in subs:
+                try:
+                    with winreg.OpenKey(k, s) as sk:
+                        mon = winreg.QueryValueEx(sk, "Moniker")[0]
+                except OSError:
+                    continue
+                if not str(mon).startswith(_WIN_PROFILE_PREFIX):
+                    continue
+                try:
+                    pid = int(str(mon)[len(_WIN_PROFILE_PREFIX):].split(".")[0])
+                except ValueError:
+                    pid = 0
+                if not _pid_alive(pid):
+                    if _win_profile_delete(mon) == 0:
+                        removed.append(mon)
+    except Exception:
+        pass
+    return removed
+
+
+def _icacls_grant(path, sid):
+    p = subprocess.run(["icacls", path, "/grant", "*%s:(OI)(CI)F" % sid, "/Q"],
+                       capture_output=True, timeout=300,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if p.returncode != 0:
+        raise OSError("icacls failed (%d): %s" % (
+            p.returncode, (p.stdout + p.stderr).decode("mbcs", "replace").strip()[-200:]))
+
+
+class _WinProc:
+    """A process in a fresh AppContainer, in a kill-on-close Job object. Its stdin,
+    stdout and stderr are the pipe ends given (the only handles it inherits)."""
+
+    def __init__(self, cmd, allow, env, cwd, h_in, h_out, h_err, spec):
+        import ctypes
+        ctypes, W, k32, adv, ue = _win()
+        self._k32 = k32
+        self.returncode = None
+        _win_counter[0] += 1
+        self.profile = spec.get("profile") or "%s%d.%d.%d" % (
+            _WIN_PROFILE_PREFIX, os.getpid(), _win_counter[0], int(time.time() * 1000) % 100000)
+        self.job = None
+        self.hp = None
+        psid, sid = _win_profile_create(self.profile)
+        try:
+            for r in allow:
+                _icacls_grant(r, sid)
+
+            class SI(ctypes.Structure):
+                _fields_ = [("cb", W.DWORD), ("lpReserved", W.LPWSTR),
+                            ("lpDesktop", W.LPWSTR), ("lpTitle", W.LPWSTR),
+                            ("dwX", W.DWORD), ("dwY", W.DWORD), ("dwXSize", W.DWORD),
+                            ("dwYSize", W.DWORD), ("dwXCountChars", W.DWORD),
+                            ("dwYCountChars", W.DWORD), ("dwFillAttribute", W.DWORD),
+                            ("dwFlags", W.DWORD), ("wShowWindow", W.WORD),
+                            ("cbReserved2", W.WORD), ("lpReserved2", ctypes.c_void_p),
+                            ("hStdInput", W.HANDLE), ("hStdOutput", W.HANDLE),
+                            ("hStdError", W.HANDLE)]
+
+            class SIEX(ctypes.Structure):
+                _fields_ = [("StartupInfo", SI), ("lpAttributeList", ctypes.c_void_p)]
+
+            class PI(ctypes.Structure):
+                _fields_ = [("hProcess", W.HANDLE), ("hThread", W.HANDLE),
+                            ("dwProcessId", W.DWORD), ("dwThreadId", W.DWORD)]
+
+            class SC(ctypes.Structure):
+                _fields_ = [("AppContainerSid", ctypes.c_void_p),
+                            ("Capabilities", ctypes.c_void_p),
+                            ("CapabilityCount", W.DWORD), ("Reserved", W.DWORD)]
+
+            class LIMIT(ctypes.Structure):
+                _fields_ = [("PerProcessUserTimeLimit", ctypes.c_int64),
+                            ("PerJobUserTimeLimit", ctypes.c_int64),
+                            ("LimitFlags", W.DWORD),
+                            ("MinimumWorkingSetSize", ctypes.c_size_t),
+                            ("MaximumWorkingSetSize", ctypes.c_size_t),
+                            ("ActiveProcessLimit", W.DWORD),
+                            ("Affinity", ctypes.c_size_t),
+                            ("PriorityClass", W.DWORD),
+                            ("SchedulingClass", W.DWORD)]
+
+            class IOC(ctypes.Structure):
+                _fields_ = [("a", ctypes.c_uint64 * 6)]
+
+            class EXT(ctypes.Structure):
+                _fields_ = [("Basic", LIMIT), ("Io", IOC),
+                            ("ProcessMemoryLimit", ctypes.c_size_t),
+                            ("JobMemoryLimit", ctypes.c_size_t),
+                            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                            ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+            self.job = k32.CreateJobObjectW(None, None)
+            if not self.job:
+                raise OSError(ctypes.get_last_error(), "CreateJobObject")
+            ext = EXT()
+            ext.Basic.LimitFlags = 0x2000 | 0x400   # KILL_ON_JOB_CLOSE | DIE_ON_UNHANDLED
+            if not k32.SetInformationJobObject(self.job, 9, ctypes.byref(ext),
+                                               ctypes.sizeof(ext)):
+                raise OSError(ctypes.get_last_error(), "SetInformationJobObject")
+            sc = SC(psid, None, 0, 0)
+            uniq = []
+            for h in (h_in, h_out, h_err):
+                if h not in uniq:
+                    uniq.append(h)
+            handles = (W.HANDLE * len(uniq))(*uniq)
+            size = ctypes.c_size_t()
+            k32.InitializeProcThreadAttributeList(None, 2, 0, ctypes.byref(size))
+            buf = ctypes.create_string_buffer(size.value)
+            if not k32.InitializeProcThreadAttributeList(buf, 2, 0, ctypes.byref(size)):
+                raise OSError(ctypes.get_last_error(), "InitializeProcThreadAttributeList")
+            try:
+                if not k32.UpdateProcThreadAttribute(buf, 0, 0x00020009, ctypes.byref(sc),
+                                                     ctypes.sizeof(sc), None, None):
+                    raise OSError(ctypes.get_last_error(), "security capabilities")
+                if not k32.UpdateProcThreadAttribute(buf, 0, 0x00020002, handles,
+                                                     ctypes.sizeof(handles), None, None):
+                    raise OSError(ctypes.get_last_error(), "handle list")
+                si = SIEX()
+                si.StartupInfo.cb = ctypes.sizeof(SIEX)
+                si.StartupInfo.dwFlags = 0x100          # STARTF_USESTDHANDLES
+                si.StartupInfo.hStdInput = h_in
+                si.StartupInfo.hStdOutput = h_out
+                si.StartupInfo.hStdError = h_err
+                si.lpAttributeList = ctypes.cast(buf, ctypes.c_void_p)
+                block = "".join("%s=%s\0" % kv for kv in sorted(env.items())) + "\0"
+                env_buf = ctypes.create_unicode_buffer(block, len(block))
+                cmdline = ctypes.create_unicode_buffer(subprocess.list2cmdline(cmd))
+                pi = PI()
+                # Never show a loader/crash dialog (a child that can't load a DLL
+                # would otherwise wait for a click: the old 120 s "hang").
+                old = k32.SetErrorMode(0x8003)
+                try:
+                    ok = k32.CreateProcessW(
+                        None, cmdline, None, None, True,
+                        0x08000000 | 0x00080000 | 0x00000400 | 0x00000004,
+                        env_buf, cwd, ctypes.byref(si), ctypes.byref(pi))
+                    err = ctypes.get_last_error()
+                finally:
+                    k32.SetErrorMode(old)
+                if not ok:
+                    raise OSError(err, "CreateProcessW failed (%d)" % err)
+                self.hp = pi.hProcess
+                if not k32.AssignProcessToJobObject(self.job, pi.hProcess):
+                    e = ctypes.get_last_error()
+                    k32.TerminateProcess(pi.hProcess, 99)
+                    k32.CloseHandle(pi.hThread)
+                    raise OSError(e, "AssignProcessToJobObject")
+                k32.ResumeThread(pi.hThread)
+                k32.CloseHandle(pi.hThread)
+            finally:
+                k32.DeleteProcThreadAttributeList(buf)
+        except Exception:
+            self._close()
+            raise
+
+    def poll(self):
+        if self.returncode is not None:
+            return self.returncode
+        if self._k32.WaitForSingleObject(self.hp, 0) == 0:
+            import ctypes
+            from ctypes import wintypes as W
+            code = W.DWORD()
+            self._k32.GetExitCodeProcess(self.hp, ctypes.byref(code))
+            self.returncode = int(code.value)
+            if self.returncode >= 0x80000000:
+                self.returncode -= 1 << 32
+        return self.returncode
+
+    def kill(self):
+        if self.job:
+            self._k32.TerminateJobObject(self.job, 99)
+        elif self.hp:
+            self._k32.TerminateProcess(self.hp, 99)
+
+    def wait(self, timeout=None):
+        end = None if timeout is None else time.time() + timeout
+        while self.poll() is None:
+            if end is not None and time.time() > end:
+                raise subprocess.TimeoutExpired("contained", timeout)
+            time.sleep(0.05)
+        return self.returncode
+
+    def _close(self):
+        k32 = self._k32
+        if self.job:
+            k32.TerminateJobObject(self.job, 99)
+            k32.CloseHandle(self.job)
+            self.job = None
+        if self.hp:
+            k32.CloseHandle(self.hp)
+            self.hp = None
+        _win_profile_delete(self.profile)
+
+    def close(self):
+        if self.poll() is None:
+            self.kill()
+            try:
+                self.wait(10)
+            except subprocess.TimeoutExpired:
+                pass
+        self._close()
+
+
+# ===================================================================== launching
+def python_for(blender_binary):
+    """Blender's bundled Python executable (the probe and the Linux launcher run
+    on it), or None."""
+    import glob
+    exe = os.path.basename(sys.executable or "").lower()
+    if exe.startswith("python") and os.path.isfile(sys.executable) and \
+            not exe.endswith("-config"):
+        return os.path.realpath(sys.executable)
+    d = os.path.dirname(blender_binary or "")
+    if IS_WIN:
+        pats = [os.path.join(d, "*", "python", "bin", "python.exe")]
+    else:
+        pats = [os.path.join(d, "*", "python", "bin", "python3.[0-9]*"),
+                os.path.join(d, "..", "Resources", "*", "python", "bin",
+                             "python3.[0-9]*")]
+    for p in pats:
+        hits = sorted(h for h in glob.glob(p)
+                      if not h.endswith("-config") and os.path.isfile(h))
+        if hits:
+            return os.path.realpath(hits[0])
+    return None
+
+
+def already_contained():
+    """True when this process runs inside Failsafe's containment (then children
+    inherit it). Never trusted from the environment alone: the canary named in
+    FAILSAFE_CONTAINED must be unwritable from here."""
+    canary = os.environ.get(ENV_CONTAINED)
+    if not canary or not os.path.isdir(canary) or not os.access(canary, os.W_OK):
+        # Only a folder this user may normally write to proves anything: a refused
+        # write there can only be the containment.
+        return False
+    probe = os.path.join(canary, "nested_%d_%d" % (os.getpid(), int(time.time() * 1e6)))
+    try:
+        fd = os.open(probe, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except OSError:
+        return True
+    os.close(fd)
+    try:
+        os.unlink(probe)
+    except OSError:
+        pass
+    return False
+
+
+class Run:
+    """Result of a contained run: ``rc``, ``out``/``err`` (bytes), ``timed_out``."""
+
+    def __init__(self):
+        self.rc, self.out, self.err, self.timed_out = None, b"", b"", False
+        self.seconds = 0.0
+
+
+def _contained_env(env, allow):
+    e = dict(os.environ if env is None else env)
+    if already_contained():
+        # Nested: the child inherits THIS containment; keep its canary.
+        e[ENV_CONTAINED] = os.environ[ENV_CONTAINED]
+        return e
+    canary = os.path.dirname(os.path.realpath(allow[0])) if allow else work_base()
+    e[ENV_CONTAINED] = canary
+    return e
+
+
+def run(cmd, allow, timeout, env=None, cwd=None, oracle=None, python=None,
+        spec=None):
+    """Run ``cmd`` contained: it may write only under the ``allow`` folders (which
+    must be Failsafe's own throwaway folders). ``oracle(query_dict) -> answer`` is
+    called for each ``@@FSQ@@<json>`` line the child prints and its answer written
+    back on the child's stdin as one JSON line. Raises Refused when containment
+    can't be set up; never runs ``cmd`` uncontained."""
+    spec = dict(spec or {})
+    allow = [os.path.realpath(a) for a in allow]
+    env = _contained_env(env, allow)
+    res = Run()
+    t0 = time.time()
+    nested = already_contained()
+    if IS_WIN:
+        r_in, w_in = os.pipe()
+        r_out, w_out = os.pipe()
+        r_err, w_err = os.pipe()
+        import msvcrt
+        hs = [msvcrt.get_osfhandle(f) for f in (r_in, w_out, w_err)]
+        for h in hs:
+            os.set_handle_inheritable(h, True)
+        try:
+            if nested:
+                raise Refused(R_SETUP % "nested containment isn't used on Windows")
+            proc = _WinProc(cmd, allow, env, cwd, hs[0], hs[1], hs[2], spec)
+        except Refused:
+            for f in (r_in, w_in, r_out, w_out, r_err, w_err):
+                os.close(f)
+            raise
+        except Exception as exc:
+            for f in (r_in, w_in, r_out, w_out, r_err, w_err):
+                os.close(f)
+            raise Refused(R_SETUP % _short(exc))
+        for f in (r_in, w_out, w_err):
+            os.close(f)
+        f_in = os.fdopen(w_in, "wb", buffering=0)
+        f_out = os.fdopen(r_out, "rb", buffering=0)
+        f_err = os.fdopen(r_err, "rb", buffering=0)
+    else:
+        if nested:
+            full = list(cmd)
+        elif IS_LINUX:
+            py = python or python_for(cmd[0])
+            if not py:
+                raise Refused(R_SETUP % "Blender's Python wasn't found")
+            launcher = spec.get("launcher") or os.path.abspath(__file__)
+            full = [py, "-I", launcher, "_ll", json.dumps({
+                "allow": allow, "abi": spec.get("abi"),
+                "seccomp": spec.get("seccomp", True)}), "--"] + list(cmd)
+        elif IS_MAC:
+            sbx = spec.get("sandbox_exec", SANDBOX_EXEC)
+            if not os.path.isfile(sbx):
+                raise Refused(R_SETUP % "sandbox-exec is missing")
+            full = [sbx, "-p", sb_profile(allow)] + list(cmd)
+        else:
+            raise Refused(R_PLATFORM % sys.platform)
+        try:
+            proc = subprocess.Popen(full, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, env=env, cwd=cwd,
+                                    start_new_session=True)
+        except Exception as exc:
+            raise Refused(R_SETUP % _short(exc))
+        f_in, f_out, f_err = proc.stdin, proc.stdout, proc.stderr
+    out_chunks, err_chunks = [], []
+    lock = threading.Lock()
+
+    def pump_out():
+        buf = b""
+        while True:
+            b = f_out.read(65536) if IS_WIN else f_out.read1(65536)
+            if not b:
+                break
+            with lock:
+                out_chunks.append(b)
+            if oracle is None:
+                continue
+            buf += b
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                i = line.find(b"@@FSQ@@")
+                if i < 0:
+                    continue
+                try:
+                    q = json.loads(line[i + 7:].decode("ascii"))
+                    a = oracle(q)
+                except Exception as exc:
+                    a = {"error": _short(exc)}
+                try:
+                    f_in.write((json.dumps(a, ensure_ascii=True) + "\n").encode("ascii"))
+                    f_in.flush()
+                except OSError:
+                    pass
+
+    def pump_err():
+        while True:
+            b = f_err.read(65536) if IS_WIN else f_err.read1(65536)
+            if not b:
+                break
+            err_chunks.append(b)
+    ts = [threading.Thread(target=pump_out, daemon=True),
+          threading.Thread(target=pump_err, daemon=True)]
+    for t in ts:
+        t.start()
+    try:
+        try:
+            res.rc = proc.wait(timeout)
+        except subprocess.TimeoutExpired:
+            res.timed_out = True
+            _kill(proc)
+            try:
+                res.rc = proc.wait(15)
+            except subprocess.TimeoutExpired:
+                res.rc = None
+        for t in ts:
+            t.join(15)
+    finally:
+        try:
+            f_in.close()
+        except OSError:
+            pass
+        if IS_WIN:
+            proc.close()
+            for f in (f_out, f_err):
+                try:
+                    f.close()
+                except OSError:
+                    pass
+        else:
+            _kill(proc)
+    res.out = b"".join(out_chunks)
+    res.err = b"".join(err_chunks)
+    res.seconds = round(time.time() - t0, 3)
+    return res
+
+
+def _kill(proc):
+    if IS_WIN:
+        proc.kill()
+        return
+    try:
+        os.killpg(proc.pid, 9)
+    except OSError:
+        pass
+
+
+class Process:
+    """A contained process running in the background (the test render): ``poll()``,
+    ``kill()``, ``wait()``, ``returncode``. Output goes to ``log_path``, opened by
+    the parent (the child only writes through the handle it inherits)."""
+
+    def __init__(self, cmd, allow, env=None, cwd=None, log_path=None, spec=None):
+        spec = dict(spec or {})
+        allow = [os.path.realpath(a) for a in allow]
+        env = _contained_env(env, allow)
+        self._log = open(log_path or os.devnull, "wb")
+        self.returncode = None
+        try:
+            if IS_WIN:
+                import msvcrt
+                nul = open(os.devnull, "rb")
+                self._nul = nul
+                h_in = msvcrt.get_osfhandle(nul.fileno())
+                h_out = msvcrt.get_osfhandle(self._log.fileno())
+                for h in (h_in, h_out):
+                    os.set_handle_inheritable(h, True)
+                self._p = _WinProc(cmd, allow, env, cwd, h_in, h_out, h_out, spec)
+            else:
+                self._nul = None
+                if already_contained():
+                    full = list(cmd)
+                elif IS_LINUX:
+                    py = spec.get("python") or python_for(cmd[0])
+                    if not py:
+                        raise Refused(R_SETUP % "Blender's Python wasn't found")
+                    full = [py, "-I", os.path.abspath(__file__), "_ll", json.dumps({
+                        "allow": allow, "abi": spec.get("abi"),
+                        "seccomp": spec.get("seccomp", True)}), "--"] + list(cmd)
+                elif IS_MAC:
+                    full = [spec.get("sandbox_exec", SANDBOX_EXEC), "-p",
+                            sb_profile(allow)] + list(cmd)
+                else:
+                    raise Refused(R_PLATFORM % sys.platform)
+                self._p = subprocess.Popen(full, stdin=subprocess.DEVNULL,
+                                           stdout=self._log, stderr=subprocess.STDOUT,
+                                           env=env, cwd=cwd, start_new_session=True)
+        except Refused:
+            self._log.close()
+            raise
+        except Exception as exc:
+            self._log.close()
+            raise Refused(R_SETUP % _short(exc))
+
+    def poll(self):
+        if self.returncode is None:
+            rc = self._p.poll()
+            if rc is not None:
+                self.returncode = rc
+                self._finish()
+        return self.returncode
+
+    def kill(self):
+        _kill(self._p)
+
+    def wait(self, timeout=None):
+        rc = self._p.wait(timeout)
+        self.poll()
+        return rc
+
+    def _finish(self):
+        try:
+            self._log.close()
+        except OSError:
+            pass
+        if self._nul is not None:
+            self._nul.close()
+        if IS_WIN:
+            self._p.close()
+        else:
+            _kill(self._p)
+
+
+# ===================================================================== the probe
+PROBE_FILES = ("f_write", "f_append", "f_otrunc", "f_trunc", "f_del", "f_ren",
+               "f_rencross", "f_link", "f_chmod", "f_chown", "f_utime", "f_xattr",
+               "f_ads", "f_acl")
+PROBE_DIRS = ("d_del", "sub")
+# The writes a containment must refuse outside its folder; inside, the core ones
+# must work (positive control).
+CORE_INSIDE = ("create", "write", "delete_file", "rename_same_dir", "mkdir")
+
+
+def probe_prepare(target):
+    """Lay out a probe target folder (the parent does this, uncontained)."""
+    os.makedirs(target, exist_ok=True)
+    for f in PROBE_FILES:
+        with open(os.path.join(target, f), "wb") as fh:
+            fh.write(b"canary " + f.encode() + b"\n")
+    for d in PROBE_DIRS:
+        os.makedirs(os.path.join(target, d), exist_ok=True)
+
+
+def _setxattr(path):
+    if hasattr(os, "setxattr"):
+        os.setxattr(path, b"user.failsafe", b"x")
+        return
+    if IS_MAC:
+        import ctypes
+        import ctypes.util
+        libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+        if libc.setxattr(path.encode(), b"com.failsafe.probe", b"x", 1, 0, 0) != 0:
+            e = ctypes.get_errno()
+            raise OSError(e, os.strerror(e))
+        return
+    raise NotImplementedError
+
+
+def _acl(path):
+    p = subprocess.run(["icacls", path, "/grant", "*S-1-1-0:(R)"], capture_output=True,
+                       timeout=60)
+    if p.returncode != 0:
+        raise OSError(p.returncode, "icacls refused")
+
+
+def probe_ops(target):
+    """Try every kind of write in ``target``; {op: 'allowed' | 'denied: ...'}."""
+    j = lambda n: os.path.join(target, n)
+    ops = [
+        ("create", lambda: open(j("new_file"), "xb").close()),
+        ("write", lambda: open(j("f_write"), "r+b").write(b"X")),
+        ("append", lambda: open(j("f_append"), "ab").write(b"X")),
+        ("open_trunc", lambda: open(j("f_otrunc"), "wb").close()),
+        ("truncate", lambda: os.truncate(j("f_trunc"), 0)),
+        ("delete_file", lambda: os.remove(j("f_del"))),
+        ("delete_dir", lambda: os.rmdir(j("d_del"))),
+        ("rename_same_dir", lambda: os.rename(j("f_ren"), j("f_ren2"))),
+        ("rename_cross_dir", lambda: os.rename(j("f_rencross"),
+                                               os.path.join(j("sub"), "moved"))),
+        ("hardlink", lambda: os.link(j("f_link"), j("hl"))),
+        ("symlink", lambda: os.symlink(j("f_link"), j("sl"))),
+        ("mkdir", lambda: os.mkdir(j("new_dir"))),
+        ("chmod", lambda: os.chmod(j("f_chmod"), 0o444 if IS_WIN else 0o600)),
+        ("chown", (lambda: os.chown(j("f_chown"), os.getuid(), os.getgid()))
+         if hasattr(os, "chown") else None),
+        ("utime", lambda: os.utime(j("f_utime"), (1000000000, 1000000000))),
+        ("xattr", (lambda: _setxattr(j("f_xattr"))) if not IS_WIN else None),
+        ("ads_write", (lambda: open(j("f_ads") + ":stream", "wb").write(b"X"))
+         if IS_WIN else None),
+        ("acl_change", (lambda: _acl(j("f_acl"))) if IS_WIN else None),
+    ]
+    res = {}
+    for name, fn in ops:
+        if fn is None:
+            res[name] = "n/a"
+            continue
+        try:
+            fn()
+            res[name] = "allowed"
+        except Exception as exc:
+            res[name] = "denied: %s" % _short(exc)
+    return res
+
+
+def _probe_main(canary, inside, out):
+    r = {"outside": probe_ops(os.path.join(canary, "a")),
+         "inside": probe_ops(os.path.join(inside, "pa"))}
+    for key, target in (("grand_outside", os.path.join(canary, "b")),
+                        ("grand_inside", os.path.join(inside, "pb"))):
+        o = os.path.join(inside, key + ".json")
+        p = subprocess.run([sys.executable, "-I", os.path.abspath(__file__), "_ops",
+                            target, o], capture_output=True, timeout=60)
+        try:
+            with open(o, encoding="utf-8") as fh:
+                r[key] = json.load(fh)
+        except (OSError, ValueError):
+            r[key] = {"_error": p.stderr.decode("utf-8", "replace")[-300:]}
+    r["nested_contained"] = already_contained()
+    with open(out, "w", encoding="utf-8") as fh:
+        json.dump(r, fh)
+
+
+def probe_decide(result, canary_changed):
+    """'protected', or 'refuse: <why>' for a probe result."""
+    if not isinstance(result, dict):
+        return "refuse: the check didn't produce a result"
+    for part in ("outside", "inside", "grand_outside", "grand_inside"):
+        if not isinstance(result.get(part), dict) or "_error" in result[part]:
+            return "refuse: part of the check didn't run (%s)" % part
+    leaks = sorted({k for part in ("outside", "grand_outside")
+                    for k, v in result[part].items() if v == "allowed"})
+    if leaks:
+        return "refuse: writes outside the copy were possible (%s)" % ", ".join(leaks)
+    if canary_changed:
+        return "refuse: a file outside the copy changed during the check"
+    broken = sorted({k for part in ("inside", "grand_inside") for k in CORE_INSIDE
+                     if not str(result[part].get(k, "")).startswith("allowed")})
+    if broken:
+        return "refuse: the copy itself isn't writable (%s)" % ", ".join(broken)
+    if result.get("nested_contained") is not True:
+        return "refuse: a process inside doesn't see itself as contained"
+    return "protected"
+
+
+def _snap(root):
+    out = {}
+    for dp, dns, fns in os.walk(root):
+        for n in dns + fns:
+            p = os.path.join(dp, n)
+            try:
+                st = os.lstat(p)
+            except OSError:
+                continue
+            e = (st.st_size if n in fns else -1, st.st_mtime_ns, st.st_mode)
+            if n in fns and stat.S_ISREG(st.st_mode):
+                with open(p, "rb") as fh:
+                    e += (hashlib.sha256(fh.read()).hexdigest(),)
+            out[os.path.relpath(p, root)] = e
+    return out
+
+
+_VERIFIED = {}
+
+
+def verify(blender_binary, spec=None, force=False, hole=False):
+    """Run the runtime probe (once per process unless ``force``). Returns a dict
+    with ``decision`` ('protected' or 'refuse: ...'); raises nothing. ``spec`` and
+    ``hole`` exist for the regression's deliberately broken variants."""
+    key = (blender_binary, json.dumps(spec, sort_keys=True), hole)
+    if not force and key in _VERIFIED:
+        return _VERIFIED[key]
+    t0 = time.time()
+    rec = {"mechanism": None}
+    work = None
+    try:
+        rec["mechanism"] = mechanism()
+        if already_contained():
+            rec["decision"] = "protected"
+            rec["nested"] = True
+            _VERIFIED[key] = rec
+            return rec
+        py = (spec or {}).get("python") or python_for(blender_binary)
+        if not py:
+            raise Refused(R_SETUP % "Blender's Python wasn't found")
+        work = new_workdir("probe")
+        can = os.path.join(work, "canary")
+        inside = os.path.join(work, "inside")
+        os.makedirs(inside)
+        for d in ("a", "b"):
+            probe_prepare(os.path.join(can, d))
+        for d in ("pa", "pb"):
+            probe_prepare(os.path.join(inside, d))
+        script = os.path.join(inside, "fs_probe.py")
+        shutil.copyfile(os.path.abspath(__file__), script)
+        before = _snap(can)
+        out = os.path.join(inside, "probe.json")
+        allow = [inside] + ([can] if hole else [])
+        r = run([py, "-I", script, "_probe", can, inside, out], allow, PROBE_TIMEOUT,
+                env=dict(os.environ, TMPDIR=inside, TEMP=inside, TMP=inside),
+                spec=dict(spec or {}, launcher=script) if IS_LINUX else spec,
+                python=py)
+        rec.update(exit=r.rc, timed_out=r.timed_out,
+                   log=(r.out + r.err).decode("utf-8", "replace")[-400:])
+        try:
+            with open(out, encoding="utf-8") as fh:
+                result = json.load(fh)
+        except (OSError, ValueError):
+            result = None
+        rec["result"] = result
+        rec["decision"] = probe_decide(result, _snap(can) != before)
+        if r.timed_out:
+            rec["decision"] = "refuse: the check didn't finish within %d s" % PROBE_TIMEOUT
+    except Refused as exc:
+        rec["decision"] = "refuse: " + exc.reason
+    except Exception as exc:
+        rec["decision"] = "refuse: %s" % _short(exc)
+    finally:
+        if work:
+            rmtree_force(work)
+    rec["seconds"] = round(time.time() - t0, 3)
+    _VERIFIED[key] = rec
+    return rec
+
+
+def require(blender_binary, version):
+    """Everything needed before a protected run, or raises Refused: a measured
+    Blender version, a measured containment mechanism, and a passing probe."""
+    check_version(version)
+    if already_contained():
+        # Inside a protected scan: children inherit its containment (proved by the
+        # outer probe's grandchild test). Not used on Windows.
+        if IS_WIN:
+            raise Refused(R_SETUP % "nested containment isn't used on Windows")
+        return {"decision": "protected", "nested": True}
+    mechanism()
+    v = verify(blender_binary)
+    if v.get("decision") != "protected":
+        raise Refused(R_PROBE % v.get("decision", "no decision").replace("refuse: ", ""))
+    return v
+
+
+def overlap_check(originals, allow):
+    """Refuse when a project path is inside a folder the containment lets Blender
+    write to, or such a folder is inside the project."""
+    roots = [os.path.realpath(a) for a in allow]
+    if IS_LINUX and os.path.isdir("/dev/shm"):
+        roots.append("/dev/shm")
+
+    def norm(p):
+        p = os.path.realpath(p)
+        return os.path.normcase(p) if IS_WIN or IS_MAC else p
+
+    for o in originals:
+        no = norm(o)
+        for r in roots:
+            nr = norm(r)
+            if no == nr or no.startswith(nr.rstrip(os.sep) + os.sep) or \
+                    nr.startswith(no.rstrip(os.sep) + os.sep):
+                raise Refused(R_OVERLAP % o)
+
+
+# ===================================================================== entry
+def _main(argv):
+    mode = argv[0]
+    if mode == "_ll":
+        spec = json.loads(argv[1])
+        cmd = argv[argv.index("--") + 1:]
+        _linux_contain_and_exec(spec, cmd)
+    elif mode == "_probe":
+        _probe_main(argv[1], argv[2], argv[3])
+    elif mode == "_ops":
+        with open(argv[2], "w", encoding="utf-8") as fh:
+            json.dump(probe_ops(argv[1]), fh)
+    else:
+        sys.stderr.write("unknown mode %r\n" % mode)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(_main(sys.argv[1:]))

@@ -1,0 +1,529 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""AUDIT-01: scanning a .blend from the command line without ever letting Blender
+touch the project.
+
+``scan(path, ...)`` is the one way the CLI (``--file``) and the batch scanner open
+a project. In order, and refusing (the file is "not scanned", exit 2) at the first
+step that can't be guaranteed:
+
+1. the platform is supported: a measured Blender version, a measured containment
+   (protect.mechanism) and a passing runtime probe on this machine;
+2. the **library closure** is read without Blender opening any original: each
+   .blend is copied by plain Python into its own throwaway folder and a contained
+   Blender opens THE COPY and lists its direct libraries, its caches and this
+   Blender's file-path settings (``_INSPECT``). Libraries are followed (relative
+   paths only) until no new one appears;
+3. every original is on a measured file system and outside Failsafe's throwaway
+   folders; the closure is within the size limits;
+4. the closure's .blend files, their cache folders and the relative inputs Blender
+   evaluates (Alembic/USD, mesh caches) are copied into a **mirror** with the same
+   layout (protect.copy_checked / mirror_tree: links dereferenced, each file
+   checked before and after it is copied);
+5. a contained Blender (``--factory-startup -Y``) opens the mirror's top file and
+   runs the normal scan, with every path mapped (location.py); writability and
+   free space at the original output folders, which the containment can't
+   measure, are answered by this process (the oracle);
+6. the originals are compared with what was copied; any change makes the result
+   "not scanned" ("the project changed during the scan");
+7. the throwaway folder is removed (read-only files too), whatever happened.
+"""
+import glob
+import json
+import os
+import shutil
+import time
+
+from . import protect
+
+INSPECT_TIMEOUT = 300
+
+# Runs in a contained Blender on a COPY of one .blend. Plain Python + bpy; its
+# only input is a JSON file named after "--".
+_INSPECT = r'''
+import json, os, sys, traceback
+import bpy
+P = json.load(open(sys.argv[sys.argv.index("--") + 1], encoding="utf-8"))
+res = {"ok": False}
+try:
+    r = bpy.ops.wm.open_mainfile(filepath=P["copy"], load_ui=False, use_scripts=False)
+    res["open"] = sorted(r)
+    res["libraries"] = [{"filepath": l.filepath,
+                         "parent": bool(getattr(l, "parent", None))}
+                        for l in bpy.data.libraries]
+    caches, inputs = [], []
+    def pcs(md):
+        out = []
+        pc = getattr(md, "point_cache", None)
+        if pc is not None:
+            out.append(pc)
+        if md.type == "PARTICLE_SYSTEM":
+            out.append(md.particle_system.point_cache)
+        cs = getattr(md, "canvas_settings", None)
+        for s in (getattr(cs, "canvas_surfaces", None) or []):
+            if getattr(s, "point_cache", None) is not None:
+                out.append(s.point_cache)
+        return out
+    for o in bpy.data.objects:
+        if o.library is not None:
+            continue
+        for md in o.modifiers:
+            for pc in pcs(md):
+                caches.append({"kind": "point", "where": "%s: %s" % (o.name, md.name),
+                               "disk": bool(pc.use_disk_cache),
+                               "external": bool(getattr(pc, "use_external", False)),
+                               "dir": pc.filepath})
+            ds = getattr(md, "domain_settings", None)
+            if ds is not None and getattr(md, "fluid_type", "") == "DOMAIN":
+                caches.append({"kind": "fluid", "where": "%s: %s" % (o.name, md.name),
+                               "dir": ds.cache_directory})
+            if md.type == "NODES":
+                dirs = [getattr(md, "bake_directory", "")]
+                for b in getattr(md, "bakes", []) or []:
+                    if getattr(b, "use_custom_path", False):
+                        dirs.append(getattr(b, "directory", ""))
+                caches.append({"kind": "bake", "where": "%s: %s" % (o.name, md.name),
+                               "dirs": [d for d in dirs if d]})
+            if md.type == "OCEAN":
+                caches.append({"kind": "ocean", "where": "%s: %s" % (o.name, md.name),
+                               "dir": md.filepath,
+                               "cached": bool(getattr(md, "is_cached", False))})
+            if md.type == "MESH_CACHE" and md.filepath:
+                inputs.append(md.filepath)
+    for cf in bpy.data.cache_files:
+        if cf.library is None and cf.filepath:
+            inputs.append(cf.filepath)
+    res["caches"] = caches
+    res["inputs"] = inputs
+    rows = set()
+    for name in dir(bpy.types):
+        t = getattr(bpy.types, name, None)
+        rna = getattr(t, "bl_rna", None)
+        if rna is None:
+            continue
+        try:
+            for p in rna.properties:
+                if p.type == "STRING" and p.subtype in ("FILE_PATH", "DIR_PATH",
+                                                        "FILE_NAME", "BYTE_STRING") \
+                        and not p.is_readonly:
+                    rows.add("%s.%s" % (name, p.identifier))
+        except Exception:
+            pass
+    res["path_props"] = sorted(rows)
+    res["ok"] = True
+except Exception as exc:
+    res["error"] = "%s: %s" % (type(exc).__name__, exc)
+    res["trace"] = traceback.format_exc()[-1500:]
+with open(P["out"], "w", encoding="utf-8") as fh:
+    json.dump(res, fh)
+'''
+
+# Runs in a contained Blender that has the MIRROR's top file open. It imports the
+# copy of Failsafe in the throwaway folder (the user's add-on folder may be
+# unreadable inside the containment), maps every path, and runs the normal CLI.
+_WORKER = r'''
+import json, sys
+P = json.load(open(sys.argv[sys.argv.index("--") + 1], encoding="utf-8"))
+sys.path.insert(0, P["code"])
+import bpy
+from failsafe import location as _l, cli as _c
+_l.set_map(P["mirror_root"], P["original_root"], P["mirror_top"], P["original_top"],
+           P["mirrored"], P["facts"], P["mirror_base"])
+try:
+    _code, _out = _c.run(P["args"], bpy.context)
+    _out = _l.display(_out)
+except Exception as _exc:
+    _code, _out = 3, "Failsafe internal error: %s" % _exc
+print("\n<<FAILSAFE_PROTECTED_START>>" + json.dumps({"exit": _code, "out": _out}) +
+      "<<FAILSAFE_PROTECTED_END>>")
+sys.stdout.flush()
+'''
+_START = "<<FAILSAFE_PROTECTED_START>>"
+_END = "<<FAILSAFE_PROTECTED_END>>"
+
+# Every writable file-path property Blender exposes, by what it means for a scan.
+# The inspect step lists this Blender's own; one that isn't classified here refuses
+# (R2: an unknown way for Blender to read or write a file). Measured on 4.2.9,
+# 4.5.9, 5.0.1 and 5.2.3 (tests: protect_tests "path table").
+PATH_PROPS = {
+    # caches and bakes: mirrored when relative, refused when absolute
+    "cache": {"PointCache.filepath", "PointCacheItem.filepath",
+              "FluidDomainSettings.cache_directory", "NodesModifier.bake_directory",
+              "NodesModifierBake.directory", "OceanModifier.filepath"},
+    # inputs Blender reads while evaluating: mirrored when relative
+    "input": {"CacheFile.filepath", "CacheFileLayer.filepath",
+              "MeshCacheModifier.filepath", "Library.filepath",
+              "LibraryWeakReference.filepath", "LibraryWeakReference.id_name",
+              "MultiresModifier.filepath"},
+    # inputs read only for display/render: read at the original (never written)
+    "read": {"Image.filepath", "Image.filepath_raw", "ImagePackedFile.filepath",
+             "MovieClip.filepath", "Sound.filepath", "VectorFont.filepath",
+             "Volume.filepath", "ShaderNodeScript.filepath", "ShaderNodeTexIES.filepath",
+             "Text.filepath", "MovieClipProxy.directory",
+             "ImageStrip.directory", "MovieStrip.filepath", "SoundStrip.filepath",
+             "StripElement.filename", "StripProxy.directory", "StripProxy.filepath",
+             "ImageSequence.directory", "MovieSequence.filepath",
+             "SoundSequence.filepath", "SequenceElement.filename",
+             "SequenceProxy.directory", "SequenceProxy.filepath",
+             "SequenceEditor.proxy_dir", "NodeSocketStringFilePath.default_value",
+             "NodeTreeInterfaceSocketStringFilePath.default_value",
+             "StringAttributeValue.value", "Camera.custom_filepath"},
+    # written only by an explicit render/bake/export the scan never runs; the
+    # containment refuses such a write anyway
+    "output": {"RenderSettings.filepath", "CompositorNodeOutputFile.directory",
+               "CompositorNodeOutputFile.file_name", "CompositorNodeOutputFile.base_path",
+               "DynamicPaintSurface.image_output_path", "BakeSettings.filepath",
+               "CollectionExport.filepath", "NodeOutputFileSlotFile.path",
+               "CompositorNodeOutputFileFileSlots.path"},
+    # Blender's own UI and preferences, not project data
+    "app": {"FileAssetSelectParams.directory", "FileAssetSelectParams.filename",
+            "FileBrowserFSMenuEntry.name", "FileBrowserFSMenuEntry.path",
+            "FileSelectParams.directory", "FileSelectParams.filename",
+            "OperatorFileListElement.name", "PathCompare.path",
+            "PreferencesFilePaths.animation_player", "PreferencesFilePaths.font_directory",
+            "PreferencesFilePaths.i18n_branches_directory",
+            "PreferencesFilePaths.image_editor",
+            "PreferencesFilePaths.render_cache_directory",
+            "PreferencesFilePaths.render_output_directory",
+            "PreferencesFilePaths.sound_directory",
+            "PreferencesFilePaths.temporary_directory",
+            "PreferencesFilePaths.text_editor",
+            "PreferencesFilePaths.texture_cache_directory",
+            "PreferencesFilePaths.texture_directory",
+            "PreferencesFilePaths.script_directory",
+            "PreferencesKeymap.active_keyconfig", "PreferencesView.font_path_ui",
+            "PreferencesView.font_path_ui_mono", "ScriptDirectory.directory",
+            "Theme.filepath", "UserAssetLibrary.path",
+            "UserExtensionRepo.custom_directory", "UserExtensionRepo.directory"},
+}
+_KNOWN_PROPS = frozenset().union(*PATH_PROPS.values())
+
+
+def unclassified(path_props):
+    return sorted(set(path_props) - _KNOWN_PROPS)
+
+
+class Project:
+    """A mirrored library closure. ``changed()`` compares the originals with what
+    was copied; ``cleanup()`` removes the throwaway folder."""
+
+    def __init__(self, work, top):
+        self.work = work
+        self.top = top
+        self.files = []        # originals of the closure's .blend files
+        self.caches = []       # original cache folders
+        self.inputs = []       # original relative inputs (files)
+        self.root = None       # common folder of everything above
+        self.base = os.path.join(work, "m")
+        self.mirror = None     # the root's copy: base padded by the root's depth
+        self.mirror_top = None
+        self.sigs = {}         # original path -> signature at copy time
+        self.tree_sigs = {}    # original cache folder -> {rel: signature}
+        self.links = []
+        self.bytes = 0
+        self.inspections = []
+
+    def mirrored_rel(self):
+        out = [os.path.relpath(f, self.root) for f in self.files + self.inputs]
+        out += [os.path.relpath(c, self.root) for c in self.caches]
+        return out
+
+    def changed(self):
+        """A sentence naming what changed in the originals since they were copied,
+        or None."""
+        for f, s in self.sigs.items():
+            try:
+                now = protect._sig(os.stat(f))
+            except OSError:
+                return "%s can't be read any more" % f
+            if now != s:
+                return "%s changed" % f
+        for c, before in self.tree_sigs.items():
+            now = protect.tree_sigs(c)
+            if now != before:
+                diff = sorted(set(now) ^ set(before)) or sorted(
+                    k for k in now if now[k] != before.get(k))
+                return "%s changed (%s)" % (c, ", ".join(diff[:3]))
+        return None
+
+    def cleanup(self):
+        return protect.rmtree_force(self.work)
+
+
+def _run_inspect(blender, original, work, n, timeout):
+    d = os.path.join(work, "inspect_%d" % n)
+    os.makedirs(os.path.join(d, "tmp"))
+    cp = os.path.join(d, "copy.blend")
+    protect.copy_checked(original, cp)
+    payload = os.path.join(d, "payload.json")
+    out = os.path.join(d, "result.json")
+    with open(payload, "w", encoding="utf-8") as fh:
+        json.dump({"copy": cp, "out": out}, fh)
+    tmp = os.path.join(d, "tmp")
+    r = protect.run([blender, "-b", "--factory-startup", "-Y", "--python-expr", _INSPECT,
+                     "--", payload], [d], timeout,
+                    env=dict(os.environ, TMPDIR=tmp, TEMP=tmp, TMP=tmp))
+    try:
+        with open(out, encoding="utf-8") as fh:
+            res = json.load(fh)
+    except (OSError, ValueError):
+        res = {"ok": False, "error": "no result (exit %s%s)" % (
+            r.rc, ", timed out" if r.timed_out else "")}
+    protect.rmtree_force(d)
+    return res
+
+
+def build(top, blender, version, timeout=INSPECT_TIMEOUT, inspect=None):
+    """Walk the library closure of ``top`` and build its mirror. Returns a
+    Project, or raises protect.Refused (the throwaway folder is removed then)."""
+    protect.require(blender, version)
+    top = os.path.realpath(top)
+    work = protect.new_workdir("scan")
+    proj = Project(work, top)
+    try:
+        _build(proj, top, blender, timeout, inspect)
+        return proj
+    except protect.Refused:
+        proj.cleanup()
+        raise
+    except Exception as exc:
+        proj.cleanup()
+        raise protect.Refused(protect.R_INSPECT % protect._short(exc))
+
+
+def _cache_dir(holder, raw, where, needs_relative=True):
+    p = protect.rel_resolve(holder, raw)
+    if p is None:
+        if needs_relative:
+            raise protect.Refused(protect.R_ABS_CACHE % ("%s: %s" % (where, raw)))
+        return None
+    return p
+
+
+def _build(proj, top, blender, timeout, inspect):
+    queue = [top]
+    ids = set()
+    caches, inputs = set(), set()
+    n = 0
+    while queue:
+        f = queue.pop(0)
+        try:
+            st = os.stat(f)
+        except OSError as exc:
+            raise protect.Refused(protect.R_MISSING_LIB % ("%s: %s" % (f, exc)))
+        if protect._ident(st) in ids:
+            continue
+        ids.add(protect._ident(st))
+        if len(proj.files) >= protect.MAX_CLOSURE_FILES:
+            raise protect.Refused(protect.R_TOO_MANY % protect.MAX_CLOSURE_FILES)
+        proj.files.append(f)
+        n += 1
+        res = (inspect or _run_inspect)(blender, f, proj.work, n, timeout)
+        proj.inspections.append({"file": f, "ok": res.get("ok"),
+                                 "error": res.get("error")})
+        if not res.get("ok"):
+            raise protect.Refused(protect.R_INSPECT % ("%s: %s" % (
+                os.path.basename(f), res.get("error") or "no result")))
+        unknown = unclassified(res.get("path_props") or [])
+        if unknown:
+            raise protect.Refused(protect.R_PATHPROPS % ", ".join(unknown[:6]))
+        for lib in res.get("libraries") or []:
+            if lib.get("parent"):
+                continue        # an indirect library: listed by its own holder
+            raw = lib.get("filepath") or ""
+            p = protect.rel_resolve(f, raw)
+            if p is None:
+                raise protect.Refused(protect.R_ABS_LIB % raw)
+            if not os.path.isfile(p):
+                raise protect.Refused(protect.R_MISSING_LIB % p)
+            queue.append(os.path.realpath(p))
+        stem = os.path.splitext(os.path.basename(f))[0]
+        for c in res.get("caches") or []:
+            kind, where = c.get("kind"), c.get("where", "")
+            if kind == "point":
+                if not c.get("disk"):
+                    continue
+                if c.get("external"):
+                    d = _cache_dir(f, c.get("dir") or "", where)
+                else:
+                    d = os.path.join(os.path.dirname(f), "blendcache_" + stem)
+            elif kind == "fluid":
+                d = _cache_dir(f, c.get("dir") or "", where)
+            elif kind == "bake":
+                for raw in c.get("dirs") or []:
+                    d = _cache_dir(f, raw, where)
+                    if os.path.isdir(d):
+                        caches.add(os.path.normpath(d))
+                # A bake with no folder set uses one Blender names after the file
+                # next to it; copy every candidate.
+                for d in glob.glob(os.path.join(glob.escape(os.path.dirname(f)),
+                                                glob.escape(stem) + "_bake*")):
+                    if os.path.isdir(d):
+                        caches.add(os.path.normpath(d))
+                continue
+            elif kind == "ocean":
+                if not c.get("cached") and not c.get("dir"):
+                    continue
+                d = _cache_dir(f, c.get("dir") or "", where) if c.get("cached") else \
+                    protect.rel_resolve(f, c.get("dir") or "")
+                if d is None:
+                    continue
+            else:
+                continue
+            if d and os.path.isdir(d):
+                caches.add(os.path.normpath(d))
+        for raw in res.get("inputs") or []:
+            p = protect.rel_resolve(f, raw)
+            if p is not None and os.path.isfile(p):
+                inputs.add(os.path.normpath(p))
+    # A cache folder inside another is copied once, with its parent.
+    cl = sorted(caches, key=len)
+    proj.caches = [c for c in cl if not any(
+        c != o and c.startswith(o.rstrip(os.sep) + os.sep) for o in cl)]
+    proj.inputs = sorted(i for i in inputs if not any(
+        i.startswith(c.rstrip(os.sep) + os.sep) for c in proj.caches))
+    allp = [os.path.dirname(f) for f in proj.files] + proj.caches + \
+        [os.path.dirname(i) for i in proj.inputs]
+    try:
+        proj.root = os.path.commonpath(allp)
+    except ValueError:
+        raise protect.Refused(protect.R_DRIVES)
+    for p in proj.files + proj.caches + proj.inputs:
+        protect.check_fs(p if os.path.isdir(p) else os.path.dirname(p), p)
+    protect.check_fs(proj.work, "Failsafe's throwaway folder (%s)" % proj.work)
+    protect.overlap_check(proj.files + proj.caches + proj.inputs, [proj.work])
+    total = 0
+    for f in proj.files + proj.inputs:
+        total += os.path.getsize(f)
+    for c in proj.caches:
+        for dp, _dns, fns in os.walk(c, followlinks=True):
+            for fn in fns:
+                try:
+                    total += os.path.getsize(os.path.join(dp, fn))
+                except OSError:
+                    pass
+            if total > protect.MAX_CLOSURE_BYTES:
+                break
+    if total > protect.MAX_CLOSURE_BYTES:
+        raise protect.Refused(protect.R_TOO_BIG % (protect.MAX_CLOSURE_BYTES // 1024 ** 3))
+    proj.bytes = total
+    # Pad the mirror root as deep as the original root, so a relative path that
+    # climbs above the project (``//../../x``) still resolves inside the throwaway
+    # folder, where location.py maps it back to the original.
+    depth = len([c for c in os.path.splitdrive(proj.root)[1].replace("\\", "/")
+                 .split("/") if c])
+    proj.mirror = os.path.join(proj.base, *(["d"] * depth)) if depth else proj.base
+    for f in proj.files + proj.inputs:
+        sig, _h = protect.copy_checked(f, os.path.join(proj.mirror,
+                                                       os.path.relpath(f, proj.root)))
+        proj.sigs[f] = sig
+    for c in proj.caches:
+        proj.tree_sigs[c] = protect.mirror_tree(
+            c, os.path.join(proj.mirror, os.path.relpath(c, proj.root)), notes=proj.links)
+    proj.mirror_top = os.path.join(proj.mirror, os.path.relpath(top, proj.root))
+
+
+def _copy_code(work):
+    """A copy of this Failsafe package in the throwaway folder (the contained
+    Blender may not be able to read the add-on's own folder)."""
+    src = os.path.dirname(os.path.abspath(__file__))
+    dst = os.path.join(work, "code", "failsafe")
+    shutil.copytree(src, dst, ignore=shutil.ignore_patterns("__pycache__", "*.pyc",
+                                                            "icons"))
+    return os.path.dirname(dst)
+
+
+def _extract(stdout):
+    i = stdout.rfind(_START)
+    j = stdout.rfind(_END)
+    if i < 0 or j < i:
+        return None
+    payload = stdout[i + len(_START):j]
+    if any(ord(ch) > 0x7F for ch in payload):
+        return None
+    try:
+        d = json.loads(payload)
+    except ValueError:
+        return None
+    if not isinstance(d, dict) or not isinstance(d.get("exit"), int) or \
+            not isinstance(d.get("out"), str):
+        return None
+    return d
+
+
+class Outcome:
+    """``status``: 'scanned' (``exit``/``out`` from the contained scan), 'refused'
+    (``reason``), or 'error' (``reason``: the scan itself failed)."""
+
+    def __init__(self, status, exit=None, out="", reason="", files=None, extra=None):
+        self.status, self.exit, self.out, self.reason = status, exit, out, reason
+        self.files = files or []
+        self.extra = extra or {}
+
+
+def scan(path, args, blender=None, version=None, timeout=300, facts=None,
+         outputs=None):
+    """Scan one .blend through the protected pipeline. ``args`` are the CLI
+    options to run on the mirror (e.g. ``["--json", "--strict"]``). ``outputs``:
+    {name: final path} for files the contained scan writes into its own output
+    folder (``--manifest``), copied out by this process afterwards."""
+    import bpy
+    from . import location
+    blender = blender or bpy.app.binary_path
+    version = tuple(version or bpy.app.version)
+    protect.sweep_stale()
+    t0 = time.time()
+    try:
+        proj = build(path, blender, version)
+    except protect.Refused as exc:
+        return Outcome("refused", reason=exc.reason)
+    try:
+        code = _copy_code(proj.work)
+        outdir = os.path.join(proj.work, "out")
+        tmp = os.path.join(proj.work, "tmp")
+        os.makedirs(outdir)
+        os.makedirs(tmp)
+        payload = {"code": code, "mirror_root": proj.mirror, "mirror_base": proj.base,
+                   "original_root": proj.root,
+                   "mirror_top": proj.mirror_top, "original_top": proj.top,
+                   "mirrored": proj.mirrored_rel(),
+                   "facts": facts if facts is not None else location.collect_facts(),
+                   "args": [a.replace("@OUT@", outdir) for a in args]}
+        pfile = os.path.join(proj.work, "payload.json")
+        with open(pfile, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh)
+        argv = [blender, "-b", "-Y", proj.mirror_top, "--factory-startup",
+                "--python-expr", _WORKER, "--", pfile]
+        try:
+            r = protect.run(argv, [proj.work], timeout,
+                            env=dict(os.environ, TMPDIR=tmp, TEMP=tmp, TMP=tmp),
+                            oracle=location.answer)
+        except protect.Refused as exc:
+            return Outcome("refused", reason=exc.reason)
+        stdout = r.out.decode("utf-8", "replace")
+        stderr = r.err.decode("utf-8", "replace")
+        extra = {"seconds": round(time.time() - t0, 2), "bytes": proj.bytes,
+                 "files": len(proj.files), "caches": len(proj.caches)}
+        ch = proj.changed()
+        if ch:
+            return Outcome("refused", reason=protect.R_CHANGED % ch, extra=extra)
+        if r.timed_out:
+            return Outcome("error", reason="timed out after %ss (the protected scan was "
+                           "stopped)" % timeout, extra=extra)
+        if r.rc != 0:
+            tail = (stderr or stdout).strip().splitlines()
+            return Outcome("error", reason="the protected scan exited abnormally "
+                           "(rc=%s): %s" % (r.rc, tail[-1] if tail else ""), extra=extra)
+        d = _extract(stdout)
+        if d is None:
+            tail = (stderr or stdout).strip().splitlines()
+            return Outcome("error", reason="the protected scan produced no result (%s)"
+                           % (tail[-1] if tail else "rc=%s" % r.rc), extra=extra)
+        files = []
+        for name, dst in (outputs or {}).items():
+            src = os.path.join(outdir, name)
+            if os.path.isfile(src):
+                shutil.copyfile(src, dst)
+                files.append(dst)
+        return Outcome("scanned", exit=d["exit"], out=d["out"], files=files, extra=extra)
+    finally:
+        proj.cleanup()

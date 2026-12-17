@@ -508,7 +508,8 @@ def _resolve_manifest():
         return HashReport(R_UNREADABLE, str(exc), [], False), None
     if not bl.schema_ok(data):
         return HashReport(R_SCHEMA, str(data.get("schema")), [], False), None
-    foreign = bl.foreign_file_name(data, bpy.data.filepath)
+    from . import location
+    foreign = bl.foreign_file_name(data, location.blend_filepath())
     if foreign:
         return HashReport(R_FOREIGN, foreign, [], False), None
     manifest = data.get("cache_hashes")

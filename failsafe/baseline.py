@@ -25,6 +25,8 @@ import time
 
 import bpy
 
+from . import location
+
 
 BASELINE_SCHEMA = 5   # 4: per-scene frame-rate/timing reference (#23).
 #                       5: adds an OPTIONAL per-frame cache-hash section (#27).
@@ -285,7 +287,7 @@ def effective_fps(rec):
 
 def default_baseline_path():
     """`<blenddir>/<blendbasename>.failsafe-baseline.json`, or None if unsaved."""
-    fp = bpy.data.filepath
+    fp = location.blend_filepath()
     if not fp:
         return None
     d = os.path.dirname(bpy.path.abspath(fp))
@@ -317,7 +319,7 @@ def save_baseline(scene, path, overwrite=False, cache_hashes=None):
     data = {
         "tool": "failsafe", "schema": BASELINE_SCHEMA, "kind": "baseline",
         "blender": bpy.app.version_string,
-        "file": bpy.data.filepath or None,
+        "file": location.blend_filepath() or None,
         "saved_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "fingerprints": capture_fingerprints(scene),
         "scene_timing": capture_scene_timing(),
@@ -349,7 +351,7 @@ def _existing_cache_hashes(path):
         data = load_baseline(path)
     except ValueError:
         return None
-    if foreign_file_name(data, bpy.data.filepath):
+    if foreign_file_name(data, location.blend_filepath()):
         return None
     section = data.get("cache_hashes")
     if isinstance(section, dict) and section.get("sims"):

@@ -10,6 +10,8 @@ import json
 
 import bpy
 
+from . import location
+
 from .engine import (CHECKS, Status, GROUP_SETUP, GROUP_CACHE, GROUPS, check_status,
                      summary_counts, display_name)
 
@@ -227,7 +229,7 @@ def build_text_report(results, entries=None):
     lines = []
     lines.append("Failsafe report")
     lines.append("Blender %s" % bpy.app.version_string)
-    fp = bpy.data.filepath or "(unsaved file)"
+    fp = location.blend_filepath() or "(unsaved file)"
     lines.append("File: %s" % fp)
     scope = scan_scope_line()
     if scope:
@@ -378,7 +380,7 @@ def build_json_report(results, entries=None, cache_ok=None):
         "tool": "failsafe", "schema": REPORT_SCHEMA,
         "scan_scope": scope,
         "blender": bpy.app.version_string,
-        "file": bpy.data.filepath or None,
+        "file": location.blend_filepath() or None,
         "summary": summary,
         "overall": overall,
         "checks": checks,
@@ -420,7 +422,7 @@ def build_html_report(results, entries=None):
     out.append("</head><body><div class=\"wrap\">")
     out.append('<div class="verdict v-%s">%s</div>' % (oslug, e(headline)))
     out.append('<p class="meta">Blender %s &middot; File: %s</p>'
-               % (e(bpy.app.version_string), e(bpy.data.filepath or "(unsaved file)")))
+               % (e(bpy.app.version_string), e(location.blend_filepath() or "(unsaved file)")))
     scope = scan_scope_line()
     if scope:
         out.append('<p class="meta">%s</p>' % e(scope))

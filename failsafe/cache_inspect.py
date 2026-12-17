@@ -42,6 +42,7 @@ import collections
 import bpy
 
 from .engine import Status
+from . import location
 
 
 # --------------------------------------------------------- path helpers -----
@@ -71,16 +72,34 @@ def _abspath(path):
         return path
 
 
-def _realpath(path):
-    """Resolve symlinks too, so a link pointing outside the project is caught."""
+def _orig_link_or_none(path):
+    """AUDIT-01: in a protected scan, links in the project were dereferenced into
+    the mirror. Whether the ORIGINAL entry is a link (True/False), or None when
+    not mapped / it has no original."""
+    if not location.mapped():
+        return None
     try:
-        return os.path.realpath(bpy.path.abspath(path))
+        return os.path.islink(location.to_original(path))
+    except OSError:
+        return None
+
+
+def _realpath(path):
+    """Resolve symlinks too, so a link pointing outside the project is caught.
+    In a protected scan this resolves the ORIGINAL path (the mirror has no links)."""
+    try:
+        p = bpy.path.abspath(path)
+        if location.mapped() and not p.startswith("//"):
+            p = location.to_original(os.path.normpath(p))
+        return os.path.realpath(p)
     except Exception:
         return _abspath(path)
 
 
 def _inside_blend_dir(path):
     d = blend_dir()
+    if d and location.mapped():
+        d = os.path.dirname(location.blend_filepath())
     if not d or not path:
         return None
     try:
@@ -189,7 +208,7 @@ def _entry_file_bytes(de):
     that number is misleading as occupied/reclaimable space, so symlinks now read as
     unknown rather than a target-size promise."""
     try:
-        if de.is_symlink():
+        if de.is_symlink() or _orig_link_or_none(de.path):
             return None
         if de.is_file(follow_symlinks=False):
             return de.stat(follow_symlinks=False).st_size
@@ -255,7 +274,7 @@ def _point_cache_bytes(cache_dir, prefix, index, frames_present):
         fn = "%s_%06d_%02d.bphys" % (prefix, fr, index)
         p = os.path.join(cache_dir, fn)
         try:
-            if os.path.islink(p):
+            if os.path.islink(p) or _orig_link_or_none(p):
                 # A symlinked frame: size unknown (the target may be shared,
                 # external, or referenced elsewhere), never the followed target's
                 # bytes presented as this cache's occupied space (R34-1).
@@ -480,7 +499,7 @@ def _orphan_logical_bytes(de):
     ``_entry_file_bytes`` (used for OWNED-cache occupancy, where shared hardlinked
     blocks legitimately count as occupied)."""
     try:
-        if de.is_symlink():
+        if de.is_symlink() or _orig_link_or_none(de.path):
             return None
         if not de.is_file(follow_symlinks=False):
             return None
@@ -491,7 +510,12 @@ def _orphan_logical_bytes(de):
         # check below and its shared blocks be wrongly treated as a single file's
         # bytes. os.stat() opens the file and reports the real link count on NTFS and
         # POSIX alike (review R34-2, surfaced by the Windows matrix).
-        nlink = getattr(os.stat(de.path, follow_symlinks=False), "st_nlink", 0)
+        src = de.path
+        if location.mapped():
+            # The mirror's copy is a single link; the ORIGINAL's count is the truth.
+            o = location.to_original(de.path)
+            src = o if os.path.lexists(o) else src
+        nlink = getattr(os.stat(src, follow_symlinks=False), "st_nlink", 0)
         # Require a CONFIRMED single link. Anything else — > 1 (shared blocks), or an
         # unknown/zero count (some FUSE/network mounts don't report nlink; a missing
         # attribute defaults to 0) — is unverified, so the logical size is withheld

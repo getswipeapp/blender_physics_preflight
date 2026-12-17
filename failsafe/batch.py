@@ -19,6 +19,15 @@ read-only: each child only opens and reads its file, and the worst per-file exit
 code wins for the batch as a whole (a blocking FAIL or an error never hides
 behind a clean file).
 
+AUDIT-01: every file is scanned through the protected pipeline
+(failsafe/protected_scan.py): Blender only ever opens a COPY, in a Blender the
+operating system stops from writing anywhere but its throwaway folder. A file
+the pipeline can't protect is recorded as NOT scanned (exit 2, ``refused``),
+never opened. The older one-Blender-per-file runner below (``build_child_argv`` /
+``subprocess_runner``) opened the original project and is kept only as a seam
+for the orchestration tests' fake runners: the real ``subprocess_runner`` now
+refuses to run.
+
 Modularity: this is the *pipeline* edition's crash isolation. The consumer GUI
 never imports it; it's only reached from the headless CLI.
 """
@@ -127,9 +136,8 @@ def subprocess_runner(argv, timeout):
 
     Raises ``subprocess.TimeoutExpired`` (the process is killed) if it runs longer
     than ``timeout`` seconds."""
-    proc = subprocess.run(argv, capture_output=True, timeout=timeout)
-    return (proc.returncode, decode_child_output(proc.stdout),
-            decode_child_output(proc.stderr))
+    raise RuntimeError("unprotected scanning was removed (AUDIT-01): opening the "
+                       "original project changes its caches")
 
 
 def _extract_json(stdout):
@@ -208,6 +216,43 @@ def scan_file_isolated(blend_file, blender_bin, timeout=DEFAULT_TIMEOUT,
             "cache_disk_usage": data.get("cache_disk_usage")}
 
 
+def scan_file_protected(blend_file, opts, timeout=DEFAULT_TIMEOUT, scan=None):
+    """Scan one ``.blend`` as a protected copy (AUDIT-01). Always returns a
+    per-file dict: refused -> exit 2 ``not scanned``; a crash, hang or missing
+    result -> exit 3 error; never a silent pass."""
+    from . import protected_scan
+    args = ["--json"]
+    if opts.get("strict"):
+        args.append("--strict")
+    if opts.get("verify_hashes"):
+        args.append("--verify-hashes")
+    try:
+        o = (scan or protected_scan.scan)(blend_file, args, timeout=timeout)
+    except Exception as exc:
+        return {"file": blend_file, "exit": cli.EXIT_USAGE,
+                "error": "could not scan this file: %s" % exc}
+    if o.status == "refused":
+        return {"file": blend_file, "exit": cli.EXIT_UNVERIFIED,
+                "error": "not scanned: %s" % o.reason, "refused": True}
+    if o.status != "scanned":
+        return {"file": blend_file, "exit": cli.EXIT_USAGE, "error": o.reason}
+    try:
+        data = json.loads(o.out)
+    except ValueError:
+        data = None
+    if not isinstance(data, dict) or not isinstance(o.exit, int):
+        return {"file": blend_file, "exit": cli.EXIT_USAGE,
+                "error": "scan produced no result"}
+    findings = [c for c in (data.get("checks") or [])
+                if c.get("status") not in ("PASS", "NOT APPLICABLE")]
+    return {"file": blend_file, "exit": o.exit,
+            "overall": data.get("overall"),
+            "summary": data.get("summary"),
+            "findings": findings,
+            "cache_disk_usage": data.get("cache_disk_usage"),
+            "protected": True}
+
+
 _EXIT_WORD = {cli.EXIT_CLEAN: "clean", cli.EXIT_BLOCKING: "BLOCKING",
               cli.EXIT_UNVERIFIED: "unverified", cli.EXIT_USAGE: "error"}
 
@@ -219,11 +264,14 @@ def format_batch_report(folder, files_count, per_file, agg, as_json):
         return json.dumps({"tool": "failsafe", "schema": 1, "batch": True,
                            "isolated": True, "folder": folder,
                            "overall_exit": agg, "files": per_file}, indent=2)
-    lines = ["Failsafe batch report (isolated — one subprocess per file)",
+    lines = ["Failsafe batch report (isolated — each file scanned as a protected "
+             "copy)",
              "Folder: %s" % folder,
              "Files scanned: %d" % files_count, "=" * 68]
     for pf in per_file:
-        if "error" in pf:
+        if pf.get("refused"):
+            lines.append("[NOT SCANNED] %s  (%s)" % (pf["file"], pf["error"]))
+        elif "error" in pf:
             lines.append("[error] %s  (%s)" % (pf["file"], pf["error"]))
         else:
             s = pf.get("summary") or {}
@@ -237,13 +285,13 @@ def format_batch_report(folder, files_count, per_file, agg, as_json):
 
 
 def run_isolated_batch(folder, opts, blender_bin=None, timeout=DEFAULT_TIMEOUT,
-                       source_root=None, runner=subprocess_runner):
+                       source_root=None, runner=None, scan=None):
     """Scan every ``.blend`` under ``folder``, each in its own Blender subprocess
     with a per-file timeout. Returns ``(aggregate_exit_code, output_string)``.
 
     Crash/hang/corruption in one file is isolated to that file; every other
     file's result is preserved, and the worst exit code wins overall."""
-    if blender_bin is None:
+    if runner is not None and blender_bin is None:
         import bpy
         blender_bin = bpy.app.binary_path
     if not os.path.isdir(folder):
@@ -264,10 +312,14 @@ def run_isolated_batch(folder, opts, blender_bin=None, timeout=DEFAULT_TIMEOUT,
     per_file = []
     codes = []
     for f in files:
-        pf = scan_file_isolated(f, blender_bin, timeout=timeout,
-                                strict=opts.get("strict", False),
-                                source_root=source_root, runner=runner,
-                                verify_hashes=opts.get("verify_hashes", False))
+        if runner is not None:
+            # Orchestration tests only (a fake runner; the real one refuses).
+            pf = scan_file_isolated(f, blender_bin, timeout=timeout,
+                                    strict=opts.get("strict", False),
+                                    source_root=source_root, runner=runner,
+                                    verify_hashes=opts.get("verify_hashes", False))
+        else:
+            pf = scan_file_protected(f, opts, timeout=timeout, scan=scan)
         per_file.append(pf)
         codes.append(pf["exit"])
     agg = cli.aggregate_exit(codes)

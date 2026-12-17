@@ -61,6 +61,10 @@ C_CRASH = "the isolated Blender stopped without a result (exit code %s)"
 C_NO_RESULT = "the isolated Blender returned no valid result"
 
 
+C_PROTECT = "it couldn't be protected (%s)"
+C_SNAP_TOUCHED = ("copying the session changed files in the project's caches (%s); "
+                  "this Blender's save isn't safe here, so nothing more was run")
+
 C_CACHES = ("copying the session would make Blender %s rewrite unbaked disk-cache "
             "files in the project (%s); bake them or turn off Disk Cache to verify")
 
@@ -101,10 +105,18 @@ def unbaked_disk_caches():
 
 
 def snapshot_would_touch_project(version=None):
-    """The caches a session copy would rewrite on this Blender, or []."""
+    """The caches a session copy would rewrite on this Blender, or []. Inside a
+    protected scan the session IS the throwaway copy, so nothing of the project
+    can be touched."""
     v = tuple((version or bpy.app.version)[:2])
     if v in SAVE_COPY_SAFE:
         return []
+    try:
+        from . import protect
+        if protect.already_contained():
+            return []
+    except Exception:
+        pass
     try:
         return unbaked_disk_caches()
     except Exception:
@@ -133,9 +145,99 @@ def _binary():
     return getattr(bpy.app, "binary_path", "") or ""
 
 
-def _default_runner(argv, timeout):
-    p = subprocess.run(argv, capture_output=True, timeout=timeout)
-    return p.stdout.decode("utf-8", errors="replace"), p.returncode
+def session_cache_dirs():
+    """Every folder a cache of the session may live in (point caches, external
+    point caches, fluid, Geometry Nodes bakes, ocean), for the before/after check
+    around the session copy (AUDIT-01 R3)."""
+    out = set()
+
+    def holder_dir(o):
+        lib = getattr(o, "library", None)
+        f = bpy.path.abspath(lib.filepath) if lib is not None else bpy.data.filepath
+        return os.path.dirname(f) if f else None
+
+    def add(raw, o):
+        if not raw:
+            return
+        try:
+            lib = getattr(o, "library", None)
+            p = bpy.path.abspath(raw, library=lib) if lib is not None \
+                else bpy.path.abspath(raw)
+        except Exception:
+            return
+        if not p.startswith("//") and os.path.isdir(p):
+            out.add(os.path.normpath(p))
+    for o in bpy.data.objects:
+        hd = holder_dir(o)
+        for md in o.modifiers:
+            pcs = []
+            pc = getattr(md, "point_cache", None)
+            if pc is not None:
+                pcs.append(pc)
+            if md.type == "PARTICLE_SYSTEM":
+                pcs.append(md.particle_system.point_cache)
+            cs = getattr(md, "canvas_settings", None)
+            for surf in (getattr(cs, "canvas_surfaces", None) or []):
+                if getattr(surf, "point_cache", None) is not None:
+                    pcs.append(surf.point_cache)
+            for c in pcs:
+                if getattr(c, "use_external", False):
+                    add(c.filepath, o)
+                elif getattr(c, "use_disk_cache", False) and hd:
+                    lib = getattr(o, "library", None)
+                    f = bpy.path.abspath(lib.filepath) if lib is not None \
+                        else bpy.data.filepath
+                    d = os.path.join(hd, "blendcache_" +
+                                     os.path.splitext(os.path.basename(f))[0])
+                    if os.path.isdir(d):
+                        out.add(os.path.normpath(d))
+            ds = getattr(md, "domain_settings", None)
+            if ds is not None and getattr(md, "fluid_type", "") == "DOMAIN":
+                add(ds.cache_directory, o)
+            if md.type == "NODES":
+                add(getattr(md, "bake_directory", ""), o)
+                for b in getattr(md, "bakes", []) or []:
+                    add(getattr(b, "directory", ""), o)
+            if md.type == "OCEAN":
+                add(getattr(md, "filepath", ""), o)
+    return sorted(out)
+
+
+def cache_state(dirs):
+    """{folder: {file: signature}} for the folders (links followed)."""
+    from . import protect
+    return {d: protect.tree_sigs(d) for d in dirs}
+
+
+def state_changes(before, after):
+    """The cache files that differ between two cache_state() results."""
+    diff = []
+    for d in sorted(set(before) | set(after)):
+        a, b = before.get(d, {}), after.get(d, {})
+        for k in sorted(set(a) | set(b)):
+            if a.get(k) != b.get(k):
+                diff.append(os.path.join(d, k))
+    return diff
+
+
+def contained_runner(workdir):
+    """The runner for the isolated Blender: it runs contained (AUDIT-01), allowed
+    to write only in ``workdir``. Raises protect.Refused when it can't be."""
+    from . import protect
+
+    def run(argv, timeout):
+        protect.require(argv[0], tuple(bpy.app.version[:2]))
+        r = protect.run(argv, [workdir], timeout, env=_tmp_env(workdir))
+        if r.timed_out:
+            raise subprocess.TimeoutExpired(argv, timeout)
+        return r.out.decode("utf-8", errors="replace"), r.rc
+    return run
+
+
+def _tmp_env(workdir):
+    t = os.path.join(workdir, "tmp")
+    os.makedirs(t, exist_ok=True)
+    return dict(os.environ, TMPDIR=t, TEMP=t, TMP=t)
 # GUARD-01 (a security restriction; permanence awaits the owner's decision). Failsafe
 # never runs a file's scripts, but it may REUSE a Python driver's result that the
 # user's own session already computed, when that result provably applies to the
@@ -603,14 +705,35 @@ def evaluate(requests, timeout=TIMEOUT, runner=None, trusted=None):
         fail_all(C_CACHES % ("%d.%d" % tuple(bpy.app.version[:2]),
                              ", ".join(risky[:5])))
         return res
-    tmp = tempfile.mkdtemp(prefix="failsafe_eval_")
+    from . import protect
+    try:
+        tmp = protect.new_workdir("eval")
+    except Exception as exc:
+        fail_all(C_SAVE % _short(exc))
+        return res
     try:
         snap = os.path.join(tmp, "snapshot.blend")
+        try:
+            protect.overlap_check([bpy.data.filepath] if bpy.data.filepath else [],
+                                  [tmp])
+        except protect.Refused as exc:
+            fail_all(C_PROTECT % exc.reason)
+            return res
+        try:
+            dirs = session_cache_dirs()
+            before = cache_state(dirs)
+        except Exception as exc:
+            fail_all(C_SAVE % ("its caches couldn't be listed: %s" % _short(exc)))
+            return res
         try:
             write_snapshot(snap)
             size = os.path.getsize(snap)
         except Exception as exc:
             fail_all(C_SAVE % _short(exc))
+            return res
+        changed = state_changes(before, cache_state(dirs))
+        if changed:
+            fail_all(C_SNAP_TOUCHED % ", ".join(changed[:3]))
             return res
         if size > cap:
             fail_all(C_TOO_LARGE % (size // 1048576, MAX_SNAPSHOT_MB))
@@ -621,7 +744,7 @@ def evaluate(requests, timeout=TIMEOUT, runner=None, trusted=None):
                    "snap": snap}
         argv = [binary, "-b", "--factory-startup", "--python-expr", _CHILD,
                 "--", json.dumps(payload, ensure_ascii=True)]
-        run = runner if runner is not None else _default_runner
+        run = runner if runner is not None else contained_runner(tmp)
         data, cause = None, C_NO_RESULT
         for _attempt in range(1 + max(0, int(RETRIES))):
             res.attempts += 1
@@ -631,6 +754,10 @@ def evaluate(requests, timeout=TIMEOUT, runner=None, trusted=None):
             except subprocess.TimeoutExpired:
                 # Not transient: a retry would only double the wait.
                 cause = C_TIMEOUT % t
+                break
+            except protect.Refused as exc:
+                # Not transient either: no unprotected fallback.
+                cause = C_PROTECT % exc.reason
                 break
             except Exception as exc:
                 cause = C_START % _short(exc)
@@ -674,7 +801,7 @@ def evaluate(requests, timeout=TIMEOUT, runner=None, trusted=None):
                         res.unknown.setdefault(s, {})[n] = R_MISSING
         return res
     finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+        protect.rmtree_force(tmp)
 
 
 class EvaluatedObject:
