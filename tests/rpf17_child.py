@@ -243,15 +243,31 @@ def sec(out_json):
     bpy.ops.wm.open_mainfile(filepath=os.path.join(P, "shot.blend"),
                              use_scripts=False)
     t = bpy.data.texts.new("fs_sec_payload.py")
-    t.write("import os, pathlib\n_m = os.environ.get('FS_MK')\n"
-            "if _m:\n    pathlib.Path(_m + '.text').touch()\n")
+    # Each payload also PRINTS a marker: under AUDIT-01 the test render is
+    # contained, so its touch() outside the throwaway folder is refused; the print
+    # lands in the render's own log, which is read below before cleanup.
+    t.write("import os, pathlib\nprint('FS_SEC_TEXT_RAN', flush=True)\n"
+            "_m = os.environ.get('FS_MK')\n"
+            "if _m:\n    try:\n        pathlib.Path(_m + '.text').touch()\n"
+            "    except OSError:\n        pass\n")
     t.use_module = True
     ob = bpy.data.objects["Cam"]
     d = ob.driver_add("location", 0).driver
     d.type = "SCRIPTED"
-    d.expression = ("(__import__('os').environ.get('FS_MK') and __import__('pathlib')"
-                    ".Path(__import__('os').environ['FS_MK'] + '.drv').touch()) or 0.0")
+    d.expression = ("print('FS_SEC_DRV_RAN', flush=True) or 0.0")
+    logs = []
+    real_rm = tr.protect.rmtree_force
+
+    def keep_log(path, *a, **k):
+        try:
+            with open(os.path.join(path, "child.log"), "rb") as fh:
+                logs.append(fh.read().decode("utf-8", "replace"))
+        except OSError:
+            pass
+        return real_rm(path, *a, **k)
+    tr.protect.rmtree_force = keep_log
     for name, allow in (("control", True), ("product", False)):
+        del logs[:]
         mk = os.path.join(os.path.dirname(out_json), "mk_" + name)
         os.environ["FS_MK"] = mk
         # The product run uses the public call, exactly as the UI does. The control
@@ -268,10 +284,14 @@ def sec(out_json):
                 r = tr.run_test_render(frame=1)
         except Exception as exc:
             r = {"status": "error", "message": "%s: %s" % (type(exc).__name__, exc)}
-        rec[name] = {"status": r.get("status"), "text": os.path.exists(mk + ".text"),
-                     "driver": os.path.exists(mk + ".drv"),
+        log = "\n".join(logs)
+        rec[name] = {"status": r.get("status"),
+                     "text": os.path.exists(mk + ".text") or "FS_SEC_TEXT_RAN" in log,
+                     "driver": os.path.exists(mk + ".drv") or "FS_SEC_DRV_RAN" in log,
+                     "log_seen": bool(logs),
                      "scripts_blocked": r.get("scripts_blocked"),
                      "message": r.get("message")}
+    tr.protect.rmtree_force = real_rm
     os.environ.pop("FS_MK", None)
     with open(out_json, "w", encoding="utf-8") as fh:
         json.dump(rec, fh)

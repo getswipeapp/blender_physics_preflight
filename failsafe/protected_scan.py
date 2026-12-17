@@ -160,7 +160,7 @@ PATH_PROPS = {
     "read": {"Image.filepath", "Image.filepath_raw", "ImagePackedFile.filepath",
              "MovieClip.filepath", "Sound.filepath", "VectorFont.filepath",
              "Volume.filepath", "ShaderNodeScript.filepath", "ShaderNodeTexIES.filepath",
-             "Text.filepath", "MovieClipProxy.directory",
+             "Text.filepath", "MovieClipProxy.directory", "Brush.icon_filepath",
              "ImageStrip.directory", "MovieStrip.filepath", "SoundStrip.filepath",
              "StripElement.filename", "StripProxy.directory", "StripProxy.filepath",
              "ImageSequence.directory", "MovieSequence.filepath",

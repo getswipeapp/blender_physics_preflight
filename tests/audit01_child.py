@@ -151,6 +151,8 @@ def _gn_bake():
     ng.links.new(bk.outputs[0], go.inputs[0])
     md = o.modifiers.new("GN", "NODES")
     md.node_group = ng
+    if hasattr(md, "bake_target"):
+        md.bake_target = "DISK"          # 4.3+ (5.x defaults to packing into the .blend)
     md.bake_directory = "//gn_bake"
     bid = md.bakes[0].bake_id
     with bpy.context.temp_override(object=o, active_object=o):
@@ -173,9 +175,26 @@ def _ocean():
     with bpy.context.temp_override(object=o, active_object=o):
         bpy.ops.object.ocean_bake(modifier=md.name)
     d = os.path.join(os.path.dirname(bpy.data.filepath), "ocean_cache")
-    if not os.path.isdir(d) or not any(os.scandir(d)):
+    # The bake is a background job; give it time to land.
+    t0 = time.time()
+    while time.time() - t0 < 60 and not (os.path.isdir(d) and any(os.scandir(d))):
+        time.sleep(0.5)
+    if os.path.isdir(d) and any(os.scandir(d)):
+        return "baked"
+    # Background Blender may never run the job: write the files the bake writes
+    # (disp_/normal_ EXRs per frame) so the folder is a real on-disk cache the
+    # scan must leave untouched.
+    os.makedirs(d, exist_ok=True)
+    img = bpy.data.images.new("ocean_stub", 4, 4, float_buffer=True)
+    img.file_format = "OPEN_EXR"
+    for f in range(1, 4):
+        for kind in ("disp", "normal"):
+            img.filepath_raw = os.path.join(d, "%s_%04d.exr" % (kind, f))
+            img.save()
+    bpy.data.images.remove(img)
+    if not any(os.scandir(d)):
         raise RuntimeError("no ocean cache written")
-    return "baked"
+    return "cache files written (the bake job doesn't run in background)"
 
 
 def _dynpaint():
