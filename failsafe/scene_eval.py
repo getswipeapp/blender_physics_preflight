@@ -299,6 +299,17 @@ for attr in ("objects", "meshes", "shape_keys", "armatures", "scenes", "material
                     fc.mute = True          # never run (GUARD-01); objects it could
                     rem += 1                # affect are reported as unverified
 out["remaining_py"] = rem
+import os as _os
+def _unread(l):
+    try:
+        if getattr(l, "is_missing", False):
+            return True
+        par = getattr(l, "parent", None)
+        p = bpy.path.abspath(l.filepath, library=par) if par else bpy.path.abspath(l.filepath)
+        return not _os.path.isfile(p)
+    except Exception:
+        return True
+out["libs_unread"] = sorted(l.filepath for l in bpy.data.libraries if _unread(l))[:5]
 def vals(ob):
     mw = ob.matrix_world
     mb = ob.matrix_basis
@@ -785,7 +796,11 @@ def evaluate(requests, timeout=TIMEOUT, runner=None, trusted=None):
                 v = got.get(n)
                 ob = objs_by_name.get(n)
                 if not isinstance(v, dict):
-                    res.unknown.setdefault(s, {})[n] = R_MISSING
+                    lu = data.get("libs_unread")
+                    res.unknown.setdefault(s, {})[n] = R_MISSING + (
+                        " (a linked library couldn't be read there: %s)"
+                        % ", ".join(str(x) for x in lu[:3])
+                        if isinstance(lu, list) and lu else "")
                 elif ob is not None and inject and not inject_ok and _needs_scripts(ob):
                     res.unknown.setdefault(s, {})[n] = "%s; %s" % (R_PY_DRIVER, W_INPUT_DIFF)
                 elif (blocked and ob is not None and _needs_scripts(ob, skip)) \

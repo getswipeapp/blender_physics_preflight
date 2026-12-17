@@ -256,7 +256,8 @@ def sec(out_json):
     d.type = "SCRIPTED"
     d.expression = ("print('FS_SEC_DRV_RAN', flush=True) or 0.0")
     logs = []
-    real_rm = tr.protect.rmtree_force
+    from failsafe import protect as _pr
+    real_rm = _pr.rmtree_force
 
     def keep_log(path, *a, **k):
         try:
@@ -265,7 +266,7 @@ def sec(out_json):
         except OSError:
             pass
         return real_rm(path, *a, **k)
-    tr.protect.rmtree_force = keep_log
+    _pr.rmtree_force = keep_log
     for name, allow in (("control", True), ("product", False)):
         del logs[:]
         mk = os.path.join(os.path.dirname(out_json), "mk_" + name)
@@ -291,7 +292,7 @@ def sec(out_json):
                      "log_seen": bool(logs),
                      "scripts_blocked": r.get("scripts_blocked"),
                      "message": r.get("message")}
-    tr.protect.rmtree_force = real_rm
+    _pr.rmtree_force = real_rm
     os.environ.pop("FS_MK", None)
     with open(out_json, "w", encoding="utf-8") as fh:
         json.dump(rec, fh)

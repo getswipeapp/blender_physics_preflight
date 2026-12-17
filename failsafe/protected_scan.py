@@ -191,6 +191,7 @@ PATH_PROPS = {
             "PreferencesFilePaths.text_editor",
             "PreferencesFilePaths.texture_cache_directory",
             "PreferencesFilePaths.texture_directory",
+            "PreferencesSystem.sequencer_disk_cache_dir",
             "PreferencesFilePaths.script_directory",
             "PreferencesKeymap.active_keyconfig", "PreferencesView.font_path_ui",
             "PreferencesView.font_path_ui_mono", "ScriptDirectory.directory",
