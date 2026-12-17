@@ -893,3 +893,31 @@ leaves every project file byte-identical and really scans.
 ### CI
 Results are recorded in the handoff for this candidate. Builder-reported CI is
 not independent verification.
+
+## Review round 1 (relayed 2026-12-17: preliminary independent review of `76daf2b` = NEEDS CHANGE)
+`76daf2b` stays frozen; the fixes are on branch `rpf-audit01-r2`.
+1. **Measured versions only.** `protect.SUPPORTED_BLENDER` and
+   `scene_eval.SAVE_COPY_SAFE` now hold EXACT builds (4.2.9, 4.5.9, 5.0.1, 5.2.3;
+   save-copy safe: 4.2.9, 4.5.9, 5.0.1). An unmeasured patch release (e.g. 5.2.999)
+   or a version without its patch number refuses, and the save-copy guard doesn't
+   trust it. Callers pass Blender's full version.
+2. **Content, not metadata.** Every closure file and cache file is recorded with
+   its SHA-256 (`protect.content_sig`: one descriptor, metadata checked before and
+   after the read). The .blend copied into the mirror must hash to exactly what was
+   inspected, or the scan refuses; the final verification re-reads and re-hashes
+   every original (`Project.changed`). The in-session cache before/after check uses
+   the same signatures. Cost: each original is read twice more (copy, final check).
+3. **Outputs outside the containment.** The manifest is written by
+   `protect.export_file`: the destination is checked before anything runs and again
+   when written. Refused when it already exists (never overwritten), names a project
+   file, or is (by folder identity, so links, junctions and other case spellings
+   count) inside a cache folder or the throwaway folder. Written with exclusive
+   create, never following a link.
+4. **Legacy command form.** README, `--help`, the CLI docstring and the refusal
+   message say plainly that a file named on Blender's own command line is refused
+   only AFTER Blender opened it, which may already have changed its caches.
+
+Discriminating checks against the frozen code (plain Python, run locally on the
+builder's Mac — not Blender): `76daf2b` accepts 5.2.999, 4.2.10 and "5.2"; misses a
+same-size rewrite with restored mtime in a .blend and in a cache file. The fixed
+code refuses / catches each. The Blender-level regressions run in CI.

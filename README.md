@@ -53,9 +53,15 @@ itself, **protected**: it copies the file, its linked libraries and their caches
 into a throwaway folder, and scans the copy in a Blender that the operating system
 stops from writing anywhere else (Linux Landlock, macOS sandbox, Windows
 AppContainer). Your project is then compared with how it was before; it is never
-written. A file Blender itself opened (named before `--python-expr`) is refused
-with exit `2`: it was opened before Failsafe could protect it. `-Y` keeps the
-scanned file's own Python from running.
+written. `-Y` keeps the scanned file's own Python from running.
+
+> **Warning — the old command form (file named before `--python-expr`).** Earlier
+> versions documented putting the `.blend` on Blender's own command line. Blender
+> then opens the file **before** Failsafe runs. Failsafe refuses such a file
+> (exit `2`, "not scanned"), but that refusal comes **after** the open: by then
+> Blender may already have deleted unbaked disk-cache frames after the current
+> frame, or written into a linked library's caches. The refusal does not undo
+> that. Change such scripts to give the file with `--file`.
 
 **When protection isn't available, nothing is scanned.** On an unsupported setup
 (an old Linux kernel without Landlock, a network or unusual filesystem, a Blender

@@ -21,9 +21,13 @@ copy in a Blender that the operating system stops from writing anywhere else
 (failsafe/protect.py, failsafe/protected_scan.py). Where that protection can't
 be guaranteed (an unmeasured Blender, operating system or file system, an
 absolute library or cache path, a project that changes during the scan, ...) the
-file is NOT scanned (exit 2) and nothing is opened. A .blend that Blender already
-opened from its own command line is refused the same way: by then Blender has
-already done what opening does.
+file is NOT scanned (exit 2) and nothing is opened.
+
+WARNING (the old form): a .blend named on Blender's own command line, before
+--python-expr, is opened by Blender BEFORE Failsafe runs. It is refused (exit 2,
+not scanned), but the refusal comes AFTER the open: Blender may already have
+deleted unbaked cache frames past the current frame or written into a linked
+library's caches, and the refusal can't undo that. Use --file.
 
 Example (extension installed and enabled):
 
@@ -188,8 +192,10 @@ _HELP = (
     "  --help            this message\n"
     "Exit codes: 0 clean, 1 blocking (FAIL), 2 unverified (UNKNOWN), 3 usage.\n"
     "A file Failsafe can't protect is NOT scanned (exit 2); nothing is opened.\n"
-    "Never put the .blend on Blender's own command line (opening it changes the\n"
-    "project's caches); pass -Y and give the file to Failsafe:\n"
+    "Never put the .blend on Blender's own command line: Blender opens it before\n"
+    "Failsafe runs, which can already delete unbaked cache frames; Failsafe then\n"
+    "refuses (exit 2), but only AFTER that open, and can't undo it.\n"
+    "Pass -Y and give the file to Failsafe:\n"
     "  blender -b -Y --python-expr \"import bl_ext.user_default."
     "failsafe.cli as c; c.main()\" -- --file shot.blend --json\n"
     "  blender -b -Y --python-expr \"import bl_ext.user_default.failsafe.cli as c; "
@@ -558,7 +564,10 @@ def main(argv=None):
             _args_after_dashdash() if argv is None else argv)) else "text"}
         code, out = not_scanned(
             opts, bpy.data.filepath, "it was opened by Blender before Failsafe could "
-            "protect it; give it with --file instead of on Blender's command line")
+            "protect it, and that open may ALREADY have changed the project's caches "
+            "(unbaked frames after the current one deleted; linked libraries' caches "
+            "written), which this refusal can't undo; give it with --file instead of "
+            "on Blender's command line")
     else:
         code, out = run(argv)
     sys.stdout.write(out)

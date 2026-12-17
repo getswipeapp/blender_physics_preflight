@@ -100,6 +100,7 @@ R_INSPECT = "Failsafe couldn't read the file's libraries and caches (%s)"
 R_PATHPROPS = ("this Blender has file-path settings Failsafe hasn't classified (%s)")
 R_DRIVES = "the project spans more than one drive"
 R_OVERLAP = "the project overlaps Failsafe's own throwaway folder (%s)"
+R_EXPORT = "the output file can't be written there safely (%s)"
 
 
 class Refused(Exception):
@@ -1497,6 +1498,90 @@ def overlap_check(originals, allow):
             if no == nr or no.startswith(nr.rstrip(os.sep) + os.sep) or \
                     nr.startswith(no.rstrip(os.sep) + os.sep):
                 raise Refused(R_OVERLAP % o)
+
+
+def check_export(dst, files=(), dirs=()):
+    """The absolute path to write an output (e.g. the manifest) to, outside the
+    containment, or raises Refused. Refused when:
+    * ``dst`` already exists (never overwritten; a link or any entry counts);
+    * its folder is missing or not a folder;
+    * its folder is, or is inside, a protected folder (``dirs``: caches, the
+      throwaway folder) — judged by folder IDENTITY up the whole chain, so a
+      symlink, junction, other case spelling or bind mount of it counts too;
+    * it names a protected file (``files``: the closure's .blends and inputs).
+    """
+    if not dst:
+        raise Refused(R_EXPORT % "no path")
+    dst = os.path.abspath(dst)
+    if os.path.lexists(dst):
+        raise Refused(R_EXPORT % ("%s already exists; Failsafe never overwrites it"
+                                  % dst))
+    parent = os.path.dirname(dst)
+    if not os.path.isdir(parent):
+        raise Refused(R_EXPORT % ("%s is not a folder" % parent))
+    prot_dirs = {}
+    for d in dirs:
+        try:
+            prot_dirs[_ident(os.stat(d))] = d
+        except OSError:
+            continue
+    prot_files = set()
+    for f in files:
+        try:
+            prot_files.add(_ident(os.stat(f)))
+        except OSError:
+            continue
+    p = os.path.realpath(parent)
+    while True:
+        try:
+            ident = _ident(os.stat(p))
+        except OSError:
+            raise Refused(R_EXPORT % ("%s can't be checked" % p))
+        if ident in prot_dirs:
+            raise Refused(R_EXPORT % ("%s is inside %s, which is part of the project "
+                                      "or Failsafe's throwaway folder"
+                                      % (dst, prot_dirs[ident])))
+        up = os.path.dirname(p)
+        if up == p:
+            break
+        p = up
+    # Same-folder spellings of a protected file (case, aliases) by identity.
+    for f in files:
+        try:
+            if os.path.samefile(os.path.dirname(f), parent) and \
+                    os.path.normcase(os.path.basename(f)).lower() == \
+                    os.path.normcase(os.path.basename(dst)).lower():
+                raise Refused(R_EXPORT % ("%s names the project file %s" % (dst, f)))
+        except OSError:
+            continue
+    return dst
+
+
+def export_file(src, dst, files=(), dirs=()):
+    """Copy ``src`` (inside the throwaway folder) to ``dst`` after ``check_export``,
+    creating it exclusively (never replacing anything, never following a link at
+    ``dst``). Raises Refused or OSError; a partial file is removed."""
+    dst = check_export(dst, files, dirs)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | \
+        getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(dst, flags, 0o644)
+    ok = False
+    try:
+        with open(src, "rb") as fh:
+            while True:
+                b = fh.read(1 << 20)
+                if not b:
+                    break
+                os.write(fd, b)
+        ok = True
+    finally:
+        os.close(fd)
+        if not ok:
+            try:
+                os.unlink(dst)
+            except OSError:
+                pass
+    return dst
 
 
 # ===================================================================== entry

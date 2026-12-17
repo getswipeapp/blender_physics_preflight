@@ -18,6 +18,7 @@ import glob
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -189,6 +190,42 @@ def audit01_unit_tests():
         os.utime(bf, ns=(os.stat(bf).st_atime_ns, proj.sigs[bf][1]))
         meta_blind = same_size_rewrite(cf) and meta_blind
         seen_cache = proj.changed()
+        # Review finding 3 (unit): where an output may be written outside the
+        # containment. Every case below must refuse except the plain one.
+        ex = os.path.join(tmp, "ex")
+        os.makedirs(os.path.join(ex, "cache", "sub"))
+        ex_blend = os.path.join(ex, "shot.blend")
+        with open(ex_blend, "wb") as fh:
+            fh.write(b"blend")
+        ex_src = os.path.join(ex, "out.json")
+        with open(ex_src, "w") as fh:
+            fh.write("{}")
+        cases = [("plain", os.path.join(ex, "manifest.json")),
+                 ("inside a cache", os.path.join(ex, "cache", "m.json")),
+                 ("deep in a cache", os.path.join(ex, "cache", "sub", "m.json")),
+                 ("onto the .blend", ex_blend), ("an existing file", ex_src),
+                 ("inside the throwaway folder", os.path.join(ex, "work", "m.json"))]
+        os.makedirs(os.path.join(ex, "work"))
+        if not IS_WIN:
+            os.symlink(os.path.join(ex, "cache"), os.path.join(ex, "alias"))
+            os.symlink(os.path.join(ex, "nowhere"), os.path.join(ex, "dangling"))
+            cases += [("through a link to the cache", os.path.join(ex, "alias", "m.json")),
+                      ("a dangling link", os.path.join(ex, "dangling"))]
+        verdict = {}
+        for name, dst in cases:
+            try:
+                protect.export_file(ex_src, dst, [ex_blend],
+                                    [os.path.join(ex, "cache"), os.path.join(ex, "work")])
+                verdict[name] = "written"
+            except protect.Refused:
+                verdict[name] = "refused"
+        with open(ex_blend, "rb") as fh:
+            blend_ok = fh.read() == b"blend"
+        add("an output written outside the containment never lands in a cache, the "
+            "throwaway folder, on a project file, through a link, or over anything",
+            verdict.get("plain") == "written" and blend_ok and all(
+                v == "refused" for k, v in verdict.items() if k != "plain"),
+            verdict, "only 'plain' written")
         add("a same-size rewrite with the mtime restored (metadata unchanged) is "
             "caught, in a closure .blend and in a cache file",
             clean is None and meta_blind and bool(seen_blend) and bool(seen_cache)
@@ -418,6 +455,17 @@ def audit01_unit_tests():
         except ValueError as exc:
             r = str(exc)
         add("--file and --batch together is a usage error", "--file" in r, r, "error")
+        # Review: the legacy form must be documented as refused only AFTER
+        # Blender may already have damaged caches (README, --help, docstring).
+        readme = open(os.path.join(ROOT, "README.md"), encoding="utf-8").read()
+        docs = {"README": readme, "--help": getattr(cli, "_HELP", ""),
+                "cli docstring": cli.__doc__ or ""}
+        norm = {k: re.sub(r"[\s>*]+", " ", v.lower()) for k, v in docs.items()}
+        warned = {k: "after" in v and "before failsafe runs" in v and "undo" in v
+                  for k, v in norm.items()}
+        add("the legacy command form is documented as refused only AFTER Blender may "
+            "already have changed the caches (README, --help, docstring)",
+            all(warned.values()), warned, "all warn")
         wa = cli.worker_args(cli._parse_args(["--file", "a.blend", "--json", "--strict",
                                               "--manifest", "m.json", "--frames",
                                               "2-4"]))
@@ -778,6 +826,35 @@ def audit01_scan_tests():
                                                  m.get("files", []))
             and protect.WORK_PREFIX not in json.dumps(m), (code, sorted(m)[:5]),
             "eq.blend listed")
+        # Review finding 3: the manifest is written OUTSIDE the containment, so its
+        # destination is guarded: never inside a cache (or an alias of one), never
+        # over an existing file. 76daf2b used shutil.copyfile (overwrote anything).
+        with open(man, "rb") as fh:
+            man_bytes = fh.read()
+        s_before = walk(simd)
+        into_cache = os.path.join(simd, "blendcache_sim", "manifest.json")
+        c_cache, t_cache = cli.run(["--file", blend, "--manifest", into_cache, "--json"])
+        c_over, t_over = cli.run(["--file", os.path.join(eqd, "eq.blend"), "--manifest",
+                                  man, "--json"])
+        with open(man, "rb") as fh:
+            man_after = fh.read()
+        alias_res = "n/a"
+        if not IS_WIN:
+            al = os.path.join(tmp, "cache_alias")
+            os.symlink(os.path.join(simd, "blendcache_sim"), al)
+            c_al, _t = cli.run(["--file", blend, "--manifest",
+                                os.path.join(al, "manifest.json"), "--json"])
+            alias_res = (c_al, os.path.lexists(os.path.join(al, "manifest.json")))
+        add("a manifest destination inside a project cache, or through an alias of "
+            "it, is refused before anything runs (exit 2, nothing written)",
+            c_cache == 2 and '"scanned": false' in t_cache
+            and not os.path.lexists(into_cache)
+            and alias_res in ("n/a", (2, False)) and changes(s_before, walk(simd)) == [],
+            (c_cache, t_cache[-160:], alias_res), "exit 2, no file, project unchanged")
+        add("an existing file is never overwritten by the manifest (refused, its bytes "
+            "unchanged)", c_over == 2 and man_after == man_bytes
+            and "already exists" in t_over, (c_over, t_over[-160:]),
+            "exit 2, unchanged")
         code, txt = cli.run(["--file", os.path.join(nd, "top_abs.blend"), "--json"])
         try:
             d = json.loads(txt)

@@ -5,7 +5,7 @@ PHYS-04 and render-preflight gaps." Branch `rpf-table-stakes`.
 
 ## CACHE-10: the upload manifest (`failsafe/manifest.py`)
 
-`blender -b -Y --factory-startup --python-expr "…cli.main()" -- --file shot.blend --manifest upload_manifest.json [--frames S-E]`
+`blender -b -Y --factory-startup --python-expr "…cli.main()" -- --file shot.blend --manifest upload_manifest.json [--frames S-E]` (the manifest file must not exist yet, and may not be inside a cache folder; a file named on Blender's own command line is refused only after Blender has opened it, which may already have changed its caches)
 
 ### What it lists
 

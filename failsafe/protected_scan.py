@@ -499,6 +499,16 @@ def scan(path, args, blender=None, version=None, timeout=300, facts=None,
         return Outcome("refused", reason=exc.reason)
     except CantOpen as exc:
         return Outcome("error", reason=str(exc))
+    # Outputs written outside the containment (the manifest) may not land in or
+    # on the project: checked before anything runs, and again when written.
+    guard_files = list(proj.files) + list(proj.inputs)
+    guard_dirs = list(proj.caches) + [proj.work]
+    try:
+        for dst in (outputs or {}).values():
+            protect.check_export(dst, guard_files, guard_dirs)
+    except protect.Refused as exc:
+        proj.cleanup()
+        return Outcome("refused", reason=exc.reason)
     try:
         code = _copy_code(proj.work)
         outdir = os.path.join(proj.work, "out")
@@ -545,8 +555,14 @@ def scan(path, args, blender=None, version=None, timeout=300, facts=None,
         for name, dst in (outputs or {}).items():
             src = os.path.join(outdir, name)
             if os.path.isfile(src):
-                shutil.copyfile(src, dst)
-                files.append(dst)
+                try:
+                    files.append(protect.export_file(src, dst, guard_files,
+                                                     guard_dirs))
+                except protect.Refused as exc:
+                    return Outcome("error", reason=exc.reason, extra=extra)
+                except OSError as exc:
+                    return Outcome("error", reason="the output couldn't be written "
+                                   "(%s)" % protect._short(exc), extra=extra)
         return Outcome("scanned", exit=d["exit"], out=d["out"], files=files, extra=extra)
     finally:
         proj.cleanup()
