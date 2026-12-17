@@ -257,8 +257,10 @@ def start_test_render(frame=None, timeout=900, binary=None, extra_args=(), keep=
     # SEC-01: a file's own Python never runs. -Y (disable auto-run) comes right
     # before the file, after anything else, so nothing can re-enable it. The -P
     # script below is Failsafe's own and still runs. ``_allow_scripts`` exists only
-    # for the regression's positive control.
-    guard = [] if _allow_scripts else ["-Y"]
+    # for the regression's positive control, which must show the payload is live:
+    # it forces auto-run on (-y), since a contained child may not see the
+    # preferences that would turn it on (Windows AppContainer).
+    guard = ["-y"] if _allow_scripts else ["-Y"]
     cmd = [binary, "-b"] + list(extra_args) + guard + [copy_path, "-P", script]
     try:
         addons = sorted(bpy.context.preferences.addons.keys())

@@ -534,8 +534,12 @@ def audit01_scan_tests():
         add("…and leaves EVERY project file byte-identical (size, mtime, SHA-256)",
             changes(s0, s1) == [], changes(s0, s1)[:6], [])
         add("…and the report shows original paths only, never the throwaway copy",
-            protect.WORK_PREFIX not in o.out and blend.replace("\\", "\\\\") in
-            o.out, protect.WORK_PREFIX in o.out, "original paths")
+            protect.WORK_PREFIX not in o.out and any(
+                f.replace("\\", "\\\\") in o.out
+                for f in (blend, os.path.realpath(blend))),
+            (protect.WORK_PREFIX in o.out, blend, os.path.realpath(blend),
+             [ln for ln in o.out.splitlines() if "sim.blend" in ln][:2]),
+            "original paths")
         add("…and every cache kind was copied for the scan",
             (o.extra.get("caches") or 0) >= 2, o.extra, ">= 2 cache folders")
         # equivalence on the cache project: an in-session scan of a COPY that a
@@ -737,7 +741,8 @@ def audit01_snapshot_tests():
         if safe:
             add("PHYS-04a: the isolated evaluation runs contained and answers",
                 r.error is None and bool(r.values.get("Other")),
-                (r.error, sorted(r.values.get("Other", {}))[:3]), "values")
+                (r.error, sorted(r.values.get("Other", {}))[:3],
+                 str(getattr(r, "unknown", None))[:300]), "values")
         else:
             add("PHYS-04a: on this Blender the unbaked library cache stops the copy "
                 "(couldn't verify, nothing written)", "rewrite unbaked" in
