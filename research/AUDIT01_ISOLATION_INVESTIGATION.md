@@ -866,14 +866,18 @@ review."
 - The ordinary in-session scan of a file the user already has open stays as it
   was: read-only, no subprocess (requirement 5).
 
-### Known limitation (Windows, open for the reviewer)
+### Known limitation (Windows + Blender 5.0, open for the reviewer)
 The PHYS-04a evaluation snapshot is written into the throwaway folder, but objects
 LINKED from other .blend files are loaded from those files at their original
-location. On Windows the AppContainer can't read the user's folders, so such an
-object can't be evaluated: it is reported "couldn't verify", naming the library
-(seen in CI on Windows with Blender 5.0). Fail-closed, never a value. Copying
-the library closure into the throwaway folder for the evaluation (as the
-protected scan already does) would lift this; not built in this candidate.
+location. In CI on Windows with Blender 5.0 the contained evaluation couldn't read
+the linked library (`C:\Users\RUNNER~1\AppData\Local\Temp\...\libs\lib1.blend`),
+so those objects were reported "couldn't verify", naming the library: fail-closed,
+never a value. On Windows with 4.2 and 4.5 the same objects WERE evaluated, so the
+cause is not established (not simply "AppContainer can't read user folders"; one
+untested hypothesis is the 8.3 short path form). The regression accepts, on Windows
+only, either values or a reason naming the unreadable library for every object.
+Copying the library closure into the throwaway folder for the evaluation (as the
+protected scan does) would remove the dependency; not built in this candidate.
 
 ### Tests (`tests/audit01_tests.py`, `tests/audit01_child.py`)
 Four groups: unit (26), runtime (9), scan (26), snapshot (11). The scan group
