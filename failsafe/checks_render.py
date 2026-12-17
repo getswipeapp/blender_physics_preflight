@@ -345,7 +345,7 @@ def c28_external_files(ctx, mk):
                               hint="Save the .blend, then scan again."))
                 continue
             checked += 1
-            if not os.path.isfile(p):
+            if not location.isfile(p):
                 out.append(mk(Status.FAIL,
                               "%s '%s'%s is missing on disk: %s"
                               % (kind, idb.name, label, p),
@@ -414,7 +414,7 @@ def _first_existing_ancestor(path):
     cur = path
     missing = []
     for _ in range(256):
-        if os.path.exists(cur):
+        if location.exists(cur):
             return cur, missing
         parent = os.path.dirname(cur)
         if parent == cur:
@@ -449,7 +449,7 @@ def c30_output_location(ctx, mk):
     if anc is None:
         return [mk(Status.FAIL, "The output drive or mount doesn't exist: %s" % folder,
                    hint="Point Output Properties > Output at a folder that exists.")]
-    if not os.path.isdir(anc):
+    if not location.isdir(anc):
         return [mk(Status.FAIL, "The output path goes through a FILE, not a folder "
                    "(%s), so no frame can be saved." % anc,
                    hint="Choose a different output folder.")]
@@ -510,7 +510,7 @@ def c31_existing_frames(ctx, mk):
         d = os.path.dirname(p)
         if d not in listing:
             try:
-                listing[d] = set(os.listdir(d)) if os.path.isdir(d) else set()
+                listing[d] = set(location.listdir(d)) if location.isdir(d) else set()
             except OSError:
                 return [mk(Status.UNKNOWN, "The output folder can't be read (%s)." % d)]
         if os.path.basename(p) in listing[d]:
@@ -549,7 +549,7 @@ def c32_linked_libraries(ctx, mk):
             out.append(mk(Status.UNKNOWN, "Library '%s' uses a relative path (%s) but "
                           "the .blend isn't saved." % (lib.name, lib.filepath),
                           hint="Save the .blend, then scan again."))
-        elif not os.path.isfile(p):
+        elif not location.isfile(p):
             out.append(mk(Status.FAIL, "Linked library '%s' is missing: %s"
                           % (lib.name, p),
                           hint="File > External Data > Find Missing Files, or "
@@ -865,7 +865,7 @@ def c35_compositor_outputs(ctx, mk):
         if anc is None:
             out.append(mk(Status.FAIL, "File Output node '%s': the drive or mount "
                           "doesn't exist (%s)." % (n.name, p)))
-        elif not os.path.isdir(anc):
+        elif not location.isdir(anc):
             out.append(mk(Status.FAIL, "File Output node '%s' writes through a FILE (%s): "
                           "every file fails to save, while the render still reports "
                           "success." % (n.name, anc),
@@ -935,7 +935,7 @@ def c36_disk_space(ctx, mk):
     except Exception as exc:
         return [mk(Status.UNKNOWN, "Couldn't resolve the output path: %s" % exc)]
     anc, _m = _first_existing_ancestor(os.path.dirname(os.path.normpath(target)))
-    if anc is None or not os.path.isdir(anc):
+    if anc is None or not location.isdir(anc):
         return []    # #30 reports an unusable output location
     try:
         free = location.disk_free(anc)    # AUDIT-01: the ORIGINAL drive
@@ -2084,8 +2084,7 @@ def image_floor_bytes(img):
             data = bytes(img.packed_file.data[:1 << 20])
         else:
             path = location.abspath(img.filepath, library=img.library)
-            with open(path, "rb") as fh:
-                data = fh.read(1 << 20)
+            data = location.read(path, 1 << 20)
     except Exception:
         return None
     dims = _header_dims(data)

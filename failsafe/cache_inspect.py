@@ -79,9 +79,9 @@ def _orig_link_or_none(path):
     if not location.mapped():
         return None
     try:
-        return os.path.islink(location.to_original(path))
+        return location.islink(path)
     except OSError:
-        return None
+        return True        # can't tell: treated like a link (size unknown)
 
 
 def _realpath(path):
@@ -510,12 +510,11 @@ def _orphan_logical_bytes(de):
         # check below and its shared blocks be wrongly treated as a single file's
         # bytes. os.stat() opens the file and reports the real link count on NTFS and
         # POSIX alike (review R34-2, surfaced by the Windows matrix).
-        src = de.path
         if location.mapped():
             # The mirror's copy is a single link; the ORIGINAL's count is the truth.
-            o = location.to_original(de.path)
-            src = o if os.path.lexists(o) else src
-        nlink = getattr(os.stat(src, follow_symlinks=False), "st_nlink", 0)
+            nlink = location.nlink(de.path)
+        else:
+            nlink = getattr(os.stat(de.path, follow_symlinks=False), "st_nlink", 0)
         # Require a CONFIRMED single link. Anything else — > 1 (shared blocks), or an
         # unknown/zero count (some FUSE/network mounts don't report nlink; a missing
         # attribute defaults to 0) — is unverified, so the logical size is withheld

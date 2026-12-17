@@ -361,11 +361,10 @@ def _existing_cache_hashes(path):
 
 def load_baseline(path):
     """Return the parsed baseline dict, or raise ValueError if missing/invalid."""
-    if not path or not os.path.isfile(path):
+    if not path or not location.isfile(path):
         raise ValueError("no baseline file")
     try:
-        with open(path, "r", encoding="utf-8") as fh:
-            data = json.load(fh)
+        data = json.loads(location.read(path, 16 << 20).decode("utf-8"))
     except (OSError, ValueError) as exc:
         raise ValueError("baseline unreadable: %s" % exc)
     if not isinstance(data, dict) or data.get("kind") != "baseline" \

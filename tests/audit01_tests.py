@@ -313,8 +313,25 @@ def audit01_unit_tests():
             ]
             disp = location.display(json.dumps({"p": os.path.join(mroot, "x")}))
             rows.append(json.loads(disp)["p"] == os.path.join(oroot, "x"))
+            # A look at an ORIGINAL goes to the parent; with no parent answering
+            # (stdin closed here) it raises, so the check can only be UNKNOWN.
+            real_stdin = sys.stdin
+            sys.stdin = open(os.devnull)
+            try:
+                location.isfile(os.path.join(oroot, "tex", "a.png"))
+                brokered = "answered locally"
+            except OSError:
+                brokered = "raised"
+            finally:
+                sys.stdin.close()
+                sys.stdin = real_stdin
+            local_ok = location.isdir(os.path.join(tmp, "w"))
         finally:
             location.clear()
+        add("location: a read of an original is asked of the parent (no answer -> "
+            "error, never a guess); the throwaway folder is read directly",
+            brokered == "raised" and local_ok is True, (brokered, local_ok),
+            ("raised", True))
         add("location: unmirrored paths read at the original, mirrored ones in the "
             "mirror, climbing paths mapped, outside paths untouched, display shows "
             "originals (also inside JSON)", all(rows), rows, "all True")

@@ -168,10 +168,18 @@ def build(context=None, frame_start=None, frame_end=None):
             rec["frame"] = frame
         if outside:
             rec["outside"] = True
-        if not os.path.isfile(abspath):
+        try:
+            present = location.isfile(abspath)
+        except OSError:
+            present = None
+        if present is None:
+            rec["reason"] = "could not be checked"
+            unknown.append(rec)
+            return
+        if not present:
             missing.append(rec)
             return
-        got = sha256_file(abspath)
+        got = location.sha256(abspath)
         if got is None:
             rec["reason"] = "could not be read (or changed while being read)"
             unknown.append(rec)

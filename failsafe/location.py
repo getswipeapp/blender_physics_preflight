@@ -18,6 +18,12 @@ mirror, so a check that reads the disk needs to know which copy is the truth:
   the checks that need them (#30, #35, #36) ask the parent Failsafe, which is not
   contained, about the original folder ("oracle"); when it can't answer, the check
   is UNKNOWN, never PASS;
+* every other look at an ORIGINAL (does a texture exist, list an output folder,
+  read an image header or the baseline sidecar, hash a file for the manifest) goes
+  through the same oracle (``exists`` ... ``sha256`` below): the parent reads, the
+  contained Blender never needs to. This is required on Windows, whose
+  AppContainer can't read the user's folders at all, and is used on every OS so
+  the same code is tested everywhere;
 * every path in a finding is shown as the original path.
 
 Outside a protected scan (the user's own session, the in-session checks) nothing
@@ -52,7 +58,9 @@ def set_map(mirror_root, original_root, mirror_file, original_file, mirrored=(),
     path that climbs above the project still lands inside it (and is mapped)."""
     global _MAP, _FACTS
     base = mirror_base or mirror_root
+    work = os.path.dirname(os.path.normpath(base))
     _MAP = {"mirror": mirror_root,
+            "local": sorted({_norm(work), _norm(os.path.realpath(work))}),
             "pairs": [(_norm(b), _norm(r)) for b, r in
                       {(base, mirror_root),
                        (os.path.realpath(base), os.path.realpath(mirror_root))}],
@@ -206,14 +214,113 @@ def answer(q):
     p = q.get("path") if isinstance(q, dict) else None
     if not isinstance(p, str) or not p:
         return {"error": "bad question"}
-    if q.get("q") == "w_ok":
-        return {"w_ok": bool(os.access(p, os.W_OK))}
-    if q.get("q") == "free":
-        try:
+    k = q.get("q")
+    try:
+        if k == "w_ok":
+            return {"w_ok": bool(os.access(p, os.W_OK))}
+        if k == "free":
             return {"free": int(shutil.disk_usage(p).free)}
-        except OSError as exc:
-            return {"error": "%s: %s" % (type(exc).__name__, exc)}
+        if k == "exists":
+            return {"v": os.path.exists(p)}
+        if k == "isfile":
+            return {"v": os.path.isfile(p)}
+        if k == "isdir":
+            return {"v": os.path.isdir(p)}
+        if k == "islink":
+            return {"v": os.path.islink(p)}
+        if k == "nlink":
+            return {"v": int(getattr(os.stat(p, follow_symlinks=False), "st_nlink", 0))}
+        if k == "listdir":
+            return {"v": os.listdir(p)}
+        if k == "read":
+            import base64
+            lim = q.get("limit")
+            lim = int(lim) if isinstance(lim, int) and 0 < lim <= (16 << 20) else 1 << 20
+            with open(p, "rb") as fh:
+                return {"v": base64.b64encode(fh.read(lim)).decode("ascii")}
+        if k == "sha256":
+            from .manifest import sha256_file
+            got = sha256_file(p)
+            return {"v": list(got)} if got else {"error": "unreadable"}
+    except OSError as exc:
+        return {"error": "%s: %s" % (type(exc).__name__, exc)}
     return {"error": "unknown question"}
+
+
+# ------------------------------------------------------- reads of the originals
+def _local(p):
+    """True when ``p`` is inside the throwaway folder (read it directly)."""
+    n = _norm(p)
+    return any(n == w or n.startswith(w.rstrip(os.sep) + os.sep) for w in _MAP["local"])
+
+
+def _remote(q, key, kind):
+    a = _ask(q)
+    v = a.get(key)
+    if not isinstance(v, kind):
+        raise OSError("no answer about %s" % q.get("path"))
+    return v
+
+
+def exists(p):
+    if _MAP is None or _local(p):
+        return os.path.exists(p)
+    return _remote({"q": "exists", "path": p}, "v", bool)
+
+
+def isfile(p):
+    if _MAP is None or _local(p):
+        return os.path.isfile(p)
+    return _remote({"q": "isfile", "path": p}, "v", bool)
+
+
+def isdir(p):
+    if _MAP is None or _local(p):
+        return os.path.isdir(p)
+    return _remote({"q": "isdir", "path": p}, "v", bool)
+
+
+def islink(p):
+    """Is the ORIGINAL of ``p`` a link? (the mirror has none)."""
+    if _MAP is None:
+        return os.path.islink(p)
+    return _remote({"q": "islink", "path": to_original(p)}, "v", bool)
+
+
+def nlink(p):
+    """The ORIGINAL's link count (0 when unknown)."""
+    if _MAP is None:
+        return getattr(os.stat(p, follow_symlinks=False), "st_nlink", 0)
+    return _remote({"q": "nlink", "path": to_original(p)}, "v", int)
+
+
+def listdir(p):
+    """os.listdir; raises OSError like it."""
+    if _MAP is None or _local(p):
+        return os.listdir(p)
+    return _remote({"q": "listdir", "path": p}, "v", list)
+
+
+def read(p, limit=1 << 20):
+    """Up to ``limit`` bytes of a file; raises OSError like open()."""
+    if _MAP is None or _local(p):
+        with open(p, "rb") as fh:
+            return fh.read(limit)
+    import base64
+    return base64.b64decode(_remote({"q": "read", "path": p,
+                                     "limit": int(min(limit, 16 << 20))}, "v", str))
+
+
+def sha256(p):
+    """(hex, size) of a file read whole, or None when it can't be read."""
+    if _MAP is None or _local(p):
+        from .manifest import sha256_file
+        return sha256_file(p)
+    try:
+        v = _remote({"q": "sha256", "path": p}, "v", list)
+    except OSError:
+        return None
+    return (v[0], v[1]) if len(v) == 2 else None
 
 
 # ------------------------------------------------------------------ session facts
