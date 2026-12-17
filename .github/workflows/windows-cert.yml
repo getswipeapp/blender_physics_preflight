@@ -46,9 +46,14 @@ jobs:
         run: |
           Write-Host "Downloading ${{ matrix.url }}"
           Invoke-WebRequest -Uri "${{ matrix.url }}" -OutFile blender.zip
-          New-Item -ItemType Directory -Force -Path blender_bin | Out-Null
-          Expand-Archive -Path blender.zip -DestinationPath blender_bin -Force
-          $exe = Get-ChildItem -Path blender_bin -Recurse -Filter blender.exe | Select-Object -First 1
+          # AUDIT-01: Blender goes under Program Files, as an installed Blender does.
+          # The protected scan's AppContainer can read Program Files without any
+          # permission change; a portable Blender in the user's own folders is
+          # refused by design (research/AUDIT01_ISOLATION_INVESTIGATION.md, E3).
+          $bb = Join-Path $env:ProgramFiles "FailsafeCI\blender_bin"
+          New-Item -ItemType Directory -Force -Path $bb | Out-Null
+          Expand-Archive -Path blender.zip -DestinationPath $bb -Force
+          $exe = Get-ChildItem -Path $bb -Recurse -Filter blender.exe | Select-Object -First 1
           if (-not $exe) { throw "blender.exe not found after extracting ${{ matrix.url }}" }
           "BLENDER=$($exe.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           Write-Host "Blender at: $($exe.FullName)"
