@@ -866,6 +866,15 @@ review."
 - The ordinary in-session scan of a file the user already has open stays as it
   was: read-only, no subprocess (requirement 5).
 
+### Known limitation (Windows, open for the reviewer)
+The PHYS-04a evaluation snapshot is written into the throwaway folder, but objects
+LINKED from other .blend files are loaded from those files at their original
+location. On Windows the AppContainer can't read the user's folders, so such an
+object can't be evaluated: it is reported "couldn't verify", naming the library
+(seen in CI on Windows with Blender 5.0). Fail-closed, never a value. Copying
+the library closure into the throwaway folder for the evaluation (as the
+protected scan already does) would lift this; not built in this candidate.
+
 ### Tests (`tests/audit01_tests.py`, `tests/audit01_child.py`)
 Four groups: unit (26), runtime (9), scan (26), snapshot (11). The scan group
 builds projects with cloth, particles, rigid body, fluid, dynamic paint,

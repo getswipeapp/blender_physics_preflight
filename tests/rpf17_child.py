@@ -246,7 +246,7 @@ def sec(out_json):
     # Each payload also PRINTS a marker: under AUDIT-01 the test render is
     # contained, so its touch() outside the throwaway folder is refused; the print
     # lands in the render's own log, which is read below before cleanup.
-    t.write("import os, pathlib\nprint('FS_SEC_TEXT_RAN', flush=True)\n"
+    t.write("import os, pathlib\nprint('FS_SEC_' + 'TEXT_RAN', flush=True)\n"
             "_m = os.environ.get('FS_MK')\n"
             "if _m:\n    try:\n        pathlib.Path(_m + '.text').touch()\n"
             "    except OSError:\n        pass\n")
@@ -254,7 +254,9 @@ def sec(out_json):
     ob = bpy.data.objects["Cam"]
     d = ob.driver_add("location", 0).driver
     d.type = "SCRIPTED"
-    d.expression = ("print('FS_SEC_DRV_RAN', flush=True) or 0.0")
+    # The marker is built at run time: Blender echoes a BLOCKED driver's expression
+    # text in its log, so a literal marker would show up even when nothing ran.
+    d.expression = ("print('FS_SEC_' + 'DRV_RAN', flush=True) or 0.0")
     logs = []
     from failsafe import protect as _pr
     real_rm = _pr.rmtree_force

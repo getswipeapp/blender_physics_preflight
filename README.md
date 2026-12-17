@@ -53,7 +53,7 @@ itself, **protected**: it copies the file, its linked libraries and their caches
 into a throwaway folder, and scans the copy in a Blender that the operating system
 stops from writing anywhere else (Linux Landlock, macOS sandbox, Windows
 AppContainer). Your project is then compared with how it was before; it is never
-written. A file given to Blender directly (`blender -b shot.blend ...`) is refused
+written. A file Blender itself opened (named before `--python-expr`) is refused
 with exit `2`: it was opened before Failsafe could protect it. `-Y` keeps the
 scanned file's own Python from running.
 

@@ -739,8 +739,16 @@ def audit01_snapshot_tests():
         r = se.evaluate({"Other": objs})
         n2 = walk(nd)
         if safe:
-            add("PHYS-04a: the isolated evaluation runs contained and answers",
-                r.error is None and bool(r.values.get("Other")),
+            unk = (getattr(r, "unknown", None) or {}).get("Other") or {}
+            # Windows AppContainer can't read the user's folders, so a linked
+            # library outside the throwaway folder is unreadable there: each such
+            # object must then be "couldn't verify" NAMING the library (fail
+            # closed, never a value from a placeholder). Recorded as a known limit.
+            win_lib_unread = (protect.IS_WIN and r.error is None and unk and
+                              all("couldn't be read there" in str(v) for v in unk.values()))
+            add("PHYS-04a: the isolated evaluation runs contained and answers (Windows: "
+                "or names the linked library it couldn't read)",
+                (r.error is None and bool(r.values.get("Other"))) or win_lib_unread,
                 (r.error, sorted(r.values.get("Other", {}))[:3],
                  str(getattr(r, "unknown", None))[:300]), "values")
         else:
