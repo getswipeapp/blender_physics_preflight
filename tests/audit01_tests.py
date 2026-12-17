@@ -171,6 +171,10 @@ def audit01_unit_tests():
         for f in (bf, cf):
             with open(f, "wb") as fh:
                 fh.write(b"A" * 4096)
+            # Whole-second times: macOS can only SET times to the microsecond, so
+            # a nanosecond mtime couldn't be restored exactly (CI, 5.0.1 macOS).
+            # Anyone rewriting a file can pick such a time just as easily.
+            os.utime(f, ns=(1700000000 * 10**9, 1700000000 * 10**9))
         proj = ps.Project(os.path.join(tmp, "pjw"), bf)
         proj.sigs[bf] = protect.copy_checked(bf, os.path.join(tmp, "pjw", "a.blend"))[0]
         proj.tree_sigs[os.path.join(pj, "cache")] = protect.mirror_tree(
@@ -747,8 +751,16 @@ def audit01_scan_tests():
                 fh.write(bytes([(c[0] ^ 0xFF) if c else 0]))
             os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns))
             return protect._sig(st) == protect._sig(os.stat(f))
+
+        def _whole_second_times(root):
+            # macOS sets times only to the microsecond; give every file a time
+            # that can be restored exactly (anyone rewriting a file can do this).
+            for dp, _d, fns in os.walk(root):
+                for fn in fns:
+                    os.utime(os.path.join(dp, fn), ns=(1700000000 * 10**9,) * 2)
         bd = os.path.join(tmp, "bind_a")
         shutil.copytree(nd, bd)
+        _whole_second_times(bd)
         top_b = os.path.join(bd, "top.blend")
         meta_same = []
 
@@ -770,6 +782,7 @@ def audit01_scan_tests():
             "metadata identical; refused: changed")
         bd2 = os.path.join(tmp, "bind_b")
         shutil.copytree(nd, bd2)
+        _whole_second_times(bd2)
         pb2 = ps.build(os.path.join(bd2, "top.blend"), bpy.app.binary_path,
                        tuple(bpy.app.version))
         try:
