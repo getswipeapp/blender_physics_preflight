@@ -292,6 +292,7 @@ def audit01_unit_tests():
         # location mapping
         mroot = os.path.join(tmp, "w", "m", "d", "d")
         oroot = os.path.join(tmp, "orig", "proj")
+        os.makedirs(mroot, exist_ok=True)
         location.set_map(mroot, oroot, os.path.join(mroot, "shot.blend"),
                          os.path.join(oroot, "shot.blend"),
                          ["shot.blend", "blendcache_shot"],
