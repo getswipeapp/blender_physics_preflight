@@ -12082,8 +12082,12 @@ def project_write_audit(ops=AUDIT_OPS):
         p_ = subprocess.run([bpy.app.binary_path, "-b", "--factory-startup",
                              "--python-expr", expr, "--", "--batch", pd, "--json"],
                             capture_output=True, timeout=900)
+        txt = p_.stdout.decode("utf-8", "replace")
         out["batch"] = {"returncode": p_.returncode,
-                        "op_diff": _tree_diff(a, _tree_snapshot(pd))}
+                        "op_diff": _tree_diff(a, _tree_snapshot(pd)),
+                        # the scan must really have happened (not a refusal)
+                        "protected_files": txt.count('"protected": true'),
+                        "refused": txt.count('"refused": true')}
         for variant in CRASH_VARIANTS:
             for how in ("", "_save"):
                 j = os.path.join(d, "crash_%s%s.json" % (variant, how))
@@ -12186,10 +12190,14 @@ def project_write_audit_tests():
         "snapshot paths use)", all(saved.values()), saved, "all written")
     b = a.get("batch") or {}
     bd = b.get("op_diff") or {}
-    add("TRIPWIRE (open finding, batch.py frozen under AUTO-05): a batch scan opens "
-        "each file, so Blender deletes its unbaked cache frames past the current "
-        "one; the batch removes exactly what an open removes, nothing else",
-        bd == opened, (len(bd), len(opened)), "same as open")
+    # Was a TRIPWIRE (the batch opened each file, so it removed exactly what an
+    # open removes). AUDIT-01 closed it: the batch now scans a contained copy.
+    add("AUDIT-01: the batch scan leaves every project file byte-identical, incl. "
+        "the unbaked cache frames an open of the original deletes (%d here)" % len(opened),
+        b.get("op_ok", True) is not False and bd == {} and bool(opened)
+        and (b.get("protected_files") or 0) >= 1 and not b.get("refused"),
+        (len(bd), len(opened), b.get("protected_files"), b.get("refused")),
+        "0 changes, scanned (and the open control does change files)")
     return out
 
 

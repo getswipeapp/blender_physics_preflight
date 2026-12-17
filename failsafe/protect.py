@@ -921,7 +921,7 @@ def already_contained():
     inherit it). Never trusted from the environment alone: the canary named in
     FAILSAFE_CONTAINED must be unwritable from here."""
     canary = os.environ.get(ENV_CONTAINED)
-    if not canary or not os.path.isdir(canary) or not os.access(canary, os.W_OK):
+    if not canary or not os.path.isdir(canary) or not _owner_writable(canary):
         # Only a folder this user may normally write to proves anything: a refused
         # write there can only be the containment.
         return False
@@ -936,6 +936,23 @@ def already_contained():
     except OSError:
         pass
     return False
+
+
+def _owner_writable(d):
+    """Does the folder's own permission say this user may write to it? Read from
+    the folder's mode and owner, not access(): macOS's sandbox answers access()
+    itself, so inside the containment it would say "no" for the wrong reason."""
+    if IS_WIN:
+        return os.access(d, os.W_OK)
+    try:
+        st = os.stat(d)
+    except OSError:
+        return False
+    if st.st_uid == os.getuid():
+        return bool(st.st_mode & stat.S_IWUSR)
+    if st.st_gid in os.getgroups():
+        return bool(st.st_mode & stat.S_IWGRP)
+    return bool(st.st_mode & stat.S_IWOTH)
 
 
 class Run:
