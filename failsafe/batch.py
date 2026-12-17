@@ -91,7 +91,11 @@ def build_child_argv(blender_bin, blend_file, strict=False, source_root=None,
         "print(%r + json.dumps(_data) + %r)\n"
         % (path_inject, base, verify_py, strict_py, _MARK_START, _MARK_END)
     )
-    argv = [blender_bin, "-b", blend_file]
+    # SEC-01: ``-Y`` (--disable-autoexec) BEFORE the file, so Blender never runs
+    # the scanned file's registered text blocks or Python drivers, even when the
+    # user's preferences turn "Auto Run Python Scripts" on. Scanning is
+    # read-only and never needs them.
+    argv = [blender_bin, "-b", "-Y", blend_file]
     if source_root:
         argv.append("--factory-startup")
     argv += ["--python-expr", expr]

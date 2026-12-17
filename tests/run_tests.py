@@ -1746,7 +1746,7 @@ def batch_isolation_tests():
     # mix clean / crashing / hanging / corrupt files.
     def make_runner(behaviour):
         def runner(argv, timeout):
-            blend = argv[2]  # [bin, "-b", blend, ...]
+            blend = next(a for a in argv if a.endswith(".blend"))  # [bin, "-b", "-Y", blend, ...]
             how = behaviour.get(os.path.basename(blend), "good")
             if how == "hang":
                 raise _sp.TimeoutExpired(cmd=argv, timeout=timeout)
@@ -1888,9 +1888,9 @@ def batch_isolation_tests():
 
     # child argv shape: isolated, reads the file, no --factory-startup for farm
     argv = batch.build_child_argv("blenderbin", "/shots/x.blend")
-    out.append(("iso child argv: background + file + python-expr",
-                argv[:3] == ["blenderbin", "-b", "/shots/x.blend"]
-                and "--python-expr" in argv, argv[:3], "bin -b file"))
+    out.append(("iso child argv: background + -Y (SEC-01) + file + python-expr",
+                argv[:4] == ["blenderbin", "-b", "-Y", "/shots/x.blend"]
+                and "--python-expr" in argv, argv[:4], "bin -b -Y file"))
     argv_src = batch.build_child_argv("b", "/x.blend", source_root="/src")
     out.append(("iso child argv: source mode adds --factory-startup",
                 "--factory-startup" in argv_src, "--factory-startup" in argv_src,
@@ -9372,18 +9372,8 @@ def followup_tripwire_tests():
     # PHYS-04c is CLOSED (rev 22): its tripwire is replaced by phys04c_tests and the
     # acceptance's multi-scene certification.
     # PHYS-04d is CLOSED (rev 22): its tripwire is replaced by phys04d_tests.
-    # SEC-01 (inventory §3a, found 2026-12-13): in the installed (render-farm) case the
-    # batch worker opens the scanned file WITHOUT -Y and without --factory-startup, so
-    # the user's own "Auto Run Python Scripts" preference applies and the file's
-    # scripts can run (runtime-confirmed on 5.2.3). batch.py is frozen under the
-    # AUTO-05 review, so the gap stays open and visible here; the fix replaces this
-    # tripwire with a real-Blender regression that a registered text block never runs.
-    argv_inst = batch.build_child_argv("blender", "f.blend")
-    out.append(("TRIPWIRE SEC-01 open: installed-case batch worker does not disable "
-                "auto-run (-Y absent, no --factory-startup)",
-                "-Y" not in argv_inst and "--disable-autoexec" not in argv_inst
-                and "--factory-startup" not in argv_inst,
-                [a for a in argv_inst if a.startswith("-")][:4], "no -Y"))
+    # SEC-01 is CLOSED (6af944c, consolidated into the AUDIT-01 candidate): its
+    # tripwire is replaced by sec01_regression_tests.
     return out
 
 
@@ -9535,19 +9525,19 @@ def guard02r_tests():
     return out
 
 
-def sec01_audit_tests():
-    """SEC-01 audit (2026-12-13): every place Failsafe launches Blender or loads a
-    .blend, run for real with the user's "Auto Run Python Scripts" preference ON.
-    The scanned file carries a registered text block and a Python driver that each
-    write a marker file when they run. A positive control (-y) proves the payload is
-    live, so a "did not run" result is not vacuous.
+def sec01_regression_tests():
+    """SEC-01 (fixed on rpf-sec01-fix, owner authorized 2026-12-14): Failsafe never
+    lets a scanned file's own Python run. Every place Failsafe launches Blender or
+    loads a .blend is run for real with the user's "Auto Run Python Scripts"
+    preference ON. The scanned file carries a registered text block and a Python
+    driver that each write a marker file when they run. A positive control (-y)
+    proves the payload is live, and each path is also shown to have actually done
+    its job, so "nothing ran" is never vacuous.
 
-    TRIPWIRE results record gaps that are still open: the batch worker in the
-    installed case (batch.py, frozen under AUTO-05), the --in-process batch (cli.py)
-    and the documented single-file command. FIX-MECHANISM results show, on every
-    version, that the planned fixes (-Y; open_mainfile(use_scripts=False)) stop
-    both payloads. The owner decides when the fix lands; until then, these
-    tripwires must flip when it does."""
+    Paths: the batch worker (installed and source-tree argv), the --in-process
+    batch (cli.py open_mainfile), the documented single-file command (with -Y),
+    and the GUARD-01 isolated child. Plus a static check that every documented
+    command passes -Y before the file."""
     import json
     import shutil
     import subprocess
@@ -9601,57 +9591,104 @@ def sec01_audit_tests():
 
         n = [0]
 
+        def markers(mk):
+            return {"text": os.path.exists(mk + ".text"),
+                    "driver": os.path.exists(mk + ".drv")}
+
         def launch(args):
             n[0] += 1
             mk = os.path.join(tmpd, "mk%d" % n[0])
-            env = dict(env_base, FS_MK=mk)
-            subprocess.run([binary] + list(args), env=env, capture_output=True,
-                           timeout=600)
-            return {"text": os.path.exists(mk + ".text"),
-                    "driver": os.path.exists(mk + ".drv")}
+            p_ = subprocess.run([binary] + list(args), env=dict(env_base, FS_MK=mk),
+                                capture_output=True, timeout=600)
+            return markers(mk), p_.stdout.decode("utf-8", "replace"), p_.returncode
 
         none = {"text": False, "driver": False}
         both = {"text": True, "driver": True}
         cli_expr = ("import sys; sys.path.insert(0, %r); import failsafe.cli as c; "
                     "c.main()" % ROOT)
 
-        got = launch(["-b", "-y", armed, "--python-expr", "pass"])
+        got, _o, _r = launch(["-b", "-y", armed, "--python-expr", "pass"])
         add("control: with -y the text block AND the driver run (the payload is live)",
             got == both, got, both)
 
-        argv_inst = batch.build_child_argv(binary, armed)
-        got = launch(argv_inst[1:])
-        add("TRIPWIRE open: the installed-case batch worker (batch.build_child_argv) "
-            "runs the file's scripts when auto-run is ON", got == both, got, both)
+        # Batch worker argv: -Y before the file, never -y, in every variant.
+        variants = [dict(), dict(strict=True), dict(verify_hashes=True),
+                    dict(source_root=ROOT), dict(source_root=ROOT, strict=True,
+                                                 verify_hashes=True)]
+        bad = []
+        for kw in variants:
+            av = batch.build_child_argv(binary, armed, **kw)
+            if not ("-Y" in av and av.index("-Y") < av.index(armed)
+                    and not ({"-y", "--enable-autoexec"} & set(av))):
+                bad.append((kw, av[:4]))
+        add("every batch worker argv passes -Y before the file and never -y",
+            not bad, bad, [])
 
-        argv_src = batch.build_child_argv(binary, armed, source_root=ROOT)
-        got = launch(argv_src[1:])
-        add("the source-tree batch worker (--factory-startup) runs nothing",
+        # Installed case: the real argv. In this isolated config the extension
+        # isn't installed, so the worker's import fails AFTER Blender has loaded
+        # the file. That load is exactly where the payload would run.
+        got, _o, _r = launch(batch.build_child_argv(binary, armed)[1:])
+        add("the installed-case batch worker runs neither the text block nor the "
+            "driver, with auto-run ON", got == none, got, none)
+
+        # Source-tree case through the REAL scan_file_isolated (only the env changes).
+        mk = os.path.join(tmpd, "mk_worker")
+
+        def wrun(argv, timeout):
+            p_ = subprocess.run(argv, env=dict(env_base, FS_MK=mk),
+                                capture_output=True, timeout=timeout)
+            return (p_.returncode, batch.decode_child_output(p_.stdout),
+                    batch.decode_child_output(p_.stderr))
+        res = batch.scan_file_isolated(armed, binary, source_root=ROOT, runner=wrun)
+        got = markers(mk)
+        add("the source-tree batch worker (real scan_file_isolated) runs nothing",
             got == none, got, none)
+        add("the batch worker did scan the file (the result above is not vacuous)",
+            "error" not in res and res.get("summary") is not None,
+            res.get("error") or sorted(res), "a summary, no error")
 
-        got = launch(["-b", "--python-expr", cli_expr, "--", "--batch", folder,
-                      "--in-process"])
-        add("TRIPWIRE open: the --in-process batch (cli.py open_mainfile) runs the "
-            "file's scripts when auto-run is ON", got == both, got, both)
+        # --in-process batch with NO -Y: the code fix alone must hold.
+        got, o, r = launch(["-b", "--python-expr", cli_expr, "--", "--batch", folder,
+                            "--in-process", "--json"])
+        add("the --in-process batch (cli.py open_mainfile) runs nothing with "
+            "auto-run ON and no -Y", got == none, got, none)
+        try:
+            j = json.loads(o[o.rfind("{", 0, o.index('"tool"')):o.rindex("}") + 1])
+            scanned = [os.path.basename(f.get("file", "")) for f in j.get("files", [])
+                       if "error" not in f]
+        except Exception as exc:
+            scanned = "unparsed: %s" % exc
+        add("the --in-process batch did scan the file (not vacuous)",
+            scanned == ["armed.blend"], scanned, ["armed.blend"])
 
-        got = launch(["-b", armed, "--python-expr", cli_expr])
-        add("TRIPWIRE open: the documented single-file command (blender -b f.blend "
-            "--python-expr ...cli.main()) runs the file's scripts when auto-run is ON",
-            got == both, got, both)
+        # The documented single-file command, exactly as README/--help give it.
+        got, _o, _r = launch(["-b", armed, "--python-expr", cli_expr, "--", "--json"])
+        add("control: WITHOUT -Y Blender runs the file's scripts before Failsafe "
+            "starts (why every documented command passes -Y)", got == both, got, both)
+        got, o, r = launch(["-b", "-Y", armed, "--python-expr", cli_expr, "--",
+                            "--json"])
+        add("the documented single-file command (blender -b -Y f.blend ...) runs "
+            "nothing with auto-run ON", got == none, got, none)
+        add("the documented command did scan the file (not vacuous)",
+            '"tool": "failsafe"' in o and r in (0, 1, 2), (r, '"tool": "failsafe"' in o),
+            "exit 0-2 and a JSON report")
 
-        got = launch(["-b", "-Y", armed, "--python-expr", "pass"])
-        add("FIX-MECHANISM: -Y before the file stops both", got == none, got, none)
-
-        got = launch(["-b", "-Y", "--python-expr", cli_expr, "--", "--batch", folder,
-                      "--in-process"])
-        add("FIX-MECHANISM: an in-process batch started with -Y runs nothing",
-            got == none, got, none)
-
-        got = launch(["-b", "--python-expr",
-                      "import bpy; bpy.ops.wm.open_mainfile(filepath=%r, load_ui=False, "
-                      "use_scripts=False); bpy.context.scene.frame_set(3)" % armed])
-        add("FIX-MECHANISM: open_mainfile(use_scripts=False) runs nothing, even with "
-            "auto-run ON", got == none, got, none)
+        # Every documented command passes -Y before the file.
+        from failsafe import cli as _cli
+        docs = {"README.md": open(os.path.join(ROOT, "README.md"), encoding="utf-8").read(),
+                "cli.py docstring": _cli.__doc__ or "", "cli --help": getattr(_cli, "_HELP", ""),
+                "CACHE_PORTABILITY_MANIFEST.md": open(os.path.join(
+                    ROOT, "research", "CACHE_PORTABILITY_MANIFEST.md"),
+                    encoding="utf-8").read()}
+        missing = []
+        for name, txt in docs.items():
+            for line in txt.splitlines():
+                if re.search(r"\bblender -b\b", line) and "factory-startup" not in line \
+                        and not re.search(r"blender -b -Y\b", line):
+                    missing.append((name, line.strip()[:60]))
+        add("every documented 'blender -b' command passes -Y first",
+            not missing and all(docs.values()), missing or [k for k, v in docs.items()
+                                                            if not v], [])
 
         # GUARD-01 child, through the REAL scene_eval.evaluate argv; only the
         # environment is changed (auto-run ON preferences + marker path).
@@ -9666,11 +9703,11 @@ def sec01_audit_tests():
                                 timeout=timeout)
             return p_.stdout.decode("utf-8", errors="replace"), p_.returncode
         r = se.evaluate({"Sec01Sim": [ob]}, runner=runner)
-        got = {"text": os.path.exists(mk + ".text"), "driver": os.path.exists(mk + ".drv")}
+        got = markers(mk)
         add("the GUARD-01 isolated child (real evaluate argv) runs neither the text "
             "block nor the driver, with auto-run ON", got == none and len(seen) >= 1,
             got, none)
-        add("the GUARD-01 child did run and answered (the result above is not vacuous)",
+        add("the GUARD-01 child did run and answered (not vacuous)",
             r.error is None and "--factory-startup" in (seen[0] if seen else []),
             (r.error, [a for a in (seen[0] if seen else []) if a.startswith("--f")]),
             "no error, --factory-startup")
@@ -12338,8 +12375,8 @@ EXPECTED_GROUP_COUNTS = {
     "particle_render_tests": 13,
     "phys04d_tests": 10,
     "phys04c_tests": 4,
-    "followup_tripwire_tests": 4,
-    "sec01_audit_tests": 11,
+    "followup_tripwire_tests": 3,
+    "sec01_regression_tests": 14,
     "rpf12b_volume_tests": 17,
     "render_readiness_tests": 26,
     "render_basics_tests": 23,
@@ -12354,7 +12391,7 @@ EXPECTED_GROUP_COUNTS = {
     "test_render_tests": 21,
     "profiles_tests": 12,
     "project_write_audit_tests": 17,
-}  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 1178
+}  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 1180
 
 
 
@@ -12484,7 +12521,7 @@ def main():
         ("phys04d_tests", phys04d_tests),
         ("phys04c_tests", phys04c_tests),
         ("followup_tripwire_tests", followup_tripwire_tests),
-        ("sec01_audit_tests", sec01_audit_tests),
+        ("sec01_regression_tests", sec01_regression_tests),
         ("render_readiness_tests", render_readiness_tests),
         ("render_basics_tests", render_basics_tests),
         ("output_physics_render_tests", output_physics_render_tests),
