@@ -239,6 +239,86 @@ def audit01_unit_tests():
             verdict.get("plain") == "written" and blend_ok and all(
                 v == "refused" for k, v in verdict.items() if k != "plain"),
             verdict, "only 'plain' written")
+        # Review round 2: check-then-use race. A link in the destination's PATH is
+        # re-pointed into a protected cache (a) right after the path check, (b)
+        # after the folder was opened and verified; (c) the verified folder itself
+        # is moved into the cache. POSIX: symlinks; Windows: junctions (no admin).
+        def _mk_link(link, target):
+            if IS_WIN:
+                subprocess.run(["cmd", "/c", "mklink", "/J", link, target],
+                               check=True, capture_output=True)
+            else:
+                os.symlink(target, link)
+
+        def _rm_link(link):
+            if IS_WIN:
+                os.rmdir(link)              # removes the junction, not its target
+            else:
+                os.unlink(link)
+
+        def _race(mode):
+            rd = tempfile.mkdtemp(prefix="fs_race_", dir=tmp)
+            good, cache = os.path.join(rd, "good"), os.path.join(rd, "cache")
+            os.makedirs(good)
+            os.makedirs(cache)
+            link = os.path.join(rd, "out")
+            _mk_link(link, good)
+            src = os.path.join(rd, "src.json")
+            with open(src, "w") as fh:
+                fh.write("{}")
+            info = {}
+
+            def swap(_d=None):
+                _rm_link(link)
+                _mk_link(link, cache)
+
+            def move(_d=None):
+                try:
+                    os.rename(good, os.path.join(cache, "moved"))
+                    info["moved"] = True
+                except OSError as exc:
+                    info["moved"] = "blocked: %s" % type(exc).__name__
+            orig = protect.check_export
+            if mode == "after_check":
+                def wrapped(*a, **k):
+                    r = orig(*a, **k)
+                    swap()
+                    return r
+                protect.check_export = wrapped
+            else:
+                protect._EXPORT_RACE_HOOK = swap if mode == "after_bind" else move
+            try:
+                protect.export_file(src, os.path.join(link, "manifest.json"), [],
+                                    [cache])
+                res = "written"
+            except protect.Refused:
+                res = "refused"
+            except OSError as exc:
+                res = "oserror: %s" % exc
+            finally:
+                protect.check_export = orig
+                protect._EXPORT_RACE_HOOK = None
+            in_cache = [f for _dp, _d, fs in os.walk(cache) for f in fs]
+            in_good = os.path.isfile(os.path.join(good, "manifest.json"))
+            return res, in_cache, in_good, info.get("moved")
+        r_a = _race("after_check")
+        add("the reviewer's race: a link in the manifest's path re-pointed into a "
+            "cache right after the path check -> refused, nothing in the cache "
+            "(98aee9e wrote into the cache)", r_a[0] == "refused" and r_a[1] == [],
+            r_a, "refused, cache empty")
+        r_b = _race("after_bind")
+        add("the link re-pointed after the folder was opened and verified -> the "
+            "file is created in the VERIFIED folder, nothing in the cache",
+            r_b[0] == "written" and r_b[1] == [] and r_b[2], r_b,
+            "written to the verified folder, cache empty")
+        r_c = _race("move_dir")
+        want_c = (r_c[3] is not True and r_c[0] == "written" and r_c[2]) if IS_WIN \
+            else (r_c[3] is True and r_c[0] == "refused")
+        add("the verified folder itself moved into the cache before the file is "
+            "created -> %s; nothing left in the cache" % (
+                "blocked by the held folder (Windows)" if IS_WIN
+                else "detected through the open folder and removed (refused)"),
+            want_c and r_c[1] == [], r_c, "cache empty")
         add("a same-size rewrite with the mtime restored (metadata unchanged) is "
             "caught, in a closure .blend and in a cache file",
             clean is None and meta_blind and bool(seen_blend) and bool(seen_cache)

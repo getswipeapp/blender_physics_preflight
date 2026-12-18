@@ -921,3 +921,31 @@ Discriminating checks against the frozen code (plain Python, run locally on the
 builder's Mac — not Blender): `76daf2b` accepts 5.2.999, 4.2.10 and "5.2"; misses a
 same-size rewrite with restored mtime in a .blend and in a cache file. The fixed
 code refuses / catches each. The Blender-level regressions run in CI.
+
+## Review round 2 (relayed 2026-12-18: preliminary independent review of `98aee9e` = NEEDS CHANGE)
+Version enforcement and content-change detection passed the reviewer's reproductions.
+Remaining blocker: `export_file` checked the destination by PATH and then created it
+by path, so a parent-folder link re-pointed into a cache in between made the
+manifest land there (`O_EXCL|O_NOFOLLOW` protect only the last component).
+`98aee9e` stays frozen; the fix is on `rpf-audit01-r3`.
+
+The export is now bound to the folder it is created in, not to its path:
+- **POSIX (Linux, macOS):** the destination folder is opened once (`dfd`). It is
+  judged by walking up from that open folder through `..` (`openat`), the file is
+  created with `openat(dfd, name, O_CREAT|O_EXCL|O_NOFOLLOW)`, and after writing
+  the chain is judged again through the same `dfd` (catches the folder itself being
+  moved into a cache) and the name is checked to still be the written file. On any
+  failure the file is removed through `dfd`.
+- **Windows:** the destination folder is held open without delete sharing (it and
+  the folders above it can't be renamed while held), its final path (links and
+  junctions resolved) is judged and used to create the file (`CREATE_NEW`, reparse
+  point not followed); the created file's own handle must show it in that folder,
+  else it is deleted through the handle.
+- After the export, the scan re-verifies the whole project once more
+  (`Project.changed`, cache listings included).
+
+Regressions (unit group, all three OSes; Windows uses junctions): link re-pointed
+right after the path check (`98aee9e` wrote into the cache; now refused); link
+re-pointed after the folder was opened (written into the verified folder, cache
+empty); the verified folder moved into the cache (POSIX: detected and removed;
+Windows: the move is blocked by the held folder).

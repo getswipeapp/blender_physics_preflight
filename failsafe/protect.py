@@ -1557,31 +1557,189 @@ def check_export(dst, files=(), dirs=()):
     return dst
 
 
-def export_file(src, dst, files=(), dirs=()):
-    """Copy ``src`` (inside the throwaway folder) to ``dst`` after ``check_export``,
-    creating it exclusively (never replacing anything, never following a link at
-    ``dst``). Raises Refused or OSError; a partial file is removed."""
-    dst = check_export(dst, files, dirs)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | \
-        getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(dst, flags, 0o644)
-    ok = False
+# Test hook: called (with the destination) after the destination folder has been
+# opened and verified and before the file is created in it. The regressions use
+# it to swap links / move folders inside that window.
+_EXPORT_RACE_HOOK = None
+
+
+def _prot_idents(dirs):
+    out = {}
+    for d in dirs:
+        try:
+            out[_ident(os.stat(d))] = d
+        except OSError:
+            continue
+    return out
+
+
+def _refuse_inside(dst, prot):
+    raise Refused(R_EXPORT % ("%s is inside %s, which is part of the project or "
+                              "Failsafe's throwaway folder" % (dst, prot)))
+
+
+def _posix_chain_check(dfd, prot, dst):
+    """Walk from the OPEN folder ``dfd`` up to the root through ``..`` (openat), so
+    what is judged is the folder the file is created in, not a path that can be
+    re-pointed. Refuses if any folder on the way is a protected one."""
+    cur = os.dup(dfd)
     try:
-        with open(src, "rb") as fh:
-            while True:
-                b = fh.read(1 << 20)
-                if not b:
-                    break
-                os.write(fd, b)
-        ok = True
+        while True:
+            st = os.fstat(cur)
+            if _ident(st) in prot:
+                _refuse_inside(dst, prot[_ident(st)])
+            up = os.open("..", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0),
+                         dir_fd=cur)
+            st_up = os.fstat(up)
+            os.close(cur)
+            cur = up
+            if _ident(st_up) == _ident(st):
+                break
     finally:
-        os.close(fd)
-        if not ok:
-            try:
-                os.unlink(dst)
-            except OSError:
-                pass
+        os.close(cur)
+
+
+def _export_posix(src, dst, prot):
+    parent, name = os.path.split(dst)
+    dfd = os.open(parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        _posix_chain_check(dfd, prot, dst)
+        if _EXPORT_RACE_HOOK:
+            _EXPORT_RACE_HOOK(dst)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(name, flags, 0o644, dir_fd=dfd)   # created IN the verified folder
+        ok = False
+        try:
+            with open(src, "rb") as fh:
+                while True:
+                    b = fh.read(1 << 20)
+                    if not b:
+                        break
+                    os.write(fd, b)
+            # The folder may have been MOVED meanwhile (into a cache): judge it again
+            # through the same open folder, and check the name still is this file.
+            _posix_chain_check(dfd, prot, dst)
+            if _ident(os.stat(name, dir_fd=dfd, follow_symlinks=False)) != \
+                    _ident(os.fstat(fd)):
+                raise Refused(R_EXPORT % ("%s was replaced while it was written" % dst))
+            ok = True
+        finally:
+            os.close(fd)
+            if not ok:
+                try:
+                    os.unlink(name, dir_fd=dfd)
+                except OSError:
+                    pass
+    finally:
+        os.close(dfd)
     return dst
+
+
+def _win_final_path(k32, h):
+    import ctypes
+    buf = ctypes.create_unicode_buffer(32768)
+    n = k32.GetFinalPathNameByHandleW(h, buf, 32768, 0)
+    if not n or n >= 32768:
+        raise OSError(ctypes.get_last_error(), "GetFinalPathNameByHandleW failed")
+    p = buf.value
+    if p.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + p[8:]
+    if p.startswith("\\\\?\\"):
+        return p[4:]
+    return p
+
+
+def _win_chain_check(path, prot, dst):
+    p = path
+    while True:
+        ident = _ident(os.stat(p))
+        if ident in prot:
+            _refuse_inside(dst, prot[ident])
+        up = os.path.dirname(p)
+        if up == p:
+            break
+        p = up
+
+
+def _export_win(src, dst, prot):
+    """Windows: hold the destination folder open WITHOUT delete sharing (so it and
+    the folders above it can't be renamed or replaced while held), create the file
+    by the folder's FINAL path (junctions and links already resolved, so re-pointing
+    one in the given path no longer matters), then check from the created file's own
+    handle that it is in that folder; otherwise delete it through the handle."""
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateFileW.restype = wintypes.HANDLE
+    k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                                ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD,
+                                wintypes.HANDLE]
+    k32.GetFinalPathNameByHandleW.argtypes = [wintypes.HANDLE, wintypes.LPWSTR,
+                                              wintypes.DWORD, wintypes.DWORD]
+    k32.SetFileInformationByHandle.argtypes = [wintypes.HANDLE, ctypes.c_int,
+                                               ctypes.c_void_p, wintypes.DWORD]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    invalid = wintypes.HANDLE(-1).value
+    parent, name = os.path.split(dst)
+    hd = k32.CreateFileW(parent, 0x80, 0x1 | 0x2, None, 3, 0x02000000, None)
+    if hd in (None, invalid):
+        raise OSError(ctypes.get_last_error(), "can't open %s" % parent)
+    try:
+        dpath = _win_final_path(k32, hd)
+        _win_chain_check(dpath, prot, dst)
+        if _EXPORT_RACE_HOOK:
+            _EXPORT_RACE_HOOK(dst)
+        target = os.path.join(dpath, name)
+        # GENERIC_WRITE | DELETE | FILE_READ_ATTRIBUTES; no sharing; CREATE_NEW;
+        # FILE_FLAG_OPEN_REPARSE_POINT (never through a link at the name).
+        hf = k32.CreateFileW("\\\\?\\" + target if not target.startswith("\\\\")
+                             else target, 0x40000000 | 0x00010000 | 0x80, 0, None, 1,
+                             0x00200000 | 0x80, None)
+        if hf in (None, invalid):
+            raise OSError(ctypes.get_last_error(), "can't create %s" % dst)
+        fd = msvcrt.open_osfhandle(hf, os.O_WRONLY | getattr(os, "O_BINARY", 0))
+        ok = False
+        try:
+            with open(src, "rb") as fh:
+                while True:
+                    b = fh.read(1 << 20)
+                    if not b:
+                        break
+                    os.write(fd, b)
+            fpath = _win_final_path(k32, hf)
+            if os.path.normcase(os.path.dirname(fpath)) != os.path.normcase(dpath):
+                raise Refused(R_EXPORT % ("%s was created outside the checked folder "
+                                          "(%s)" % (dst, fpath)))
+            _win_chain_check(os.path.dirname(fpath), prot, dst)
+            ok = True
+        finally:
+            if not ok:
+                one = ctypes.c_ubyte(1)        # FILE_DISPOSITION_INFO.DeleteFile
+                k32.SetFileInformationByHandle(hf, 4, ctypes.byref(one), 1)
+            os.close(fd)
+    finally:
+        k32.CloseHandle(hd)
+    return dst
+
+
+def export_file(src, dst, files=(), dirs=()):
+    """Copy ``src`` (inside the throwaway folder) to ``dst`` outside the containment.
+
+    ``check_export`` first (no overwrite, no protected destination). Then the
+    destination FOLDER is opened once and everything after is bound to that open
+    folder, not to its path: it is judged by walking up from the open folder, the
+    file is created in it exclusively (POSIX: ``openat`` with O_EXCL|O_NOFOLLOW;
+    Windows: the held folder's final path, see ``_export_win``), and the folder is
+    judged again after writing. Re-pointing a link in the path, or moving the folder
+    into a cache, can't make the file land in a protected folder: either it is
+    created in the verified folder or it is removed and the export refused.
+    Raises Refused or OSError."""
+    dst = check_export(dst, files, dirs)
+    prot = _prot_idents(dirs)
+    if IS_WIN:
+        return _export_win(src, dst, prot)
+    return _export_posix(src, dst, prot)
 
 
 # ===================================================================== entry

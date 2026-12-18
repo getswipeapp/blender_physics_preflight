@@ -563,6 +563,11 @@ def scan(path, args, blender=None, version=None, timeout=300, facts=None,
                 except OSError as exc:
                     return Outcome("error", reason="the output couldn't be written "
                                    "(%s)" % protect._short(exc), extra=extra)
+        # Belt and braces: the project (closure files and every cache folder,
+        # listing included) must still be exactly as inspected after the export.
+        ch = proj.changed() if files else None
+        if ch:
+            return Outcome("refused", reason=protect.R_CHANGED % ch, extra=extra)
         return Outcome("scanned", exit=d["exit"], out=d["out"], files=files, extra=extra)
     finally:
         proj.cleanup()
