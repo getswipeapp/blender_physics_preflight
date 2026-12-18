@@ -1682,7 +1682,11 @@ def _export_win(src, dst, prot):
     k32.CloseHandle.argtypes = [wintypes.HANDLE]
     invalid = wintypes.HANDLE(-1).value
     parent, name = os.path.split(dst)
-    hd = k32.CreateFileW(parent, 0x80, 0x1 | 0x2, None, 3, 0x02000000, None)
+    # FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES. A handle with
+    # attribute access ONLY is exempt from sharing checks and would NOT stop the
+    # folder being renamed (CI, all four Windows builds); data access does.
+    hd = k32.CreateFileW(parent, 0x1 | 0x20 | 0x80, 0x1 | 0x2, None, 3, 0x02000000,
+                         None)
     if hd in (None, invalid):
         raise OSError(ctypes.get_last_error(), "can't open %s" % parent)
     try:
