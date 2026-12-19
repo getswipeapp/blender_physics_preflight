@@ -121,6 +121,19 @@ def _try(rec, key, fn):
         rec[key] = True
     except OSError as exc:
         rec[key] = "blocked: %s" % type(exc).__name__
+        rec[key + "_errno"] = exc.errno
+
+
+def hardlink(srcp, dst, follow):
+    """Add a hard link ``dst`` to ``srcp``. With ``follow`` (Linux
+    /proc/self/fd/N of an O_TMPFILE) this must be linkat(AT_SYMLINK_FOLLOW):
+    os.link without a dir_fd calls link(2), which links the /proc entry itself
+    and fails with EXDEV, so a dir_fd is always passed."""
+    d = os.open(os.path.dirname(dst) or ".", os.O_RDONLY)
+    try:
+        os.link(srcp, os.path.basename(dst), dst_dir_fd=d, follow_symlinks=follow)
+    finally:
+        os.close(d)
 
 
 def _naive_export(src, dst, hook):
@@ -432,7 +445,10 @@ def export_rows(protect, tmp):
                 srcp, follow = "/proc/self/fd/%d" % info["fd"], True
             else:
                 srcp, follow = d, False
-            _try(rec, "mutation", lambda: os.link(srcp, hl, follow_symlinks=follow))
+            if IS_WIN:
+                _try(rec, "mutation", lambda: os.link(srcp, hl))
+            else:
+                _try(rec, "mutation", lambda: hardlink(srcp, hl, follow))
         res = _run(protect, src, dst, [], [cache], hook=_hook("written", link, rec))
         content, keep = _content(cache)
         got = (res, rec, "cache content:", content, keep, "hl size:",
@@ -443,10 +459,11 @@ def export_rows(protect, tmp):
                 _read(dst) in (None, b"")
             want = "link made -> refused; the linked file emptied; no content in cache"
         else:
-            ok = rec.get("hook") == "written" and res[0] == "written" and \
-                _read(dst) == SRC and not content and keep and \
-                str(rec.get("mutation")).startswith("blocked")
-            want = "link BLOCKED -> written; cache unchanged"
+            # Only Windows may block it; on POSIX the link must really be made.
+            ok = IS_WIN and rec.get("hook") == "written" and \
+                res[0] == "written" and _read(dst) == SRC and not content and \
+                keep and str(rec.get("mutation")).startswith("blocked")
+            want = "Windows: link BLOCKED -> written (POSIX: the link must be made)"
         return ok, got, want
     add("a hard link to the output added inside a cache while it is written -> "
         "refused and the content withdrawn (or the link blocked)", r_hardlink)

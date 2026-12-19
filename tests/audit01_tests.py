@@ -892,6 +892,9 @@ def audit01_scan_tests():
         # is refused, Failsafe's file is emptied (so the cache holds no manifest
         # content), the outcome names what is left AND that the project changed,
         # and every original cache file is byte-identical.
+        if HERE not in sys.path:
+            sys.path.insert(0, HERE)
+        import audit01_export
         hl_dir = os.path.join(simd, "blendcache_sim")
         hl = os.path.join(hl_dir, "zz_hardlink.json")
         hl_dst = os.path.join(tmp, "hl_manifest.json")
@@ -908,10 +911,14 @@ def audit01_scan_tests():
             else:
                 sp, follow = d, False
             try:
-                os.link(sp, hl, follow_symlinks=follow)
+                if IS_WIN:
+                    os.link(sp, hl)
+                else:
+                    audit01_export.hardlink(sp, hl, follow)
                 hl_rec["mutation"] = True
             except OSError as exc:
                 hl_rec["mutation"] = "blocked: %s" % type(exc).__name__
+                hl_rec["errno"] = exc.errno
         s_hl = walk(simd)
         protect._EXPORT_RACE_HOOK = _hl
         try:
@@ -931,9 +938,10 @@ def audit01_scan_tests():
             want_hl = ("refused; the cache's extra name EMPTY; every original cache "
                        "file identical; the outcome says the project changed")
         else:
-            ok_hl = (hl_rec.get("hook") == "written" and o_hl.status == "scanned" and
-                     orig_same and extra_hl == [])
-            want_hl = "link blocked -> scanned, project unchanged"
+            # Only Windows may block it; on POSIX the link must really be made.
+            ok_hl = (IS_WIN and hl_rec.get("hook") == "written" and
+                     o_hl.status == "scanned" and orig_same and extra_hl == [])
+            want_hl = "Windows: link blocked -> scanned (POSIX: must be made)"
         try:
             os.unlink(hl)
         except OSError:
