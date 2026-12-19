@@ -499,19 +499,25 @@ def scan(path, args, blender=None, version=None, timeout=300, facts=None,
         return Outcome("refused", reason=exc.reason)
     except CantOpen as exc:
         return Outcome("error", reason=str(exc))
-    # Outputs written outside the containment (the manifest) may not land in or
-    # on the project: checked before anything runs, and again when written.
-    # The protected identities are taken HERE, once, right after inspection and
-    # mirroring, and kept: renaming a cache later can't make it unprotected.
+    # From here on the throwaway project exists: EVERY way out of this function
+    # (return, refusal, unexpected exception) goes through the ``finally`` below,
+    # which removes it exactly once.
     try:
-        guard = protect.ExportGuard(list(proj.files) + list(proj.inputs),
-                                    list(proj.caches) + [proj.work])
-        for dst in (outputs or {}).values():
-            protect.check_export(dst, guard=guard)
-    except protect.Refused as exc:
-        proj.cleanup()
-        return Outcome("refused", reason=exc.reason)
-    try:
+        # Outputs written outside the containment (the manifest) may not land in
+        # or on the project: checked before anything runs, and again when
+        # written. The protected identities are taken HERE, once, right after
+        # inspection and mirroring, and kept: renaming a cache later can't make
+        # it unprotected. A folder that can't be read is a refusal, not a crash.
+        try:
+            guard = protect.ExportGuard(list(proj.files) + list(proj.inputs),
+                                        list(proj.caches) + [proj.work])
+            for dst in (outputs or {}).values():
+                protect.check_export(dst, guard=guard)
+        except protect.Refused as exc:
+            return Outcome("refused", reason=exc.reason)
+        except OSError as exc:
+            return Outcome("refused", reason=protect.R_EXPORT % (
+                "a project folder couldn't be checked (%s)" % protect._short(exc)))
         code = _copy_code(proj.work)
         outdir = os.path.join(proj.work, "out")
         tmp = os.path.join(proj.work, "tmp")

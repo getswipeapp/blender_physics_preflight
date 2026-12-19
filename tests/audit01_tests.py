@@ -1034,6 +1034,80 @@ def audit01_scan_tests():
             "refused directly (before anything runs) and after Blender ran (link "
             "re-pointed at it); nothing in the cache, originals intact", ok_bm,
             bm_res, "refused both ways, cache folder empty, originals identical")
+        # Review round 6: the protected-folder guard fails while it is being
+        # taken (a folder can't be opened). The scan must end in a defined
+        # refusal with the reason, and the throwaway project must be removed
+        # EXACTLY once, with and without a manifest requested.
+        gi_rows = {}
+        orig_build, orig_guard = ps.build, protect.ExportGuard
+
+        class _FailingGuard:
+            def __init__(self, *a, **k):
+                raise PermissionError(13, "Permission denied (simulated)",
+                                      "blendcache_sim")
+        for want_man in (True, False):
+            rec = {"cleanups": 0, "work": None}
+
+            def _counting_build(*a, rec=rec, **k):
+                pj = orig_build(*a, **k)
+                rec["work"] = pj.work
+                real_cleanup = pj.cleanup
+
+                def _cleanup():
+                    rec["cleanups"] += 1
+                    return real_cleanup()
+                pj.cleanup = _cleanup
+                return pj
+            ps.build = _counting_build
+            protect.ExportGuard = _FailingGuard
+            try:
+                try:
+                    if want_man:
+                        o_gi = _scan(blend, args=["--json", "--manifest",
+                                                  "@OUT@/manifest.json"],
+                                     outputs={"manifest.json":
+                                              os.path.join(tmp, "gi_manifest.json")})
+                    else:
+                        o_gi = _scan(blend)
+                    res = (o_gi.status, o_gi.reason)
+                except Exception as exc:          # escaped: the bug being fixed
+                    res = ("escaped", "%s: %s" % (type(exc).__name__, exc))
+            finally:
+                ps.build, protect.ExportGuard = orig_build, orig_guard
+            gi_rows["manifest" if want_man else "no manifest"] = {
+                "result": res, "cleanups": rec["cleanups"],
+                "throwaway removed": rec["work"] is not None and
+                not os.path.exists(rec["work"]),
+                "manifest written": os.path.lexists(
+                    os.path.join(tmp, "gi_manifest.json"))}
+        ok_gi = all(r["result"][0] == "refused" and "couldn't be checked" in
+                    r["result"][1] and "Permission denied" in r["result"][1] and
+                    r["cleanups"] == 1 and r["throwaway removed"] and
+                    not r["manifest written"] for r in gi_rows.values())
+        # The real guard: an unreadable protected folder (Linux opens each
+        # protected folder) is a Refused, never a raw PermissionError.
+        real_gi = "n/a (only Linux opens protected folders)"
+        if IS_LINUX and os.geteuid() != 0:
+            ud = os.path.join(tmp, "gi_unreadable")
+            os.makedirs(ud)
+            os.chmod(ud, 0)
+            try:
+                protect.ExportGuard([], [ud])
+                real_gi = "no refusal"
+            except protect.Refused as exc:
+                real_gi = ("Refused", exc.reason[-120:])
+            except Exception as exc:
+                real_gi = ("escaped", type(exc).__name__)
+            finally:
+                os.chmod(ud, 0o755)
+            ok_gi = ok_gi and real_gi[0] == "Refused" and "can't be opened" in \
+                real_gi[1]
+        add("the protected-folder guard fails while being taken: a defined refusal "
+            "with the reason, the throwaway project removed exactly once (with and "
+            "without a manifest); an unreadable protected folder is a refusal",
+            ok_gi, (gi_rows, "real guard:", real_gi),
+            "refused 'couldn't be checked (Permission denied)'; cleanups == 1; "
+            "throwaway removed; no manifest; Linux: Refused 'can't be opened'")
         # Review round 4, finding 2, the WHOLE outcome: a link in the manifest's
         # path is re-pointed after the folder was opened. The manifest is written
         # complete in the verified folder; the scan returns THAT location and

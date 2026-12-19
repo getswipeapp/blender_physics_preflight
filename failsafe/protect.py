@@ -1659,7 +1659,11 @@ class ExportGuard:
                 raise Refused(R_EXPORT % ("%s can't be checked (%s)" % (d, _short(exc))))
             self.dirs[_ident(st)] = d
             if IS_LINUX:
-                fd = os.open(d, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+                try:
+                    fd = os.open(d, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+                except OSError as exc:
+                    raise Refused(R_EXPORT % ("%s can't be opened to check where it "
+                                              "is (%s)" % (d, _short(exc))))
                 try:
                     if _ident(os.fstat(fd)) != _ident(st):
                         raise Refused(R_EXPORT % ("%s changed while it was checked" % d))
