@@ -1514,8 +1514,20 @@ def overlap_check(originals, allow):
 # What the code does, on every platform:
 #  * Protected folders are recognised by the identity they had right after the
 #    project was inspected (``ExportGuard``); a protected folder that can't be
-#    re-established, or one that appeared, refuses. The exact path of a protected
-#    folder that did not exist is refused too.
+#    re-established, or one that appeared, refuses. A protected folder protects
+#    every folder INSIDE it too: those are listed by identity whenever the
+#    destination is judged, so another name for one of them (a bind mount, a
+#    mounted volume) is recognised, and on Linux the destination's place inside
+#    its filesystem (mountinfo) is compared as well, which also covers a folder
+#    hidden under another mount. Any of it that can't be established refuses.
+#  * A protected folder that did not exist can't be occupied: its exact path is
+#    refused, and so is creating its name in the folder actually opened when that
+#    folder is its parent (by the parent's identity at inspection and now), right
+#    before the name is created, whatever path led there.
+#  * Not recognised (stated boundary): a filesystem that re-exports a folder
+#    under NEW identities (a FUSE pass-through such as bindfs, a network share of
+#    a local folder). Writes through it into a cache are caught only by the
+#    protected scan's final re-verification of the project.
 #  * The file is created only inside the destination folder that was opened and
 #    judged, never through a link and never over an existing entry.
 #  * Before reporting success: every byte was written, the file has exactly one
@@ -1556,25 +1568,104 @@ def _norm_path(p):
     return os.path.normcase(p) if IS_WIN or IS_MAC else p
 
 
+def _unescape_mountinfo(b):
+    out = bytearray()
+    i = 0
+    while i < len(b):
+        if b[i:i + 1] == b"\\" and len(b) >= i + 4 and b[i + 1:i + 4].isdigit():
+            out.append(int(b[i + 1:i + 4], 8))
+            i += 4
+        else:
+            out.append(b[i])
+            i += 1
+    return os.fsdecode(bytes(out))
+
+
+def _linux_fs_location(fd):
+    """Where the open folder ``fd`` is INSIDE its filesystem, whatever mount it
+    was reached through: (filesystem id "major:minor" from mountinfo, path from
+    that filesystem's own root). A bind mount of a sub-folder shows that folder
+    under another path and its ``..`` leads out of the mount, so walking ``..``
+    can't tell what it is inside; this can. Raises Refused if it can't be
+    established."""
+    import posixpath
+    try:
+        mnt = None
+        with open("/proc/self/fdinfo/%d" % fd, "rb") as fh:
+            for line in fh:
+                if line.startswith(b"mnt_id:"):
+                    mnt = line.split()[1]
+                    break
+        found = None
+        if mnt is not None:
+            with open("/proc/self/mountinfo", "rb") as fh:
+                for line in fh:
+                    parts = line.split()
+                    if parts and parts[0] == mnt:
+                        found = parts
+                        break
+        here = os.readlink("/proc/self/fd/%d" % fd)
+        same = here.startswith("/") and _ident(os.stat(here)) == _ident(os.fstat(fd))
+    except (OSError, ValueError, IndexError):
+        found, same = None, False
+    if found is None or len(found) < 5 or not same:
+        raise Refused(R_EXPORT % ("which filesystem folder the destination is in "
+                                  "can't be established (/proc), so Failsafe can't "
+                                  "tell whether it is inside the project"))
+    dev, root, mp = found[2].decode(), _unescape_mountinfo(found[3]), \
+        _unescape_mountinfo(found[4])
+    if mp != "/" and here != mp and not here.startswith(mp + "/"):
+        raise Refused(R_EXPORT % ("which filesystem folder %s is can't be "
+                                  "established" % here))
+    rel = here[len(mp):] if mp != "/" else here
+    return dev, posixpath.normpath(root.rstrip("/") + "/" + rel.lstrip("/"))
+
+
+def _fs_inside(loc, prot):
+    """True if filesystem location ``loc`` is, or is inside, ``prot``."""
+    return loc[0] == prot[0] and (prot[1] == "/" or loc[1] == prot[1] or
+                                  loc[1].startswith(prot[1].rstrip("/") + "/"))
+
+
 class ExportGuard:
     """The protected folders' and files' identities, taken once at a trusted
     moment (right after the project was inspected and mirrored) and kept, so that
     renaming or deleting a protected folder later can't make it unprotected.
-    Raises Refused if a protected entry can't be checked."""
+    Raises Refused if a protected entry can't be checked.
+
+    A protected folder protects everything INSIDE it, by identity too: the
+    folders inside it are listed (by identity) whenever a destination is judged,
+    so a destination reached through another name for one of them (a bind mount,
+    a mounted volume) is still recognised; on Linux the destination's place in its
+    filesystem is also compared with each protected folder's (mountinfo), which
+    also covers a folder hidden under another mount."""
 
     def __init__(self, files=(), dirs=()):
         self.dirs = {}       # identity -> path
-        self.absent = []     # (path, normalised path) of folders that don't exist
+        self.fsloc = []      # Linux: (filesystem location, path) of each protected folder
+        # Folders that don't exist: (path, normalised path, nearest existing
+        # folder above it, that folder's identity, the folded name of the first
+        # missing part below it). Creating that name there would occupy the
+        # protected path.
+        self.absent = []
         self.files = []      # (folder identity, folded name, path)
         for d in dirs:
             try:
                 st = os.stat(d)
             except FileNotFoundError:
-                self.absent.append((d, _norm_path(d)))
+                self.absent.append(self._absent_entry(d))
                 continue
             except OSError as exc:
                 raise Refused(R_EXPORT % ("%s can't be checked (%s)" % (d, _short(exc))))
             self.dirs[_ident(st)] = d
+            if IS_LINUX:
+                fd = os.open(d, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+                try:
+                    if _ident(os.fstat(fd)) != _ident(st):
+                        raise Refused(R_EXPORT % ("%s changed while it was checked" % d))
+                    self.fsloc.append((_linux_fs_location(fd), d))
+                finally:
+                    os.close(fd)
         for f in files:
             try:
                 st = os.stat(os.path.dirname(os.path.abspath(f)))
@@ -1582,6 +1673,25 @@ class ExportGuard:
                 raise Refused(R_EXPORT % ("the folder of %s can't be checked (%s)"
                                           % (f, _short(exc))))
             self.files.append((_ident(st), _fold(os.path.basename(f)), f))
+
+    @staticmethod
+    def _absent_entry(d):
+        a = os.path.abspath(d)
+        first = os.path.basename(a)
+        up = os.path.dirname(a)
+        while True:
+            try:
+                st = os.stat(up)
+                break
+            except (FileNotFoundError, NotADirectoryError):
+                if os.path.dirname(up) == up:
+                    raise Refused(R_EXPORT % ("no folder above %s exists" % d))
+                first = os.path.basename(up)
+                up = os.path.dirname(up)
+            except OSError as exc:
+                raise Refused(R_EXPORT % ("the folder above %s can't be checked (%s)"
+                                          % (d, _short(exc))))
+        return (d, _norm_path(d), up, _ident(st), _fold(first))
 
     def revalidate(self):
         """Every protected folder must still be where, and what, it was."""
@@ -1593,14 +1703,59 @@ class ExportGuard:
             if now != ident:
                 raise Refused(R_EXPORT % ("%s changed since the project was "
                                           "inspected" % d))
-        for d, _n in self.absent:
-            if os.path.lexists(d):
+        for e in self.absent:
+            if os.path.lexists(e[0]):
                 raise Refused(R_EXPORT % ("%s appeared since the project was "
-                                          "inspected" % d))
+                                          "inspected" % e[0]))
 
     def check_folder_ident(self, ident, dst):
         if ident in self.dirs:
             _refuse_inside(dst, self.dirs[ident])
+
+    def tree(self):
+        """identity -> protected folder, for every folder inside a protected
+        folder (and the folder itself), listed NOW. Links and junctions inside are
+        not followed (what they point at is not inside). Refuses if any of it
+        can't be listed."""
+        out = {}
+        for ident, d in self.dirs.items():
+            out[ident] = d
+            stack = [d]
+            while stack:
+                p = stack.pop()
+                try:
+                    with os.scandir(p) as it:
+                        entries = list(it)
+                    for e in entries:
+                        if e.is_symlink():
+                            continue
+                        st = os.stat(e.path, follow_symlinks=False)
+                        if not stat.S_ISDIR(st.st_mode) or \
+                                getattr(st, "st_reparse_tag", 0):
+                            continue
+                        i = _ident(st)
+                        if i not in out:
+                            out[i] = d
+                            stack.append(e.path)
+                except OSError as exc:
+                    raise Refused(R_EXPORT % ("the contents of %s can't be listed "
+                                              "(%s), so Failsafe can't tell whether "
+                                              "the destination is inside it"
+                                              % (d, _short(exc))))
+        return out
+
+    def check_inside(self, ident, dst, fd=None):
+        """Refuse if the destination folder (identity ``ident``; open as ``fd``
+        on Linux) is a protected folder or ANY folder inside one, whatever name
+        or mount it was reached through."""
+        t = self.tree()
+        if ident in t:
+            _refuse_inside(dst, t[ident])
+        if IS_LINUX and fd is not None and self.fsloc:
+            loc = _linux_fs_location(fd)
+            for prot, d in self.fsloc:
+                if _fs_inside(loc, prot):
+                    _refuse_inside(dst, d)
 
     def check_name(self, folder_ident, name, dst):
         for fid, fname, f in self.files:
@@ -1611,8 +1766,26 @@ class ExportGuard:
         """Refuse if ``real_path`` (the destination itself, its folder resolved) IS
         or is inside a protected folder that didn't exist at inspection."""
         n = _norm_path(real_path)
-        for d, nd in self.absent:
+        for e in self.absent:
+            d, nd = e[0], e[1]
             if n == nd or n.startswith(nd.rstrip(os.sep) + os.sep):
+                _refuse_inside(dst, d)
+
+    def check_absent_at(self, folder_ident, name, dst):
+        """Refuse if creating ``name`` in the folder with identity
+        ``folder_ident`` (the folder actually opened, whatever path led to it)
+        would occupy the path of a protected folder that doesn't exist: that
+        folder's nearest existing parent, judged by the identity it had at
+        inspection AND by what its path is now."""
+        n = _fold(name)
+        for d, _nd, up, up_ident, first in self.absent:
+            if n != first:
+                continue
+            try:
+                now = _ident(os.stat(up))
+            except OSError:
+                now = None
+            if folder_ident in (up_ident, now):
                 _refuse_inside(dst, d)
 
 
@@ -1623,7 +1796,11 @@ def check_export(dst, files=(), dirs=(), guard=None):
     * its folder is missing or not a folder;
     * its folder is, or is inside, a protected folder — judged by folder IDENTITY
       (``guard``, else taken now from ``dirs``) up the whole chain, so a symlink,
-      junction, other case spelling, bind mount or later RENAME of it counts too;
+      junction, other case spelling or later RENAME of it counts too, and so does
+      any folder INSIDE a protected folder reached through another name for it
+      (bind mount, mounted volume; ``ExportGuard.check_inside``);
+    * it would occupy the path of a protected folder that doesn't exist (by
+      path, and by the identity of that path's nearest existing folder);
     * it names a protected file (``files``) in the same folder, any case;
     * a protected folder changed or appeared since ``guard`` was taken.
     """
@@ -1649,7 +1826,9 @@ def check_export(dst, files=(), dirs=(), guard=None):
             raise Refused(R_EXPORT % ("%s can't be checked" % p))
         guard.check_folder_ident(ident, dst)
         if first:
+            guard.check_inside(ident, dst)
             guard.check_name(ident, os.path.basename(dst), dst)
+            guard.check_absent_at(ident, os.path.basename(dst), dst)
             first = False
         up = os.path.dirname(p)
         if up == p:
@@ -1774,7 +1953,10 @@ def _withdraw(fd):
 def _posix_chain_check(dfd, guard, dst):
     """Walk from the OPEN folder ``dfd`` up to the root through ``..`` (openat), so
     what is judged is the folder the file is created in, not a path that can be
-    re-pointed. Refuses if any folder on the way is a protected one."""
+    re-pointed. Refuses if any folder on the way is a protected one, or if the
+    open folder is inside one by any other name (``ExportGuard.check_inside``:
+    a bind mount's ``..`` leads out of the mount, past the protected folder)."""
+    guard.check_inside(_ident(os.fstat(dfd)), dst, fd=dfd)
     cur = os.dup(dfd)
     try:
         while True:
@@ -1858,6 +2040,7 @@ def _export_posix(src, dst, guard):
     try:
         _posix_chain_check(dfd, guard, dst)
         guard.check_name(_ident(os.fstat(dfd)), name, dst)
+        guard.check_absent_at(_ident(os.fstat(dfd)), name, dst)
         info = {"tmp": None, "fd": None}
         _hook("bound", dst, info)
         fd, tmp = _posix_stage(dfd)
@@ -1872,6 +2055,10 @@ def _export_posix(src, dst, guard):
             if st.st_nlink != (1 if tmp else 0):
                 raise Refused(R_EXPORT % ("another name was given to %s while it was "
                                           "written" % dst))
+            # Nothing has the final name yet: judge the name again in the open
+            # folder right before it is given.
+            guard.check_name(_ident(os.fstat(dfd)), name, dst)
+            guard.check_absent_at(_ident(os.fstat(dfd)), name, dst)
             if tmp is None:
                 os.link("/proc/self/fd/%d" % fd, name, dst_dir_fd=dfd,
                         follow_symlinks=True)               # never replaces
@@ -1954,6 +2141,7 @@ def _win_final_path(k32, h):
 
 
 def _win_chain_check(path, guard, dst):
+    guard.check_inside(_ident(os.stat(path)), dst)
     p = path
     while True:
         guard.check_folder_ident(_ident(os.stat(p)), dst)
@@ -2006,8 +2194,12 @@ def _export_win(src, dst, guard):
         _win_chain_check(dpath, guard, dst)
         d_ident = _ident(os.stat(dpath))
         guard.check_name(d_ident, name, dst)
+        guard.check_absent_at(d_ident, name, dst)
         info = {"tmp": None, "fd": None}
         _hook("bound", dst, info)
+        # The name is created right after the hook: judge it again first.
+        guard.check_name(d_ident, name, dst)
+        guard.check_absent_at(d_ident, name, dst)
         target = os.path.join(dpath, name)
         # GENERIC_READ | GENERIC_WRITE | DELETE | FILE_READ_ATTRIBUTES (read: the
         # content is re-read through this handle); no sharing; CREATE_NEW;
@@ -2043,15 +2235,16 @@ def _export_win(src, dst, guard):
                 raise Refused(R_EXPORT % ("another name was given to %s while it was "
                                           "written" % dst))
             _verify_content(fd, total, digest, dst)
-            # A path that leads to the output: the requested one if its folder
-            # still resolves to the held folder, else the held folder's final path
-            # (a junction in the requested path was re-pointed meanwhile).
-            try:
-                same = os.path.normcase(os.path.join(os.path.realpath(parent),
-                                                     name)) == os.path.normcase(fpath)
-            except OSError:
-                same = False
-            return dst if same else fpath
+            # A path that leads to the output, checked by IDENTITY (never by
+            # comparing spellings: in a case-sensitive folder "Out" and "out" are
+            # different folders): the requested one if it still leads to this
+            # file, else the held folder's final path (a junction in the requested
+            # path was re-pointed meanwhile).
+            where = _usable_location(dst, fd, [fdir], name)
+            if where is None:
+                raise Refused(R_EXPORT % ("no path to the output %s could be verified"
+                                          % fpath))
+            return where
         except BaseException as exc:
             emptied = _withdraw(fd) if fd is not None else False
             try:

@@ -920,6 +920,8 @@ def audit01_scan_tests():
                 hl_rec["mutation"] = "blocked: %s" % type(exc).__name__
                 hl_rec["errno"] = exc.errno
                 hl_rec["winerror"] = getattr(exc, "winerror", None)
+        if IS_WIN:      # the same link, unheld, must succeed (else "blocked" means nothing)
+            hl_rec["control_link"] = audit01_export.win_link_control(tmp, hl_dir)
         s_hl = walk(simd)
         protect._EXPORT_RACE_HOOK = _hl
         try:
@@ -942,9 +944,11 @@ def audit01_scan_tests():
             # Only Windows may block it; on POSIX the link must really be made.
             ok_hl = (IS_WIN and hl_rec.get("mutation") == "blocked: PermissionError"
                      and hl_rec.get("winerror") in (5, 32) and
+                     hl_rec.get("control_link") is True and
                      hl_rec.get("hook") == "written" and
                      o_hl.status == "scanned" and orig_same and extra_hl == [])
-            want_hl = "Windows: link blocked -> scanned (POSIX: must be made)"
+            want_hl = ("Windows: link blocked while the unheld control link succeeds "
+                       "-> scanned (POSIX: must be made)")
         try:
             os.unlink(hl)
         except OSError:
@@ -954,6 +958,82 @@ def audit01_scan_tests():
             "residue and the project change reported, originals intact)", ok_hl,
             (o_hl.status, o_hl.reason[-300:], hl_rec, "extra:", extra_hl,
              "hl size:", hl_size, "originals same:", orig_same), want_hl)
+        # Review round 5, finding 1, the WHOLE outcome: a folder INSIDE a project
+        # cache reached through a real bind mount (Linux; CI: sudo, in the
+        # throwaway runner). (a) the manifest asked for there directly -> refused
+        # before anything runs; (b) a link in the manifest's path re-pointed at
+        # the bind mount AFTER Blender ran -> the export is refused. Both: nothing
+        # in the cache folder, every original cache file identical.
+        bm_res = "n/a (Linux bind mounts)"
+        ok_bm = True
+        if IS_LINUX:
+            bm_sub = os.path.join(simd, "blendcache_sim", "zz_sub")
+            bm_alias = os.path.join(tmp, "bm_alias")
+            bm_good = os.path.join(tmp, "bm_good")
+            bm_link = os.path.join(tmp, "bm_link")
+            for d in (bm_sub, bm_alias, bm_good):
+                os.makedirs(d, exist_ok=True)
+            mp = subprocess.run(["sudo", "-n", "mount", "--bind", bm_sub, bm_alias],
+                                capture_output=True)
+            if mp.returncode != 0:
+                ci = bool(os.environ.get("GITHUB_ACTIONS"))
+                ok_bm = not ci
+                bm_res = ("bind mount not possible here (%s)%s" % (
+                    mp.stderr.decode("utf-8", "replace").strip()[:160],
+                    "; REQUIRED in CI" if ci else "; n/a outside CI"))
+            else:
+                try:
+                    is_alias = os.path.samefile(bm_alias, bm_sub)
+                    s_bm = walk(simd)
+                    o_a = _scan(blend, args=["--json", "--manifest",
+                                             "@OUT@/manifest.json"],
+                                outputs={"manifest.json":
+                                         os.path.join(bm_alias, "manifest.json")})
+                    os.symlink(bm_good, bm_link)
+                    calls = []
+                    orig_ce = protect.check_export
+
+                    def _ce(*a, **k):
+                        r = orig_ce(*a, **k)
+                        calls.append(1)
+                        if len(calls) == 2:        # the export's own check
+                            os.unlink(bm_link)
+                            os.symlink(bm_alias, bm_link)
+                        return r
+                    protect.check_export = _ce
+                    try:
+                        o_b = _scan(blend, args=["--json", "--manifest",
+                                                 "@OUT@/manifest.json"],
+                                    outputs={"manifest.json":
+                                             os.path.join(bm_link, "manifest.json")})
+                    finally:
+                        protect.check_export = orig_ce
+                    sub_files = sorted(os.listdir(bm_sub))
+                    orig_same = changes(s_bm, walk(simd)) == []
+                    ok_bm = (is_alias and o_a.status == "refused" and
+                             "inside" in o_a.reason and len(calls) == 2 and
+                             o_b.status == "error" and "inside" in o_b.reason and
+                             sub_files == [] and orig_same and
+                             not os.listdir(bm_good))
+                    bm_res = {"alias is the cache folder": is_alias,
+                              "direct": (o_a.status, o_a.reason[-200:]),
+                              "after Blender ran": (o_b.status, o_b.reason[-200:]),
+                              "check calls": len(calls),
+                              "cache folder holds": sub_files,
+                              "originals same": orig_same}
+                finally:
+                    subprocess.run(["sudo", "-n", "umount", bm_alias],
+                                   capture_output=True)
+                    if os.path.lexists(bm_link):
+                        os.unlink(bm_link)
+            try:
+                os.rmdir(bm_sub)
+            except OSError:
+                pass
+        add("a folder INSIDE a project cache reached through a real bind mount: "
+            "refused directly (before anything runs) and after Blender ran (link "
+            "re-pointed at it); nothing in the cache, originals intact", ok_bm,
+            bm_res, "refused both ways, cache folder empty, originals identical")
         # Review round 4, finding 2, the WHOLE outcome: a link in the manifest's
         # path is re-pointed after the folder was opened. The manifest is written
         # complete in the verified folder; the scan returns THAT location and
@@ -964,7 +1044,7 @@ def audit01_scan_tests():
         os.makedirs(lk_other)
         lk = os.path.join(tmp, "lk")
         loc_rows = []
-        for via in ("scan", "cli"):
+        for via in ("scan", "cli", "text"):
             if os.path.lexists(lk):
                 audit01_export._rm_link(lk)
             audit01_export._mk_link(lk, lk_good)
@@ -987,7 +1067,8 @@ def audit01_scan_tests():
                     res_lk = (o_lk.status, o_lk.files, o_lk.extra.get("output_moved"))
                 else:
                     res_lk = cli.run(["--file", os.path.join(eqd, "eq.blend"),
-                                      "--manifest", req, "--json"])
+                                      "--manifest", req] +
+                                     (["--json"] if via == "cli" else []))
             finally:
                 protect._EXPORT_RACE_HOOK = None
             real = os.path.join(lk_good, "manifest_%s.json" % via)
@@ -1001,16 +1082,36 @@ def audit01_scan_tests():
             loc_rows.append((via, lrec.get("hook"), res_lk if via == "scan" else
                              (res_lk[0], res_lk[1][:200]), ok_file,
                              os.path.lexists(req)))
-        sc, cl = loc_rows
+            if via == "cli":            # the WHOLE output must be one JSON object
+                try:
+                    jd = json.loads(res_lk[1])
+                except ValueError as exc:
+                    jd = {"_unparsable": str(exc)}
+                try:
+                    j_same = os.path.samefile(jd.get("manifest_actual") or "", real)
+                except OSError:
+                    j_same = False
+                j_ok = (isinstance(jd, dict) and jd.get("overall_exit") == 3 and
+                        jd.get("scanned") is True and "NOT at" in jd.get("error", "")
+                        and jd.get("manifest_requested") == os.path.abspath(req) and
+                        j_same and isinstance(jd.get("report"), dict))
+                loc_rows.append(("cli-json", j_ok, {k: jd.get(k) for k in (
+                    "overall_exit", "error", "manifest_requested", "manifest_actual",
+                    "_unparsable")}))
+        sc, cl, cj, tx = loc_rows
         o_files, o_moved = sc[2][1], sc[2][2] or {}
         ok_loc = (sc[1] == "bound" and sc[2][0] == "scanned" and sc_same and
                   list(o_moved.values()) == o_files and sc[3] and not sc[4] and
-                  cl[1] == "bound" and cl[2][0] == 3 and "NOT at" in cl[2][1] and
-                  cl[3] and not cl[4])
+                  cl[1] == "bound" and cl[2][0] == 3 and cl[3] and not cl[4] and
+                  cj[1] is True and
+                  tx[1] == "bound" and tx[2][0] == 3 and
+                  tx[2][1].startswith("Failsafe: the manifest is complete at") and
+                  "NOT at" in tx[2][1] and tx[3] and not tx[4])
         add("a link in the manifest's path re-pointed while it is written: the scan "
             "returns the REAL location and says the request moved; the CLI exits 3 "
-            "naming it", ok_loc, loc_rows,
-            "scanned, files = the verified file, output_moved set; CLI exit 3 'NOT at'")
+            "naming it (--json: ONE parseable object with both locations)", ok_loc,
+            loc_rows, "scanned, files = the verified file, output_moved set; CLI exit 3;"
+            " JSON parses with error/requested/actual/overall_exit; text says 'NOT at'")
         code, txt = cli.run(["--file", os.path.join(nd, "top_abs.blend"), "--json"])
         try:
             d = json.loads(txt)

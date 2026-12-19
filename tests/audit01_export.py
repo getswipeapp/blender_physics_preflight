@@ -165,6 +165,28 @@ def win_blocked(rec, key="mutation", cls="PermissionError"):
         rec.get(key + "_winerror") in WIN_BLOCK[cls]
 
 
+def win_link_control(folder, cache):
+    """Windows: the SAME hard-link operation on an unheld file in ``folder``, into
+    ``cache``, must succeed for a blocked attempt to count as protection. The
+    control's files are removed again. True, or the error."""
+    a = os.path.join(folder, "zz_ctl_src.json")
+    b = os.path.join(cache, "zz_ctl_link.json")
+    with open(a, "wb") as fh:
+        fh.write(b"control")
+    try:
+        os.link(a, b)
+        ok = os.stat(a).st_nlink == 2
+    except OSError as exc:
+        ok = "control link failed: %s winerror=%s" % (type(exc).__name__,
+                                                      getattr(exc, "winerror", None))
+    for f in (b, a):
+        try:
+            os.unlink(f)
+        except OSError:
+            pass
+    return ok
+
+
 def hardlink(srcp, dst, follow):
     """Add a hard link ``dst`` to ``srcp``. With ``follow`` (Linux
     /proc/self/fd/N of an O_TMPFILE) this must be linkat(AT_SYMLINK_FOLLOW):
@@ -498,6 +520,8 @@ def export_rows(protect, tmp):
                 _try(rec, "mutation", lambda: os.link(srcp, hl))
             else:
                 _try(rec, "mutation", lambda: hardlink(srcp, hl, follow))
+        if IS_WIN:
+            rec["control_link"] = win_link_control(good, cache)
         res = _run(protect, src, dst, [], [cache], hook=_hook("written", link, rec))
         content, keep = _content(cache)
         got = (res, rec, "cache content:", content, keep, "hl size:",
@@ -509,9 +533,11 @@ def export_rows(protect, tmp):
             want = "link made -> refused; the linked file emptied; no content in cache"
         else:
             # Only Windows may block it; on POSIX the link must really be made.
-            ok = win_blocked(rec) and rec.get("hook") == "written" and \
+            ok = win_blocked(rec) and rec.get("control_link") is True and \
+                rec.get("hook") == "written" and \
                 res[0] == "written" and _read(dst) == SRC and not content and keep
-            want = "Windows: link BLOCKED -> written (POSIX: the link must be made)"
+            want = ("Windows: link BLOCKED while the unheld control link succeeds -> "
+                    "written (POSIX: the link must be made)")
         return ok, got, want
     add("a hard link to the output added inside a cache while it is written -> "
         "refused and the content withdrawn (or the link blocked)", r_hardlink)
@@ -809,10 +835,295 @@ def export_rows(protect, tmp):
             "refused before anything is created; nothing at the protected name"
     add("the exact path of a protected folder that did not exist -> refused before "
         "anything is created there", r_absent_exact)
+
+    # ---- Review round 5: combinations of the rules, and filesystem aliases.
+
+    # 22. Absent protected name + destination redirection (r5 finding 2): the path
+    # check passes on an ordinary folder, then a link in the path is re-pointed at
+    # the PARENT of a protected folder that doesn't exist, the destination name
+    # being that folder's name. Control: without the identity check of the
+    # opened folder the protected name gets a file.
+    def r_absent_redirect():
+        out = {}
+        for ctl in (False, True):
+            rd, good, cache, src = _setup(tmp, "absr%d" % ctl)
+            missing = os.path.join(rd, "blendcache_new")
+            link = os.path.join(rd, "out")
+            _mk_link(link, good)
+            guard = protect.ExportGuard([], [cache, missing])
+            if ctl:
+                guard.check_absent_at = lambda *a, **k: None
+            rec = {}
+            orig = protect.check_export
+
+            def wrapped(*a, **k):
+                r = orig(*a, **k)
+                rec["hook"] = "after_check"
+                _rm_link(link)
+                _mk_link(link, rd)
+                rec["mutation"] = os.path.realpath(link) == os.path.realpath(rd)
+                return r
+            protect.check_export = wrapped
+            try:
+                res = _run(protect, src, os.path.join(link, "blendcache_new"),
+                           guard=guard)
+            finally:
+                protect.check_export = orig
+            out[ctl] = (res[0], res[1][-160:], rec, "protected name occupied:",
+                        os.path.lexists(missing))
+        r, c = out[False], out[True]
+        return (r[0] == "refused" and r[2].get("mutation") and r[4] is False and
+                c[2].get("mutation") and c[4] is True), out, \
+            "refused and NOTHING at the protected name; control: the name is occupied"
+    add("COMBINED: a protected folder that doesn't exist + a link re-pointed after "
+        "the path check at its parent -> refused before anything is created (control:"
+        " the protected name gets a file)", r_absent_redirect)
+
+    # 23. Case-sensitive sibling folders + moved location (r5 finding 4): the link
+    # is re-pointed from "Out" to its sibling "out" after binding; the returned
+    # path must lead to the output by identity.
+    def r_case_moved():
+        rd = tempfile.mkdtemp(prefix="fs_x_cm_", dir=tmp)
+        src = os.path.join(rd, "src.json")
+        with open(src, "wb") as fh:
+            fh.write(SRC)
+        base = os.path.join(rd, "cs")
+        os.makedirs(base)
+        if IS_WIN:
+            p = subprocess.run(["fsutil.exe", "file", "setCaseSensitiveInfo", base,
+                                "enable"], capture_output=True)
+            if p.returncode != 0:
+                return False, "case-sensitive folders unavailable: %s" % (
+                    p.stdout or p.stderr).decode("utf-8", "replace")[:120], \
+                    "Windows CI must provide them (fsutil)"
+        upper, lower = os.path.join(base, "Out"), os.path.join(base, "out")
+        os.makedirs(upper)
+        try:
+            os.makedirs(lower)
+        except FileExistsError:
+            return True, "n/a: this volume is case-insensitive", "n/a"
+        cache = os.path.join(rd, "cache")
+        os.makedirs(cache)
+        link = os.path.join(rd, "lk")
+        _mk_link(link, upper)
+        rec = {}
+
+        def swap(_d, _i):
+            _rm_link(link)
+            _mk_link(link, lower)
+            rec["mutation"] = os.path.realpath(link) == os.path.realpath(lower)
+        req = os.path.join(link, "m.json")
+        res = _run(protect, src, req, [], [cache], hook=_hook("bound", swap, rec))
+        where = LAST.get("path")
+        real = os.path.join(upper, "m.json")
+        try:
+            same = where is not None and os.path.samefile(where, real)
+        except OSError:
+            same = False
+        got = (res, rec, "returned:", where, "leads to Out/m.json:", same,
+               "out/m.json exists:", os.path.lexists(os.path.join(lower, "m.json")))
+        return (rec.get("mutation") and res[0] == "written" and same and
+                _read(where) == SRC and where != os.path.abspath(req)), got, \
+            "written in 'Out'; the returned path leads to it by identity, not the " \
+            "request (which now leads into 'out')"
+    add("COMBINED: case-sensitive sibling folders 'Out'/'out' + a link re-pointed "
+        "between them after binding -> the returned path is the real output",
+        r_case_moved)
+
+    # 24-27. Filesystem aliases (r5 finding 1), Linux: a folder INSIDE a protected
+    # cache reached through a bind mount, whose ".." leads out of the mount. Run
+    # in a private mount namespace (unshare; CI: sudo unshare), so nothing leaks.
+    ns = {}
+
+    def ns_rows():
+        if not ns:
+            ns.update(_linux_ns_rows(protect, tmp))
+        return ns
+
+    def ns_row(key):
+        def fn():
+            if not IS_LINUX:
+                return True, "n/a (Linux bind mounts)", "n/a"
+            r = ns_rows()
+            if "error" in r:
+                return False, r["error"], "the bind mounts must be made on Linux"
+            return r[key]["ok"], r[key]["got"], r[key]["want"]
+        return fn
+    add("a folder INSIDE a cache reached through a bind mount -> refused, nothing "
+        "written; each layer (identity listing, filesystem location) refuses alone "
+        "(control: without them it is written into the cache)", ns_row("bind"))
+    add("a cache folder hidden under another mount, reached through an earlier bind "
+        "mount -> refused (control: the identity listing alone writes into it)",
+        ns_row("overmount"))
+    add("COMBINED: a link re-pointed after the path check at a bind mount of a "
+        "folder inside a cache -> refused (control: written into the cache)",
+        ns_row("redirect_bind"))
+    add("COMBINED: a protected folder that doesn't exist, its parent reached through "
+        "a bind mount -> refused, nothing at the protected name (control: occupied)",
+        ns_row("absent_bind"))
     return rows
 
 
-if __name__ == "__main__":
+def _linux_ns_rows(protect, tmp):
+    """Prepare the folders, then run ``_ns_child`` in a private mount namespace:
+    ``unshare -rm`` (unprivileged), else ``sudo -n unshare -m`` (the child drops
+    back to this user after mounting)."""
+    import json
+    base = tempfile.mkdtemp(prefix="fs_x_ns_", dir=tmp)
+    for d in ("proj/cache/sub", "proj/cache/sub2", "proj2", "alias1", "alias2",
+              "alias3", "good"):
+        os.makedirs(os.path.join(base, d))
+    with open(os.path.join(base, "proj", "cache", "keep.bin"), "wb") as fh:
+        fh.write(KEEP)
+    with open(os.path.join(base, "src.json"), "wb") as fh:
+        fh.write(SRC)
+    me = os.path.abspath(__file__)
+    if me.endswith((".pyc", ".pyo")):
+        me = me[:-1]
+    py = sys.executable
+    args = [py, "-I", me, "--ns-child", os.path.abspath(protect.__file__), base]
+    tried = []
+    for pre, extra in ((["unshare", "-rm"], []),
+                       (["sudo", "-n", "unshare", "-m"],
+                        ["%d" % os.getuid(), "%d" % os.getgid()])):
+        try:
+            p = subprocess.run(pre + ["--"] + args + extra, capture_output=True,
+                               timeout=300)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            tried.append("%s: %s" % (pre[0], exc))
+            continue
+        out = p.stdout.decode("utf-8", "replace")
+        if p.returncode == 0 and out.strip().startswith("{"):
+            return json.loads(out)
+        tried.append("%s rc=%s %s %s" % (" ".join(pre), p.returncode, out[-300:],
+                                         p.stderr.decode("utf-8", "replace")[-300:]))
+    return {"error": "no private mount namespace could be made: %s" % tried}
+
+
+def _ns_child(protect_path, base, ids):
+    """In a private mount namespace: make the mounts, drop privileges if asked,
+    run the alias rows, print them as JSON."""
+    import ctypes
+    import importlib.util
+    import json
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.mount.argtypes = [ctypes.c_char_p] * 4 + [ctypes.c_void_p]
+
+    def mount(src, dst, fstype=None, flags=0):
+        if libc.mount(os.fsencode(src), os.fsencode(dst),
+                      fstype.encode() if fstype else None, flags, None) != 0:
+            e = ctypes.get_errno()
+            raise OSError(e, "mount %s on %s: %s" % (src, dst, os.strerror(e)))
+    MS_BIND = 4096
+    j = lambda *a: os.path.join(base, *a)
+    cache = j("proj", "cache")
+    mount(j("proj", "cache", "sub"), j("alias1"), flags=MS_BIND)
+    mount(j("proj", "cache", "sub2"), j("alias2"), flags=MS_BIND)
+    mount("tmpfs", j("proj", "cache", "sub2"), "tmpfs")      # hides sub2's contents
+    mount(j("proj2"), j("alias3"), flags=MS_BIND)
+    if ids:
+        os.setgroups([])
+        os.setgid(int(ids[1]))
+        os.setuid(int(ids[0]))
+    spec = importlib.util.spec_from_file_location("protect_ns", protect_path)
+    protect = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(protect)
+    src = j("src.json")
+    # the mounts really are aliases: same identity, and ".." leads out
+    same1 = os.path.samefile(j("alias1"), j("proj", "cache", "sub"))
+    up1 = os.path.samefile(os.path.join(j("alias1"), ".."), base)
+    rows = {}
+
+    def guard(dirs, tree=True, fsloc=True, absent_at=True, inside=True):
+        g = protect.ExportGuard([], dirs)
+        if not tree:
+            g.tree = lambda: {}
+        if not fsloc:
+            g.fsloc = []
+        if not absent_at:
+            g.check_absent_at = lambda *a, **k: None
+        if not inside:
+            g.check_inside = lambda *a, **k: None
+        return g
+
+    def run(dst, g):
+        return list(_run(protect, src, dst, guard=g))
+
+    # bind: alias1 = proj/cache/sub
+    full = run(j("alias1", "m.json"), guard([cache]))
+    tree_only = run(j("alias1", "t.json"), guard([cache], fsloc=False))
+    fs_only = run(j("alias1", "f.json"), guard([cache], tree=False))
+    ctl = run(j("alias1", "ctl.json"), guard([cache], inside=False))
+    in_cache = sorted(os.listdir(j("proj", "cache", "sub")))
+    rows["bind"] = {
+        "ok": (same1 and up1 and full[0] == "refused" and tree_only[0] == "refused"
+               and fs_only[0] == "refused" and ctl[0] == "written" and
+               in_cache == ["ctl.json"] and
+               _read(j("proj", "cache", "sub", "ctl.json")) == SRC and
+               _read(j("proj", "cache", "keep.bin")) == KEEP),
+        "got": {"alias is the cache folder": same1, "'..' leads out": up1,
+                "full": full[0], "reason": full[1][-200:], "tree only": tree_only[0],
+                "fs location only": fs_only[0], "control": ctl[0],
+                "cache/sub now holds": in_cache},
+        "want": "refused by both layers and by each alone, nothing in cache/sub but "
+                "the control's file"}
+    # overmount: alias2 = the ORIGINAL proj/cache/sub2, now hidden under a tmpfs
+    hidden_same = not os.path.samefile(j("alias2"), j("proj", "cache", "sub2"))
+    full2 = run(j("alias2", "m.json"), guard([cache]))
+    ctl2 = run(j("alias2", "ctl.json"), guard([cache], fsloc=False))
+    rows["overmount"] = {
+        "ok": (hidden_same and full2[0] == "refused" and ctl2[0] == "written" and
+               sorted(os.listdir(j("alias2"))) == ["ctl.json"]),
+        "got": {"hidden (different identity at the cache path)": hidden_same,
+                "full": full2[0], "reason": full2[1][-200:],
+                "control (identity listing only)": ctl2[0],
+                "hidden folder holds": sorted(os.listdir(j("alias2")))},
+        "want": "refused; control (no filesystem-location check) writes into it"}
+    # redirect + bind: the link is re-pointed after the path check
+    out = {}
+    for name, g in (("r.json", guard([cache])),
+                    ("rc.json", guard([cache], inside=False))):
+        link = j("lnk_" + name)
+        os.symlink(j("good"), link)
+        rec = {}
+        orig = protect.check_export
+
+        def wrapped(*a, **k):
+            r = orig(*a, **k)
+            os.unlink(link)
+            os.symlink(j("alias1"), link)
+            rec["mutation"] = True
+            return r
+        protect.check_export = wrapped
+        try:
+            out[name] = run(os.path.join(link, name), g) + [rec]
+        finally:
+            protect.check_export = orig
+    in_cache = sorted(os.listdir(j("proj", "cache", "sub")))
+    rows["redirect_bind"] = {
+        "ok": (out["r.json"][0] == "refused" and out["r.json"][2].get("mutation")
+               and out["rc.json"][0] == "written" and "r.json" not in in_cache and
+               "rc.json" in in_cache),
+        "got": {"result": out["r.json"][:2], "control": out["rc.json"][0],
+                "cache/sub holds": in_cache},
+        "want": "refused, nothing written; control writes into the cache"}
+    # absent + bind: alias3 = proj2, the parent of a protected folder that doesn't exist
+    missing = j("proj2", "blendcache_new")
+    a = run(j("alias3", "blendcache_new"), guard([cache, missing]))
+    occ = os.path.lexists(missing)
+    missing2 = j("proj2", "blendcache_two")
+    c = run(j("alias3", "blendcache_two"), guard([cache, missing2], absent_at=False))
+    rows["absent_bind"] = {
+        "ok": a[0] == "refused" and not occ and os.path.lexists(missing2),
+        "got": {"result": a, "protected name occupied": occ, "control": c[0],
+                "control occupied it": os.path.lexists(missing2)},
+        "want": "refused and nothing at the protected name; control occupies it"}
+    print(json.dumps(rows, default=str))
+
+
+if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "--ns-child":
+    _ns_child(sys.argv[2], sys.argv[3], sys.argv[4:6])
+elif __name__ == "__main__":
     # Load protect.py on its own (the add-on package needs Blender).
     import importlib.util
     _spec = importlib.util.spec_from_file_location(

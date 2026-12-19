@@ -1056,3 +1056,59 @@ control that disables the re-check and is reported as a success —; returned
 location; exact absent path) and one scan-level row (the moved output end to end:
 scan result and CLI exit 3). Local macOS run (builder-reported): 21/21 on this
 branch; 17/21 on `1614f12` (exactly the four new rows fail).
+
+## Review round 5 (relayed 2026-12-19: independent review of `a0e8903` = NEEDS CHANGE)
+The round-4 reproductions were confirmed fixed (the reviewer re-ran the plain rows on
+Linux: 21/21, 17/21, 6/21). Five findings remained: (1) BLOCKER: a folder INSIDE a
+protected cache, exposed through a bind mount outside it, received the complete
+manifest (`..` from a bind mount's root leads out of the mount, so the walk never met
+the cache's identity), although the threat model claimed bind-mount protection;
+(2) a protected folder that didn't exist could still get an emptied file when the
+destination's folder was redirected after the path check (the absent check judged
+the path, not the folder actually opened); (3) `--json` with a moved manifest
+prepended plain text, so the output didn't parse; (4) Windows chose the returned
+location by comparing spellings (`normcase`), which merges distinct case-sensitive
+folders; (5) the Windows hard-link "blocked" fallback had no matching unheld control.
+`a0e8903` stays frozen; fixes are on `rpf-audit01-r6`.
+
+- **Folders inside protected folders (1).** `ExportGuard.check_inside`: whenever the
+  destination folder is judged (path check, after it is opened, after writing, after
+  publishing), every folder inside each protected folder is listed by identity
+  (links and junctions not followed; anything unlistable refuses) and the opened
+  folder's identity must not be among them. On Linux, additionally, the opened
+  folder's place INSIDE its filesystem (`/proc/self/fdinfo` mount id ->
+  `/proc/self/mountinfo` root + mount point) is compared with each protected
+  folder's (taken at inspection); this also covers a cache folder hidden under
+  another mount but reachable through an earlier bind mount, which the listing
+  can't see. If it can't be established, refused. Stated boundary: a filesystem
+  that re-exports a folder under new identities (FUSE pass-through, a network share
+  of a local folder) is not recognised; the scan's final project re-verification
+  remains the backstop there.
+- **Absent name, by the opened folder (2).** For each protected folder that doesn't
+  exist the guard records its nearest existing parent (identity) and the first
+  missing name. Creating that name in the folder actually opened is refused when
+  the folder is that parent by its inspected identity or by what the parent's path
+  is now; checked after opening and again immediately before the name is created
+  (POSIX: before publishing; Windows: right before `CreateFileW`).
+- **JSON (3).** A moved (or missing) manifest returns ONE JSON object with `error`,
+  `manifest_requested`, `manifest_actual`, `overall_exit` (3), `scan_exit` and the
+  scan's own `report`; text mode unchanged.
+- **Windows location by identity (4).** Windows now uses the same
+  `_usable_location` as POSIX: the request if it leads to the created file by
+  identity, else the file's final path, else refused.
+- **Hard-link control (5).** Before a Windows hard-link attempt counts as "blocked",
+  the same `os.link` on an unheld file into the same cache must succeed
+  (`win_link_control`), in the plain row and in the scan row.
+
+Combinations (the reviewer asked for rules tested together, not only alone):
+absent name + redirection after the check; case-sensitive sibling folders + moved
+location; redirection after the check + bind mount; absent name + its parent reached
+through a bind mount; cache folder hidden under another mount + earlier bind mount;
+and, at scan level, a bind mount both as the direct destination and as the target of
+a link re-pointed after Blender ran. Each row has a negative control (the same
+mutation with the protecting check switched off reaches the protected place). The
+Linux bind-mount rows run in a private mount namespace (`unshare -rm`, else
+`sudo -n unshare -m` dropping back to the user after mounting); on Linux they FAIL if
+no namespace can be made. Local macOS run (builder-reported): 27/27 here (bind rows
+and the case-sensitive row n/a on macOS); `a0e8903` 26/27 (the absent + redirection
+combination fails); `1614f12` 22/27. Linux and Windows discrimination: CI.

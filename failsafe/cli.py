@@ -545,12 +545,34 @@ def _scan_file(opts):
     if opts.get("manifest"):
         moved = (o.extra.get("output_moved") or {}).get(opts["manifest"])
         if moved:
-            return EXIT_USAGE, ("Failsafe: the manifest is complete at %s, NOT at %s: "
-                                "a link in that path was changed while it was "
-                                "written\n" % (moved, opts["manifest"])) + o.out
+            return _manifest_problem(
+                opts, f, o, "the manifest is complete at %s, NOT at %s: a link in "
+                "that path was changed while it was written" % (moved, opts["manifest"]),
+                moved)
         if os.path.abspath(opts["manifest"]) not in o.files:
-            return EXIT_USAGE, "Failsafe: the manifest wasn't produced\n" + o.out
+            return _manifest_problem(opts, f, o, "the manifest wasn't produced", None)
     return o.exit, o.out
+
+
+def _manifest_problem(opts, f, o, msg, actual):
+    """The scan ran but the manifest is not where it was asked for: exit 3. In
+    JSON mode ONE JSON object (the error, the requested and actual locations, the
+    overall exit and the scan's own report); in text mode the message, then the
+    report."""
+    import os
+    if opts.get("format") == "json":
+        import json as _json
+        try:
+            rep = _json.loads(o.out)
+        except (TypeError, ValueError):
+            rep = o.out
+        return EXIT_USAGE, _json.dumps(
+            {"tool": "failsafe", "schema": 1, "file": f, "scanned": True,
+             "overall_exit": EXIT_USAGE, "error": msg,
+             "manifest_requested": os.path.abspath(opts["manifest"]),
+             "manifest_actual": actual, "scan_exit": o.exit, "report": rep},
+            indent=2)
+    return EXIT_USAGE, "Failsafe: %s\n" % msg + o.out
 
 
 def main(argv=None):
