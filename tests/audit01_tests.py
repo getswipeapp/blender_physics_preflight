@@ -1095,7 +1095,7 @@ def audit01_scan_tests():
                 protect.ExportGuard([], [ud])
                 real_gi = "no refusal"
             except protect.Refused as exc:
-                real_gi = ("Refused", exc.reason[-120:])
+                real_gi = ("Refused", exc.reason)
             except Exception as exc:
                 real_gi = ("escaped", type(exc).__name__)
             finally:
