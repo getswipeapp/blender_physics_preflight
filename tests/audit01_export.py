@@ -864,17 +864,24 @@ def export_rows(protect, tmp):
                 rec["mutation"] = os.path.realpath(link) == os.path.realpath(rd)
                 return r
             protect.check_export = wrapped
+            stages = {}
             try:
                 res = _run(protect, src, os.path.join(link, "blendcache_new"),
-                           guard=guard)
+                           guard=guard, hook=_hook("never", None, stages))
             finally:
                 protect.check_export = orig
-            out[ctl] = (res[0], res[1][-160:], rec, "protected name occupied:",
-                        os.path.lexists(missing))
+            # "written" reached = the output was created (Windows: AT the final
+            # name, deleted again on refusal; POSIX: published or staged there)
+            out[ctl] = (res[0], res[1][-160:], rec, "created:",
+                        "written" in stages.get("stages", []),
+                        "protected name occupied:", os.path.lexists(missing))
         r, c = out[False], out[True]
         return (r[0] == "refused" and r[2].get("mutation") and r[4] is False and
-                c[2].get("mutation") and c[4] is True), out, \
-            "refused and NOTHING at the protected name; control: the name is occupied"
+                r[6] is False and c[2].get("mutation") and c[4] is True and
+                (c[6] is True or IS_WIN)), out, \
+            "refused before anything is created, nothing at the protected name; " \
+            "control: created at the protected name (POSIX: left occupied; Windows: " \
+            "deleted again)"
     add("COMBINED: a protected folder that doesn't exist + a link re-pointed after "
         "the path check at its parent -> refused before anything is created (control:"
         " the protected name gets a file)", r_absent_redirect)
@@ -1007,7 +1014,8 @@ def _ns_child(protect_path, base, ids):
     import importlib.util
     import json
     libc = ctypes.CDLL(None, use_errno=True)
-    libc.mount.argtypes = [ctypes.c_char_p] * 4 + [ctypes.c_void_p]
+    libc.mount.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+                           ctypes.c_ulong, ctypes.c_void_p]
 
     def mount(src, dst, fstype=None, flags=0):
         if libc.mount(os.fsencode(src), os.fsencode(dst),
