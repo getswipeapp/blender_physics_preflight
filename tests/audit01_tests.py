@@ -239,86 +239,16 @@ def audit01_unit_tests():
             verdict.get("plain") == "written" and blend_ok and all(
                 v == "refused" for k, v in verdict.items() if k != "plain"),
             verdict, "only 'plain' written")
-        # Review round 2: check-then-use race. A link in the destination's PATH is
-        # re-pointed into a protected cache (a) right after the path check, (b)
-        # after the folder was opened and verified; (c) the verified folder itself
-        # is moved into the cache. POSIX: symlinks; Windows: junctions (no admin).
-        def _mk_link(link, target):
-            if IS_WIN:
-                subprocess.run(["cmd", "/c", "mklink", "/J", link, target],
-                               check=True, capture_output=True)
-            else:
-                os.symlink(target, link)
-
-        def _rm_link(link):
-            if IS_WIN:
-                os.rmdir(link)              # removes the junction, not its target
-            else:
-                os.unlink(link)
-
-        def _race(mode):
-            rd = tempfile.mkdtemp(prefix="fs_race_", dir=tmp)
-            good, cache = os.path.join(rd, "good"), os.path.join(rd, "cache")
-            os.makedirs(good)
-            os.makedirs(cache)
-            link = os.path.join(rd, "out")
-            _mk_link(link, good)
-            src = os.path.join(rd, "src.json")
-            with open(src, "w") as fh:
-                fh.write("{}")
-            info = {}
-
-            def swap(_d=None):
-                _rm_link(link)
-                _mk_link(link, cache)
-
-            def move(_d=None):
-                try:
-                    os.rename(good, os.path.join(cache, "moved"))
-                    info["moved"] = True
-                except OSError as exc:
-                    info["moved"] = "blocked: %s" % type(exc).__name__
-            orig = protect.check_export
-            if mode == "after_check":
-                def wrapped(*a, **k):
-                    r = orig(*a, **k)
-                    swap()
-                    return r
-                protect.check_export = wrapped
-            else:
-                protect._EXPORT_RACE_HOOK = swap if mode == "after_bind" else move
-            try:
-                protect.export_file(src, os.path.join(link, "manifest.json"), [],
-                                    [cache])
-                res = "written"
-            except protect.Refused:
-                res = "refused"
-            except OSError as exc:
-                res = "oserror: %s" % exc
-            finally:
-                protect.check_export = orig
-                protect._EXPORT_RACE_HOOK = None
-            in_cache = [f for _dp, _d, fs in os.walk(cache) for f in fs]
-            in_good = os.path.isfile(os.path.join(good, "manifest.json"))
-            return res, in_cache, in_good, info.get("moved")
-        r_a = _race("after_check")
-        add("the reviewer's race: a link in the manifest's path re-pointed into a "
-            "cache right after the path check -> refused, nothing in the cache "
-            "(98aee9e wrote into the cache)", r_a[0] == "refused" and r_a[1] == [],
-            r_a, "refused, cache empty")
-        r_b = _race("after_bind")
-        add("the link re-pointed after the folder was opened and verified -> the "
-            "file is created in the VERIFIED folder, nothing in the cache",
-            r_b[0] == "written" and r_b[1] == [] and r_b[2], r_b,
-            "written to the verified folder, cache empty")
-        r_c = _race("move_dir")
-        want_c = (r_c[3] is not True and r_c[0] == "written" and r_c[2]) if IS_WIN \
-            else (r_c[3] is True and r_c[0] == "refused")
-        add("the verified folder itself moved into the cache before the file is "
-            "created -> %s; nothing left in the cache" % (
-                "blocked by the held folder (Windows)" if IS_WIN
-                else "detected through the open folder and removed (refused)"),
-            want_c and r_c[1] == [], r_c, "cache empty")
+        # Review rounds 2 and 3: the export under concurrent changes (links
+        # re-pointed, folders moved or renamed, the file renamed / replaced /
+        # hard-linked while written, short writes, Windows cleanup). Each row
+        # records that its hook ran and what the mutation did, with negative
+        # controls; see audit01_export.py.
+        if HERE not in sys.path:
+            sys.path.insert(0, HERE)
+        import audit01_export
+        for label, ok, got, want in audit01_export.export_rows(protect, tmp):
+            add(label, ok, got, want)
         add("a same-size rewrite with the mtime restored (metadata unchanged) is "
             "caught, in a closure .blend and in a cache file",
             clean is None and meta_blind and bool(seen_blend) and bool(seen_cache)
@@ -957,6 +887,62 @@ def audit01_scan_tests():
             "unchanged)", c_over == 2 and man_after == man_bytes
             and "already exists" in t_over, (c_over, t_over[-160:]),
             "exit 2, unchanged")
+        # Review round 3, finding 4, the WHOLE scan outcome: a hard link to the
+        # manifest is added inside a project cache while it is written. The export
+        # is refused, Failsafe's file is emptied (so the cache holds no manifest
+        # content), the outcome names what is left AND that the project changed,
+        # and every original cache file is byte-identical.
+        hl_dir = os.path.join(simd, "blendcache_sim")
+        hl = os.path.join(hl_dir, "zz_hardlink.json")
+        hl_dst = os.path.join(tmp, "hl_manifest.json")
+        hl_rec = {}
+
+        def _hl(stage, d, info):
+            if stage != "written" or "hook" in hl_rec:
+                return
+            hl_rec["hook"] = stage
+            if info.get("tmp"):
+                sp, follow = info["tmp"], False
+            elif IS_LINUX and info.get("fd") is not None:
+                sp, follow = "/proc/self/fd/%d" % info["fd"], True
+            else:
+                sp, follow = d, False
+            try:
+                os.link(sp, hl, follow_symlinks=follow)
+                hl_rec["mutation"] = True
+            except OSError as exc:
+                hl_rec["mutation"] = "blocked: %s" % type(exc).__name__
+        s_hl = walk(simd)
+        protect._EXPORT_RACE_HOOK = _hl
+        try:
+            o_hl = _scan(blend, args=["--json", "--manifest", "@OUT@/manifest.json"],
+                         outputs={"manifest.json": hl_dst})
+        finally:
+            protect._EXPORT_RACE_HOOK = None
+        after_hl = walk(simd)
+        extra_hl = sorted(set(after_hl) - set(s_hl))
+        orig_same = all(after_hl.get(k) == v for k, v in s_hl.items())
+        hl_size = os.path.getsize(hl) if os.path.exists(hl) else None
+        if hl_rec.get("mutation") is True:
+            ok_hl = (o_hl.status == "error" and "another name" in o_hl.reason and
+                     "changed" in o_hl.reason and hl_size == 0 and orig_same and
+                     extra_hl == ["blendcache_sim/zz_hardlink.json"] and
+                     not (os.path.exists(hl_dst) and os.path.getsize(hl_dst)))
+            want_hl = ("refused; the cache's extra name EMPTY; every original cache "
+                       "file identical; the outcome says the project changed")
+        else:
+            ok_hl = (hl_rec.get("hook") == "written" and o_hl.status == "scanned" and
+                     orig_same and extra_hl == [])
+            want_hl = "link blocked -> scanned, project unchanged"
+        try:
+            os.unlink(hl)
+        except OSError:
+            pass
+        add("a hard link to the manifest added inside a project cache while it is "
+            "written: the scan's whole outcome (refused, content withdrawn, the "
+            "residue and the project change reported, originals intact)", ok_hl,
+            (o_hl.status, o_hl.reason[-300:], hl_rec, "extra:", extra_hl,
+             "hl size:", hl_size, "originals same:", orig_same), want_hl)
         code, txt = cli.run(["--file", os.path.join(nd, "top_abs.blend"), "--json"])
         try:
             d = json.loads(txt)

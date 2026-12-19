@@ -501,11 +501,13 @@ def scan(path, args, blender=None, version=None, timeout=300, facts=None,
         return Outcome("error", reason=str(exc))
     # Outputs written outside the containment (the manifest) may not land in or
     # on the project: checked before anything runs, and again when written.
-    guard_files = list(proj.files) + list(proj.inputs)
-    guard_dirs = list(proj.caches) + [proj.work]
+    # The protected identities are taken HERE, once, right after inspection and
+    # mirroring, and kept: renaming a cache later can't make it unprotected.
     try:
+        guard = protect.ExportGuard(list(proj.files) + list(proj.inputs),
+                                    list(proj.caches) + [proj.work])
         for dst in (outputs or {}).values():
-            protect.check_export(dst, guard_files, guard_dirs)
+            protect.check_export(dst, guard=guard)
     except protect.Refused as exc:
         proj.cleanup()
         return Outcome("refused", reason=exc.reason)
@@ -556,13 +558,15 @@ def scan(path, args, blender=None, version=None, timeout=300, facts=None,
             src = os.path.join(outdir, name)
             if os.path.isfile(src):
                 try:
-                    files.append(protect.export_file(src, dst, guard_files,
-                                                     guard_dirs))
-                except protect.Refused as exc:
-                    return Outcome("error", reason=exc.reason, extra=extra)
-                except OSError as exc:
-                    return Outcome("error", reason="the output couldn't be written "
-                                   "(%s)" % protect._short(exc), extra=extra)
+                    files.append(protect.export_file(src, dst, guard=guard))
+                except (protect.Refused, OSError) as exc:
+                    reason = exc.reason if isinstance(exc, protect.Refused) else \
+                        "the output couldn't be written (%s)" % protect._short(exc)
+                    # The whole outcome: also say if the project changed.
+                    ch = proj.changed()
+                    if ch:
+                        reason += "; and " + protect.R_CHANGED % ch
+                    return Outcome("error", reason=reason, extra=extra)
         # Belt and braces: the project (closure files and every cache folder,
         # listing included) must still be exactly as inspected after the export.
         ch = proj.changed() if files else None

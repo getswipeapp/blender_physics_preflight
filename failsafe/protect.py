@@ -1500,16 +1500,117 @@ def overlap_check(originals, allow):
                 raise Refused(R_OVERLAP % o)
 
 
-def check_export(dst, files=(), dirs=()):
+# --------------------------------------------------------------------- export
+# What the export guarantees, and against what (AUDIT-01 review round 3).
+#
+# Failsafe copies an output (the manifest) from its throwaway folder to a path
+# the user chose. Threat model: the destination's PATH may contain links or
+# junctions, and other processes of the same user may change folders and files
+# while the export runs (re-point a link, rename or move a folder, rename the
+# file being written, put another file at its name, add a hard link to it).
+# Guarantees:
+#  1. The file is created only inside the destination folder that was opened and
+#     judged (never through a link, never over an existing entry).
+#  2. A protected folder is recognised by the identity it had when the project
+#     was inspected (``ExportGuard``); if that identity can't be re-established
+#     the export is refused.
+#  3. The output is published under its final name only complete (every byte
+#     written and the size checked) and only by an operation that never replaces
+#     an existing entry (POSIX: Linux O_TMPFILE + linkat, else a private staged
+#     file + renameat2(RENAME_NOREPLACE) / renameatx_np(RENAME_EXCL); Windows: the
+#     file is created exclusively, with no sharing, in a held folder).
+#  4. Failsafe never deletes, by name, anything it can't prove it owns. On POSIX
+#     there is no "unlink only if it is still this file" call, so on a failure
+#     Failsafe deletes NOTHING: it empties the file it created (through its own
+#     open descriptor, so whatever name or extra link it has now) and the refusal
+#     names what is left. On Windows the file is deleted through its own handle
+#     (that handle can only reach Failsafe's file) and a failed delete is reported.
+#  5. A concurrent change Failsafe detects (folder moved into a protected one,
+#     extra hard link, name replaced) refuses the export. Detection can't undo a
+#     change another process made: such a process can write into the caches
+#     itself. What Failsafe guarantees is that its OWN output never stays in a
+#     protected folder with content, and that the user is told what is left.
+#     The protected scan then re-verifies the whole project and reports any change.
+def _fold(name):
+    return os.path.normcase(name).lower()
+
+
+def _norm_path(p):
+    p = os.path.realpath(p)
+    return os.path.normcase(p) if IS_WIN or IS_MAC else p
+
+
+class ExportGuard:
+    """The protected folders' and files' identities, taken once at a trusted
+    moment (right after the project was inspected and mirrored) and kept, so that
+    renaming or deleting a protected folder later can't make it unprotected.
+    Raises Refused if a protected entry can't be checked."""
+
+    def __init__(self, files=(), dirs=()):
+        self.dirs = {}       # identity -> path
+        self.absent = []     # (path, normalised path) of folders that don't exist
+        self.files = []      # (folder identity, folded name, path)
+        for d in dirs:
+            try:
+                st = os.stat(d)
+            except FileNotFoundError:
+                self.absent.append((d, _norm_path(d)))
+                continue
+            except OSError as exc:
+                raise Refused(R_EXPORT % ("%s can't be checked (%s)" % (d, _short(exc))))
+            self.dirs[_ident(st)] = d
+        for f in files:
+            try:
+                st = os.stat(os.path.dirname(os.path.abspath(f)))
+            except OSError as exc:
+                raise Refused(R_EXPORT % ("the folder of %s can't be checked (%s)"
+                                          % (f, _short(exc))))
+            self.files.append((_ident(st), _fold(os.path.basename(f)), f))
+
+    def revalidate(self):
+        """Every protected folder must still be where, and what, it was."""
+        for ident, d in self.dirs.items():
+            try:
+                now = _ident(os.stat(d))
+            except OSError:
+                now = None
+            if now != ident:
+                raise Refused(R_EXPORT % ("%s changed since the project was "
+                                          "inspected" % d))
+        for d, _n in self.absent:
+            if os.path.lexists(d):
+                raise Refused(R_EXPORT % ("%s appeared since the project was "
+                                          "inspected" % d))
+
+    def check_folder_ident(self, ident, dst):
+        if ident in self.dirs:
+            _refuse_inside(dst, self.dirs[ident])
+
+    def check_name(self, folder_ident, name, dst):
+        for fid, fname, f in self.files:
+            if fid == folder_ident and fname == _fold(name):
+                raise Refused(R_EXPORT % ("%s names the project file %s" % (dst, f)))
+
+    def check_absent(self, real_parent, dst):
+        n = _norm_path(real_parent)
+        for d, nd in self.absent:
+            if n == nd or n.startswith(nd.rstrip(os.sep) + os.sep):
+                _refuse_inside(dst, d)
+
+
+def check_export(dst, files=(), dirs=(), guard=None):
     """The absolute path to write an output (e.g. the manifest) to, outside the
     containment, or raises Refused. Refused when:
     * ``dst`` already exists (never overwritten; a link or any entry counts);
     * its folder is missing or not a folder;
-    * its folder is, or is inside, a protected folder (``dirs``: caches, the
-      throwaway folder) — judged by folder IDENTITY up the whole chain, so a
-      symlink, junction, other case spelling or bind mount of it counts too;
-    * it names a protected file (``files``: the closure's .blends and inputs).
+    * its folder is, or is inside, a protected folder — judged by folder IDENTITY
+      (``guard``, else taken now from ``dirs``) up the whole chain, so a symlink,
+      junction, other case spelling, bind mount or later RENAME of it counts too;
+    * it names a protected file (``files``) in the same folder, any case;
+    * a protected folder changed or appeared since ``guard`` was taken.
     """
+    if guard is None:
+        guard = ExportGuard(files, dirs)
     if not dst:
         raise Refused(R_EXPORT % "no path")
     dst = os.path.abspath(dst)
@@ -1519,58 +1620,40 @@ def check_export(dst, files=(), dirs=()):
     parent = os.path.dirname(dst)
     if not os.path.isdir(parent):
         raise Refused(R_EXPORT % ("%s is not a folder" % parent))
-    prot_dirs = {}
-    for d in dirs:
-        try:
-            prot_dirs[_ident(os.stat(d))] = d
-        except OSError:
-            continue
-    prot_files = set()
-    for f in files:
-        try:
-            prot_files.add(_ident(os.stat(f)))
-        except OSError:
-            continue
+    guard.revalidate()
     p = os.path.realpath(parent)
+    guard.check_absent(p, dst)
+    first = True
     while True:
         try:
             ident = _ident(os.stat(p))
         except OSError:
             raise Refused(R_EXPORT % ("%s can't be checked" % p))
-        if ident in prot_dirs:
-            raise Refused(R_EXPORT % ("%s is inside %s, which is part of the project "
-                                      "or Failsafe's throwaway folder"
-                                      % (dst, prot_dirs[ident])))
+        guard.check_folder_ident(ident, dst)
+        if first:
+            guard.check_name(ident, os.path.basename(dst), dst)
+            first = False
         up = os.path.dirname(p)
         if up == p:
             break
         p = up
-    # Same-folder spellings of a protected file (case, aliases) by identity.
-    for f in files:
-        try:
-            if os.path.samefile(os.path.dirname(f), parent) and \
-                    os.path.normcase(os.path.basename(f)).lower() == \
-                    os.path.normcase(os.path.basename(dst)).lower():
-                raise Refused(R_EXPORT % ("%s names the project file %s" % (dst, f)))
-        except OSError:
-            continue
     return dst
 
 
-# Test hook: called (with the destination) after the destination folder has been
-# opened and verified and before the file is created in it. The regressions use
-# it to swap links / move folders inside that window.
+# Test seams. ``_EXPORT_RACE_HOOK(stage, dst, info)`` is called at "bound" (the
+# folder is opened and judged, nothing created yet), "written" (all bytes written,
+# nothing published or re-checked yet) and "published" (the final name exists,
+# the post-checks have not run). ``info`` has "tmp" (the staged file's path, or
+# None) and "fd". ``_os_write`` is the write call (short writes are simulated
+# through it); ``_FORCE_NAMED_STAGE`` makes Linux use the staged-file path.
 _EXPORT_RACE_HOOK = None
+_os_write = os.write
+_FORCE_NAMED_STAGE = False
 
 
-def _prot_idents(dirs):
-    out = {}
-    for d in dirs:
-        try:
-            out[_ident(os.stat(d))] = d
-        except OSError:
-            continue
-    return out
+def _hook(stage, dst, info):
+    if _EXPORT_RACE_HOOK:
+        _EXPORT_RACE_HOOK(stage, dst, info)
 
 
 def _refuse_inside(dst, prot):
@@ -1578,7 +1661,44 @@ def _refuse_inside(dst, prot):
                               "Failsafe's throwaway folder" % (dst, prot)))
 
 
-def _posix_chain_check(dfd, prot, dst):
+def _copy_into(fd, src):
+    """Write ALL of ``src`` to ``fd``: a short write continues where it stopped, a
+    write that makes no progress refuses, and the result's size must equal what
+    was read and the source's size. Returns the byte count."""
+    total = 0
+    with open(src, "rb") as fh:
+        while True:
+            b = fh.read(1 << 20)
+            if not b:
+                break
+            view = memoryview(b)
+            while len(view):
+                n = _os_write(fd, view)
+                if not isinstance(n, int) or n <= 0 or n > len(view):
+                    raise Refused(R_EXPORT % ("writing stopped making progress "
+                                              "(write returned %r)" % (n,)))
+                view = view[n:]
+                total += n
+        src_size = os.fstat(fh.fileno()).st_size
+    if os.fstat(fd).st_size != total or total != src_size:
+        raise Refused(R_EXPORT % ("the copy is incomplete (%d of %d bytes)"
+                                  % (os.fstat(fd).st_size, src_size)))
+    os.fsync(fd)
+    return total
+
+
+def _withdraw(fd):
+    """Empty the file Failsafe created, through its own descriptor (whatever name
+    or extra links it has by now). True if it is empty."""
+    try:
+        os.ftruncate(fd, 0)
+        os.fsync(fd)
+        return os.fstat(fd).st_size == 0
+    except OSError:
+        return False
+
+
+def _posix_chain_check(dfd, guard, dst):
     """Walk from the OPEN folder ``dfd`` up to the root through ``..`` (openat), so
     what is judged is the folder the file is created in, not a path that can be
     re-pointed. Refuses if any folder on the way is a protected one."""
@@ -1586,8 +1706,7 @@ def _posix_chain_check(dfd, prot, dst):
     try:
         while True:
             st = os.fstat(cur)
-            if _ident(st) in prot:
-                _refuse_inside(dst, prot[_ident(st)])
+            guard.check_folder_ident(_ident(st), dst)
             up = os.open("..", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0),
                          dir_fd=cur)
             st_up = os.fstat(up)
@@ -1599,40 +1718,143 @@ def _posix_chain_check(dfd, prot, dst):
         os.close(cur)
 
 
-def _export_posix(src, dst, prot):
+def _posix_stage(dfd):
+    """An empty file in the open folder to write the output into: Linux O_TMPFILE
+    (no name at all until it is published), else a new, randomly named hidden
+    file created exclusively. Returns (fd, name or None)."""
+    import errno
+    import secrets
+    if IS_LINUX and not _FORCE_NAMED_STAGE and hasattr(os, "O_TMPFILE") and \
+            os.path.isdir("/proc/self/fd"):
+        try:
+            return os.open(".", os.O_TMPFILE | os.O_WRONLY | os.O_CLOEXEC, 0o644,
+                           dir_fd=dfd), None
+        except OSError as exc:
+            if exc.errno not in (errno.EOPNOTSUPP, errno.EISDIR, errno.EINVAL):
+                raise
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | \
+        getattr(os, "O_CLOEXEC", 0)
+    for _i in range(16):
+        name = ".failsafe-export-%s.part" % secrets.token_hex(8)
+        try:
+            return os.open(name, flags, 0o644, dir_fd=dfd), name
+        except FileExistsError:
+            continue
+    raise Refused(R_EXPORT % "no free name for the staged copy")
+
+
+def _libc():
+    import ctypes
+    return ctypes, ctypes.CDLL(None, use_errno=True)
+
+
+def _rename_noreplace(dfd, old, new):
+    """Atomically rename ``old`` to ``new`` inside the open folder, failing (never
+    replacing) if ``new`` exists. Raises FileExistsError / OSError / Refused."""
+    ctypes, libc = _libc()
+    a, b = os.fsencode(old), os.fsencode(new)
+    if IS_MAC:
+        fn = libc.renameatx_np
+        fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p,
+                       ctypes.c_uint]
+        rc = fn(dfd, a, dfd, b, 0x4)                      # RENAME_EXCL
+    elif IS_LINUX:
+        fn = getattr(libc, "renameat2", None)
+        if fn is not None:
+            fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int,
+                           ctypes.c_char_p, ctypes.c_uint]
+            rc = fn(dfd, a, dfd, b, 1)                    # RENAME_NOREPLACE
+        else:
+            nr = {"x86_64": 316, "aarch64": 276}.get(platform.machine())
+            if nr is None:
+                raise Refused(R_EXPORT % "no no-replace rename on this system")
+            libc.syscall.restype = ctypes.c_long
+            rc = libc.syscall(ctypes.c_long(nr), ctypes.c_int(dfd), a,
+                              ctypes.c_int(dfd), b, ctypes.c_uint(1))
+    else:
+        raise Refused(R_EXPORT % "no no-replace rename on this system")
+    if rc != 0:
+        e = ctypes.get_errno()
+        raise OSError(e, os.strerror(e), new)
+
+
+def _export_posix(src, dst, guard):
     parent, name = os.path.split(dst)
     dfd = os.open(parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     try:
-        _posix_chain_check(dfd, prot, dst)
-        if _EXPORT_RACE_HOOK:
-            _EXPORT_RACE_HOOK(dst)
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(name, flags, 0o644, dir_fd=dfd)   # created IN the verified folder
-        ok = False
+        _posix_chain_check(dfd, guard, dst)
+        guard.check_name(_ident(os.fstat(dfd)), name, dst)
+        info = {"tmp": None, "fd": None}
+        _hook("bound", dst, info)
+        fd, tmp = _posix_stage(dfd)
+        info.update(tmp=os.path.join(parent, tmp) if tmp else None, fd=fd)
+        published = False
         try:
-            with open(src, "rb") as fh:
-                while True:
-                    b = fh.read(1 << 20)
-                    if not b:
-                        break
-                    os.write(fd, b)
-            # The folder may have been MOVED meanwhile (into a cache): judge it again
-            # through the same open folder, and check the name still is this file.
-            _posix_chain_check(dfd, prot, dst)
-            if _ident(os.stat(name, dir_fd=dfd, follow_symlinks=False)) != \
-                    _ident(os.fstat(fd)):
-                raise Refused(R_EXPORT % ("%s was replaced while it was written" % dst))
-            ok = True
+            _copy_into(fd, src)
+            _hook("written", dst, info)
+            guard.revalidate()
+            _posix_chain_check(dfd, guard, dst)
+            st = os.fstat(fd)
+            if st.st_nlink != (1 if tmp else 0):
+                raise Refused(R_EXPORT % ("another name was given to %s while it was "
+                                          "written" % dst))
+            if tmp is None:
+                os.link("/proc/self/fd/%d" % fd, name, dst_dir_fd=dfd,
+                        follow_symlinks=True)               # never replaces
+            else:
+                if _ident(os.stat(tmp, dir_fd=dfd, follow_symlinks=False)) != \
+                        _ident(st):
+                    raise Refused(R_EXPORT % ("the staged copy of %s was replaced "
+                                              "while it was written" % dst))
+                _rename_noreplace(dfd, tmp, name)           # never replaces
+            published = True
+            _hook("published", dst, info)
+            # Post-checks: the name is this file, it has one name, and the folder
+            # was not moved into a protected one meanwhile.
+            try:
+                here = _ident(os.stat(name, dir_fd=dfd, follow_symlinks=False))
+            except OSError:
+                here = None
+            if here != _ident(os.fstat(fd)):
+                raise Refused(R_EXPORT % ("%s was replaced while it was written; the "
+                                          "file now there is not Failsafe's and was "
+                                          "left alone" % dst))
+            if os.fstat(fd).st_nlink != 1:
+                raise Refused(R_EXPORT % ("another name was given to %s while it was "
+                                          "written" % dst))
+            guard.revalidate()
+            _posix_chain_check(dfd, guard, dst)
+            return dst
+        except BaseException as exc:
+            emptied = _withdraw(fd)
+            if published:
+                left = "the file Failsafe created (published as %s)" % dst
+            elif tmp:
+                left = "the staged file %s" % os.path.join(parent, tmp)
+            else:
+                left = None
+            if left is None and os.fstat(fd).st_nlink == 0:
+                note = "nothing was left behind"
+            else:
+                left = left or "the file Failsafe created"
+                note = ("Failsafe deleted nothing; it %s %s, which is left where it "
+                        "is now (it may have been moved or linked elsewhere); remove "
+                        "it yourself" % ("emptied" if emptied else "could NOT empty",
+                                         left))
+            if isinstance(exc, Refused):
+                raise Refused("%s; %s" % (exc.reason, note)) from exc
+            if isinstance(exc, FileExistsError):
+                raise Refused(R_EXPORT % ("%s appeared while the output was written; "
+                                          "Failsafe never overwrites it; %s"
+                                          % (dst, note))) from exc
+            if isinstance(exc, OSError):
+                raise Refused(R_EXPORT % ("%s couldn't be written (%s); %s"
+                                          % (dst, _short(exc), note))) from exc
+            raise
         finally:
             os.close(fd)
-            if not ok:
-                try:
-                    os.unlink(name, dir_fd=dfd)
-                except OSError:
-                    pass
     finally:
         os.close(dfd)
-    return dst
 
 
 def _win_final_path(k32, h):
@@ -1649,24 +1871,31 @@ def _win_final_path(k32, h):
     return p
 
 
-def _win_chain_check(path, prot, dst):
+def _win_chain_check(path, guard, dst):
     p = path
     while True:
-        ident = _ident(os.stat(p))
-        if ident in prot:
-            _refuse_inside(dst, prot[ident])
+        guard.check_folder_ident(_ident(os.stat(p)), dst)
         up = os.path.dirname(p)
         if up == p:
             break
         p = up
 
 
-def _export_win(src, dst, prot):
+def _win_delete(k32, h):
+    """Delete the file behind handle ``h`` (FILE_DISPOSITION_INFO; the handle can
+    only reach Failsafe's own file). True if Windows accepted it."""
+    import ctypes
+    one = ctypes.c_ubyte(1)
+    return bool(k32.SetFileInformationByHandle(h, 4, ctypes.byref(one), 1))
+
+
+def _export_win(src, dst, guard):
     """Windows: hold the destination folder open WITHOUT delete sharing (so it and
     the folders above it can't be renamed or replaced while held), create the file
-    by the folder's FINAL path (junctions and links already resolved, so re-pointing
-    one in the given path no longer matters), then check from the created file's own
-    handle that it is in that folder; otherwise delete it through the handle."""
+    exclusively, with no sharing, by the folder's FINAL path (junctions and links
+    already resolved), write all of it, then check from the file's own handle that
+    its folder IS the held folder (by identity) and that it has one name;
+    otherwise empty it and delete it through its handle."""
     import ctypes
     import msvcrt
     from ctypes import wintypes
@@ -1679,6 +1908,7 @@ def _export_win(src, dst, prot):
                                               wintypes.DWORD, wintypes.DWORD]
     k32.SetFileInformationByHandle.argtypes = [wintypes.HANDLE, ctypes.c_int,
                                                ctypes.c_void_p, wintypes.DWORD]
+    k32.SetFileInformationByHandle.restype = wintypes.BOOL
     k32.CloseHandle.argtypes = [wintypes.HANDLE]
     invalid = wintypes.HANDLE(-1).value
     parent, name = os.path.split(dst)
@@ -1691,9 +1921,11 @@ def _export_win(src, dst, prot):
         raise OSError(ctypes.get_last_error(), "can't open %s" % parent)
     try:
         dpath = _win_final_path(k32, hd)
-        _win_chain_check(dpath, prot, dst)
-        if _EXPORT_RACE_HOOK:
-            _EXPORT_RACE_HOOK(dst)
+        _win_chain_check(dpath, guard, dst)
+        d_ident = _ident(os.stat(dpath))
+        guard.check_name(d_ident, name, dst)
+        info = {"tmp": None, "fd": None}
+        _hook("bound", dst, info)
         target = os.path.join(dpath, name)
         # GENERIC_WRITE | DELETE | FILE_READ_ATTRIBUTES; no sharing; CREATE_NEW;
         # FILE_FLAG_OPEN_REPARSE_POINT (never through a link at the name).
@@ -1701,49 +1933,83 @@ def _export_win(src, dst, prot):
                              else target, 0x40000000 | 0x00010000 | 0x80, 0, None, 1,
                              0x00200000 | 0x80, None)
         if hf in (None, invalid):
-            raise OSError(ctypes.get_last_error(), "can't create %s" % dst)
-        fd = msvcrt.open_osfhandle(hf, os.O_WRONLY | getattr(os, "O_BINARY", 0))
-        ok = False
+            err = ctypes.get_last_error()
+            if err in (80, 183):                 # ERROR_FILE_EXISTS / ALREADY_EXISTS
+                raise Refused(R_EXPORT % ("%s appeared while the output was written; "
+                                          "Failsafe never overwrites it" % dst))
+            raise OSError(err, "can't create %s" % dst)
+        fd = None
         try:
-            with open(src, "rb") as fh:
-                while True:
-                    b = fh.read(1 << 20)
-                    if not b:
-                        break
-                    os.write(fd, b)
+            fd = msvcrt.open_osfhandle(hf, os.O_WRONLY | getattr(os, "O_BINARY", 0))
+            info["fd"] = fd
+            _copy_into(fd, src)
+            _hook("written", dst, info)
+            # On Windows the final name exists from creation (held, unshared);
+            # "published" is the same moment, before the checks.
+            _hook("published", dst, info)
+            guard.revalidate()
             fpath = _win_final_path(k32, hf)
-            if os.path.normcase(os.path.dirname(fpath)) != os.path.normcase(dpath):
+            fdir = os.path.dirname(fpath)
+            if _ident(os.stat(fdir)) != d_ident or \
+                    _ident(os.stat(dpath)) != d_ident:
                 raise Refused(R_EXPORT % ("%s was created outside the checked folder "
                                           "(%s)" % (dst, fpath)))
-            _win_chain_check(os.path.dirname(fpath), prot, dst)
-            ok = True
+            _win_chain_check(fdir, guard, dst)
+            if os.fstat(fd).st_nlink != 1:
+                raise Refused(R_EXPORT % ("another name was given to %s while it was "
+                                          "written" % dst))
+            return dst
+        except BaseException as exc:
+            emptied = _withdraw(fd) if fd is not None else False
+            try:
+                extra = fd is not None and os.fstat(fd).st_nlink > 1
+            except OSError:
+                extra = True
+            deleted = _win_delete(k32, hf)
+            err = ctypes.get_last_error()
+            if deleted:
+                note = "the file Failsafe created was deleted"
+                if extra:
+                    note += (" (another name it had been given %s)" % (
+                        "was emptied and is left; remove it yourself" if emptied
+                        else "could NOT be emptied; remove it yourself"))
+            else:
+                note = ("the file Failsafe created couldn't be removed (Windows error "
+                        "%s); it was %s and is left at %s; remove it yourself"
+                        % (err, "emptied" if emptied else "NOT emptied", dst))
+            if isinstance(exc, Refused):
+                raise Refused("%s; %s" % (exc.reason, note)) from exc
+            if isinstance(exc, OSError):
+                raise Refused(R_EXPORT % ("%s couldn't be written (%s); %s"
+                                          % (dst, _short(exc), note))) from exc
+            raise
         finally:
-            if not ok:
-                one = ctypes.c_ubyte(1)        # FILE_DISPOSITION_INFO.DeleteFile
-                k32.SetFileInformationByHandle(hf, 4, ctypes.byref(one), 1)
-            os.close(fd)
+            if fd is not None:
+                os.close(fd)              # closes hf too
+            else:
+                k32.CloseHandle(hf)
     finally:
         k32.CloseHandle(hd)
-    return dst
 
 
-def export_file(src, dst, files=(), dirs=()):
+def export_file(src, dst, files=(), dirs=(), guard=None):
     """Copy ``src`` (inside the throwaway folder) to ``dst`` outside the containment.
 
-    ``check_export`` first (no overwrite, no protected destination). Then the
+    ``check_export`` first (no overwrite, no protected destination; protected
+    folders judged by the identities in ``guard``, taken at inspection). Then the
     destination FOLDER is opened once and everything after is bound to that open
-    folder, not to its path: it is judged by walking up from the open folder, the
-    file is created in it exclusively (POSIX: ``openat`` with O_EXCL|O_NOFOLLOW;
-    Windows: the held folder's final path, see ``_export_win``), and the folder is
-    judged again after writing. Re-pointing a link in the path, or moving the folder
-    into a cache, can't make the file land in a protected folder: either it is
-    created in the verified folder or it is removed and the export refused.
-    Raises Refused or OSError."""
-    dst = check_export(dst, files, dirs)
-    prot = _prot_idents(dirs)
+    folder: it is judged by walking up from the open folder, the output is written
+    completely into an unpublished file there and published under its name only
+    by an operation that never replaces anything, and the folder, the name and
+    the file's link count are judged again after. See the threat model above.
+    Raises Refused (with what, if anything, is left behind) or OSError (nothing
+    was created)."""
+    if guard is None:
+        guard = ExportGuard(files, dirs)
+    dst = check_export(dst, guard=guard)
     if IS_WIN:
-        return _export_win(src, dst, prot)
-    return _export_posix(src, dst, prot)
+        return _export_win(src, dst, guard)
+    return _export_posix(src, dst, guard)
 
 
 # ===================================================================== entry

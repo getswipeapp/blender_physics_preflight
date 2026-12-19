@@ -949,3 +949,73 @@ right after the path check (`98aee9e` wrote into the cache; now refused); link
 re-pointed after the folder was opened (written into the verified folder, cache
 empty); the verified folder moved into the cache (POSIX: detected and removed;
 Windows: the move is blocked by the held folder).
+
+## Review round 3 (relayed 2026-12-18: independent review of `8ed7c4e` = NEEDS CHANGE)
+The symlink race was resolved in the reviewer's Linux reproduction. Six findings
+remained: (1) the cleanup could delete someone else's file (rename the manifest
+while it is written, put another file at its name: the `finally` unlinked that
+file); (2) `os.write`'s return value was ignored, so a short write exported a
+partial file and reported success; (3) `_prot_idents` silently dropped a protected
+folder whose path no longer resolved, so renaming the cache and pointing the
+output link at its new name let the export land inside it; (4) a hard link to the
+output added inside a cache while it was written was not noticed; (5) Windows:
+`open_osfhandle` sat outside the cleanup, the delete result was ignored, and the
+final-path test compared strings, not identities; (6) regressions B and C could
+pass without their mutation happening. `8ed7c4e` stays frozen; fixes are on
+`rpf-audit01-r4`.
+
+**Threat model (now written down in `protect.py` above `ExportGuard`).** The
+destination's path may contain links or junctions, and other processes of the
+same user may change folders and files while the export runs. Guarantees: the file
+is created only in the folder that was opened and judged; protected folders are
+recognised by the identity taken at inspection, and a missing identity refuses;
+the output is published under its name only complete and only by an operation that
+never replaces an entry; Failsafe never deletes by name anything it can't prove is
+its own; a detected concurrent change refuses the export. Not claimed: detection
+can't undo a change another process made (that process can write into the caches
+itself); what is guaranteed is that Failsafe's own output never stays in a
+protected folder WITH CONTENT, and that the user is told what is left.
+
+What changed:
+- **Protected identities kept (finding 3).** `ExportGuard` takes the protected
+  folders' identities (and the protected files' folder + name) once, right after
+  inspection and mirroring, and the scan passes it to `check_export` and
+  `export_file`. Before each check it is revalidated: a protected folder that no
+  longer has its identity at its path, or one that appeared, refuses. A folder that
+  can't be checked when the guard is taken refuses.
+- **Publication (findings 1 and 4).** POSIX: the output is written into an
+  unpublished file in the opened folder (Linux: `O_TMPFILE`, no name at all; else a
+  random hidden `.failsafe-export-*.part` created exclusively), checked (complete,
+  folder chain, link count, staged name still this file), then published by
+  `linkat` (Linux) or a no-replace rename (`renameat2(RENAME_NOREPLACE)`,
+  `renameatx_np(RENAME_EXCL)`), which never replace an entry, so no cleanup of the
+  final name is ever needed. After publishing: the name must be this file, with one
+  link, and the folder chain is judged again. On ANY failure Failsafe deletes
+  nothing: it empties its own file through its descriptor (whatever name or extra
+  link it has by then) and the refusal names what is left. Windows: unchanged
+  creation in the held folder (no sharing, so the file can't be renamed or replaced
+  while written) plus the checks below.
+- **Write-all (finding 2).** `_copy_into` continues after a short write, refuses a
+  write that makes no progress, and requires the result's size to equal both the
+  bytes read and the source's size; then `fsync`.
+- **Windows cleanup (finding 5).** The handle conversion is inside the cleanup
+  block; the delete's result is checked and a failed delete is reported with the
+  path (the file is emptied first); the created file's folder is compared with the
+  held folder by IDENTITY; an extra hard link refuses.
+- **Scan outcome.** A refused export also reports whether the project changed.
+
+Regressions (`tests/audit01_export.py`, 17 rows in the unit group, plain Python so
+the same rows run against earlier candidates): every row records that its hook ran
+and what the mutation did; path attacks have negative controls (the same mutation
+against a naive path writer, or with nothing held, reaches the cache). Rows: link
+re-pointed after the check / after binding; the folder, or an ancestor, moved into
+the cache; the file renamed and replaced while written (the other file survives);
+one-byte writes, zero-progress write, error after progress; the protected folder
+renamed and the link pointed at it; a protected folder gone; a hard link into the
+cache; the staged-file publish; the name taken while writing; Windows handle
+conversion failure and delete failure; case-sensitive folders (Windows via
+`fsutil setCaseSensitiveInfo` where the runner allows it); the folder moved after
+publishing. Scan group: the hard-link attack end to end (refused, the cache's extra
+name empty, originals identical, the project change reported). Local plain-Python
+run on macOS (builder-reported): 17/17 on this branch, 6/17 on `8ed7c4e`, 4/17 on
+`98aee9e`.
