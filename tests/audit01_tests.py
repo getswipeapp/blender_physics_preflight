@@ -919,6 +919,7 @@ def audit01_scan_tests():
             except OSError as exc:
                 hl_rec["mutation"] = "blocked: %s" % type(exc).__name__
                 hl_rec["errno"] = exc.errno
+                hl_rec["winerror"] = getattr(exc, "winerror", None)
         s_hl = walk(simd)
         protect._EXPORT_RACE_HOOK = _hl
         try:
@@ -939,7 +940,9 @@ def audit01_scan_tests():
                        "file identical; the outcome says the project changed")
         else:
             # Only Windows may block it; on POSIX the link must really be made.
-            ok_hl = (IS_WIN and hl_rec.get("hook") == "written" and
+            ok_hl = (IS_WIN and hl_rec.get("mutation") == "blocked: PermissionError"
+                     and hl_rec.get("winerror") in (5, 32) and
+                     hl_rec.get("hook") == "written" and
                      o_hl.status == "scanned" and orig_same and extra_hl == [])
             want_hl = "Windows: link blocked -> scanned (POSIX: must be made)"
         try:
@@ -951,6 +954,62 @@ def audit01_scan_tests():
             "residue and the project change reported, originals intact)", ok_hl,
             (o_hl.status, o_hl.reason[-300:], hl_rec, "extra:", extra_hl,
              "hl size:", hl_size, "originals same:", orig_same), want_hl)
+        # Review round 4, finding 2, the WHOLE outcome: a link in the manifest's
+        # path is re-pointed after the folder was opened. The manifest is written
+        # complete in the verified folder; the scan returns THAT location and
+        # says the request moved; the CLI exits 3 naming the real location.
+        lk_good = os.path.join(tmp, "lk_good")
+        lk_other = os.path.join(tmp, "lk_other")
+        os.makedirs(lk_good)
+        os.makedirs(lk_other)
+        lk = os.path.join(tmp, "lk")
+        loc_rows = []
+        for via in ("scan", "cli"):
+            if os.path.lexists(lk):
+                audit01_export._rm_link(lk)
+            audit01_export._mk_link(lk, lk_good)
+            for f in os.listdir(lk_good):
+                os.unlink(os.path.join(lk_good, f))
+            lrec = {}
+
+            def _swap(stage, d, info, lrec=lrec):
+                if stage == "bound" and "hook" not in lrec:
+                    lrec["hook"] = stage
+                    audit01_export._rm_link(lk)
+                    audit01_export._mk_link(lk, lk_other)
+            req = os.path.join(lk, "manifest_%s.json" % via)
+            protect._EXPORT_RACE_HOOK = _swap
+            try:
+                if via == "scan":
+                    o_lk = _scan(os.path.join(eqd, "eq.blend"),
+                                 args=["--json", "--manifest", "@OUT@/manifest.json"],
+                                 outputs={"manifest.json": req})
+                    res_lk = (o_lk.status, o_lk.files, o_lk.extra.get("output_moved"))
+                else:
+                    res_lk = cli.run(["--file", os.path.join(eqd, "eq.blend"),
+                                      "--manifest", req, "--json"])
+            finally:
+                protect._EXPORT_RACE_HOOK = None
+            real = os.path.join(lk_good, "manifest_%s.json" % via)
+            ok_file = os.path.isfile(real) and os.path.getsize(real) > 0
+            loc_rows.append((via, lrec.get("hook"), res_lk if via == "scan" else
+                             (res_lk[0], res_lk[1][:200]), ok_file,
+                             os.path.lexists(req)))
+        sc, cl = loc_rows
+        o_files, o_moved = sc[2][1], sc[2][2] or {}
+        try:
+            sc_same = len(o_files) == 1 and os.path.samefile(
+                o_files[0], os.path.join(lk_good, "manifest_scan.json"))
+        except OSError:
+            sc_same = False
+        ok_loc = (sc[1] == "bound" and sc[2][0] == "scanned" and sc_same and
+                  list(o_moved.values()) == o_files and sc[3] and not sc[4] and
+                  cl[1] == "bound" and cl[2][0] == 3 and "NOT at" in cl[2][1] and
+                  cl[3] and not cl[4])
+        add("a link in the manifest's path re-pointed while it is written: the scan "
+            "returns the REAL location and says the request moved; the CLI exits 3 "
+            "naming it", ok_loc, loc_rows,
+            "scanned, files = the verified file, output_moved set; CLI exit 3 'NOT at'")
         code, txt = cli.run(["--file", os.path.join(nd, "top_abs.blend"), "--json"])
         try:
             d = json.loads(txt)

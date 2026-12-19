@@ -542,8 +542,14 @@ def _scan_file(opts):
                 {"tool": "failsafe", "schema": 1, "file": f, "scanned": False,
                  "overall_exit": EXIT_USAGE, "error": o.reason}, indent=2)
         return EXIT_USAGE, "Failsafe: error scanning %s: %s\n" % (f, o.reason)
-    if opts.get("manifest") and opts["manifest"] not in o.files:
-        return EXIT_USAGE, "Failsafe: the manifest wasn't produced\n" + o.out
+    if opts.get("manifest"):
+        moved = (o.extra.get("output_moved") or {}).get(opts["manifest"])
+        if moved:
+            return EXIT_USAGE, ("Failsafe: the manifest is complete at %s, NOT at %s: "
+                                "a link in that path was changed while it was "
+                                "written\n" % (moved, opts["manifest"])) + o.out
+        if os.path.abspath(opts["manifest"]) not in o.files:
+            return EXIT_USAGE, "Failsafe: the manifest wasn't produced\n" + o.out
     return o.exit, o.out
 
 

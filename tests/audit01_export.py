@@ -86,13 +86,17 @@ def _read(p):
         return None
 
 
+LAST = {}          # the path the last successful export returned
+
+
 def _run(protect, src, dst, files=(), dirs=(), hook=None, guard=None):
     protect._EXPORT_RACE_HOOK = hook
+    LAST.clear()
     try:
         if guard is not None:
-            protect.export_file(src, dst, guard=guard)
+            LAST["path"] = protect.export_file(src, dst, guard=guard)
         else:
-            protect.export_file(src, dst, list(files), list(dirs))
+            LAST["path"] = protect.export_file(src, dst, list(files), list(dirs))
         return "written", ""
     except protect.Refused as exc:
         return "refused", exc.reason
@@ -122,6 +126,19 @@ def _try(rec, key, fn):
     except OSError as exc:
         rec[key] = "blocked: %s" % type(exc).__name__
         rec[key + "_errno"] = exc.errno
+        rec[key + "_winerror"] = getattr(exc, "winerror", None)
+
+
+# Windows "the protection blocked it": only these classifications count, so an
+# unrelated failure (missing path, bad setup) can't pass as protection.
+# 32 = ERROR_SHARING_VIOLATION, 5 = ERROR_ACCESS_DENIED (Windows refuses to
+# rename a folder with an open handle below it), 80 = ERROR_FILE_EXISTS.
+WIN_BLOCK = {"PermissionError": (5, 32), "FileExistsError": (80,)}
+
+
+def win_blocked(rec, key="mutation", cls="PermissionError"):
+    return IS_WIN and rec.get(key) == "blocked: %s" % cls and \
+        rec.get(key + "_winerror") in WIN_BLOCK[cls]
 
 
 def hardlink(srcp, dst, follow):
@@ -269,10 +286,10 @@ def export_rows(protect, tmp):
             got = (res, content, keep, rec, "residue:", _residue(cache), "control:",
                    ctl)
             if IS_WIN:
-                ok = (rec.get("mutation") == "blocked: PermissionError" and
-                      res[0] == "written" and
+                ok = (win_blocked(rec) and res[0] == "written" and
                       _read(os.path.join(folder, "manifest.json")) == SRC)
-                want = "move BLOCKED by the held folder (PermissionError); written"
+                want = ("move BLOCKED by the held folder (PermissionError, winerror "
+                        "5/32); written")
             else:
                 ok = (rec.get("mutation") is True and res[0] == "refused" and
                       ("nothing was left behind" in res[1] or
@@ -318,9 +335,17 @@ def export_rows(protect, tmp):
                len(_read(stolen) or b"") if os.path.exists(stolen) else None,
                "dst:", _read(dst) is not None and len(_read(dst)))
         if IS_WIN:
-            ok = (rec.get("mutation") == "blocked: PermissionError" and
-                  res[0] == "written" and _read(dst) == SRC)
-            want = "rename of the open file BLOCKED; written complete"
+            # control: the same rename of a file nobody holds succeeds
+            ctl = {}
+            free = os.path.join(good, "free.txt")
+            with open(free, "wb") as fh:
+                fh.write(b"x")
+            _try(ctl, "renamed", lambda: os.rename(free, stolen))
+            got = got + ("control:", ctl)
+            ok = (win_blocked(rec) and res[0] == "written" and _read(dst) == SRC
+                  and ctl["renamed"] is True)
+            want = ("rename of the open file BLOCKED (winerror 5/32); written "
+                    "complete; control: an unheld file renames")
         else:
             ok = (rec.get("hook") == "written" and rec.get("mutation") is True and
                   res[0] == "refused" and victim_left and
@@ -460,9 +485,8 @@ def export_rows(protect, tmp):
             want = "link made -> refused; the linked file emptied; no content in cache"
         else:
             # Only Windows may block it; on POSIX the link must really be made.
-            ok = IS_WIN and rec.get("hook") == "written" and \
-                res[0] == "written" and _read(dst) == SRC and not content and \
-                keep and str(rec.get("mutation")).startswith("blocked")
+            ok = win_blocked(rec) and rec.get("hook") == "written" and \
+                res[0] == "written" and _read(dst) == SRC and not content and keep
             want = "Windows: link BLOCKED -> written (POSIX: the link must be made)"
         return ok, got, want
     add("a hard link to the output added inside a cache while it is written -> "
@@ -501,9 +525,17 @@ def export_rows(protect, tmp):
         res = _run(protect, src, dst, [], [cache], hook=_hook("written", take, rec))
         got = (res, rec, "dst:", _read(dst))
         if IS_WIN:
-            ok = str(rec.get("mutation")).startswith("blocked") and \
-                res[0] == "written" and _read(dst) == SRC
-            want = "their create BLOCKED (the name is Failsafe's open file); written"
+            ctl = {}
+
+            def free_create():
+                with open(os.path.join(good, "free.json"), "xb") as fh:
+                    fh.write(theirs)
+            _try(ctl, "created", free_create)
+            got = got + ("control:", ctl)
+            ok = win_blocked(rec, cls="FileExistsError") and \
+                res[0] == "written" and _read(dst) == SRC and ctl["created"] is True
+            want = ("their create BLOCKED (FileExistsError, winerror 80); written; "
+                    "control: the same create at a free name works")
         else:
             ok = rec.get("mutation") is True and res[0] == "refused" and \
                 _read(dst) == theirs and "never overwrites" in res[1]
@@ -609,9 +641,14 @@ def export_rows(protect, tmp):
         content, keep = _content(cache)
         got = (res, rec, "content:", content, keep, "residue:", _residue(cache))
         if IS_WIN:
-            ok = rec.get("mutation") == "blocked: PermissionError" and \
-                res[0] == "written" and not content
-            want = "move BLOCKED; written"
+            ctl = {}
+            f2 = os.path.join(rd, "g3_ctl")
+            os.makedirs(f2)
+            _try(ctl, "moved_unheld", lambda: os.rename(f2, os.path.join(cache, "c")))
+            got = got + ("control:", ctl)
+            ok = win_blocked(rec) and res[0] == "written" and not content and \
+                ctl["moved_unheld"] is True
+            want = "move BLOCKED (winerror 5/32); written; control: unheld folder moves"
         else:
             ok = rec.get("hook") == "published" and rec.get("mutation") is True and \
                 res[0] == "refused" and not content and keep and "emptied" in res[1]
@@ -620,6 +657,128 @@ def export_rows(protect, tmp):
         return ok, got, want
     add("the folder moved into the cache right AFTER the file was published -> "
         "refused and the file emptied (Windows: blocked)", r_after_publish)
+    # 18/19. Review r4 finding 1: the published output truncated, or rewritten at
+    # the same size, before the post-checks. Negative control: the same mutation
+    # with the content re-check switched off is reported as a success.
+    def r_corrupt(kind):
+        def run():
+            rd, good, cache, src = _setup(tmp, "cor_" + kind)
+            dst = os.path.join(good, "manifest.json")
+
+            def mutate_path(d):
+                with open(d, "r+b") as fh:
+                    if kind == "truncate":
+                        fh.truncate(0)
+                    else:
+                        fh.seek(len(SRC) // 2)
+                        fh.write(b"X")
+
+            def mutate_fd(fd):
+                if kind == "truncate":
+                    os.ftruncate(fd, 0)
+                else:
+                    os.lseek(fd, len(SRC) // 2, os.SEEK_SET)
+                    os.write(fd, b"X")
+
+            def attack(rec):
+                def h(d, info):
+                    _try(rec, "mutation", lambda: mutate_path(d))
+                    if IS_WIN:            # the path is blocked: corrupt via the fd
+                        mutate_fd(info["fd"])
+                        rec["simulated_via_fd"] = True
+                    rec["size_after"] = os.fstat(info["fd"]).st_size
+                return h
+            rec = {}
+            res = _run(protect, src, dst, [], [cache],
+                       hook=_hook("published", attack(rec), rec))
+            out = _read(dst)
+            # negative control: content re-check off -> "success" with bad content
+            ctl = {}
+            rd2, good2, cache2, src2 = _setup(tmp, "cor_%s_ctl" % kind)
+            dst2 = os.path.join(good2, "manifest.json")
+            real = getattr(protect, "_verify_content", None)
+            if real is not None:
+                protect._verify_content = lambda *a, **k: None
+            try:
+                ctl_res = _run(protect, src2, dst2, [], [cache2],
+                               hook=_hook("published", attack(ctl), ctl))
+            finally:
+                if real is not None:
+                    protect._verify_content = real
+            ctl_bad = ctl_res[0] == "written" and _read(dst2) != SRC
+            got = (res, rec, "dst bytes:", None if out is None else len(out),
+                   "control:", ctl_res[0], "control content wrong:", ctl_bad)
+            mutated = (win_blocked(rec) and rec.get("simulated_via_fd")) if IS_WIN \
+                else rec.get("mutation") is True
+            ok = rec.get("hook") == "published" and mutated and \
+                res[0] == "refused" and "changed after it was written" in res[1] \
+                and out != SRC and ctl_bad
+            return ok, got, ("mutation done%s; refused (content re-checked through "
+                             "the descriptor); control without the re-check reports "
+                             "success with wrong content" % (
+                                 " (path BLOCKED, done via the descriptor)" if IS_WIN
+                                 else ""))
+        return run
+    add("the published output TRUNCATED before the post-checks -> refused, never "
+        "reported as exported (control: without the re-check it is)",
+        r_corrupt("truncate"))
+    add("the published output REWRITTEN AT THE SAME SIZE before the post-checks -> "
+        "refused (control: without the re-check it is reported as exported)",
+        r_corrupt("samesize"))
+
+    # 20. Review r4 finding 2: the returned path must lead to the output.
+    def r_location():
+        rd, good, cache, src = _setup(tmp, "loc")
+        link = os.path.join(rd, "out")
+        _mk_link(link, good)
+        other = os.path.join(rd, "other")
+        os.makedirs(other)
+        rec = {}
+
+        def swap(_d, _i):
+            _rm_link(link)
+            _mk_link(link, other)
+            rec["mutation"] = os.path.realpath(link) == os.path.realpath(other)
+        req = os.path.join(link, "manifest.json")
+        res = _run(protect, src, req, [], [cache], hook=_hook("bound", swap, rec))
+        where = LAST.get("path")
+        real = os.path.join(good, "manifest.json")
+        try:
+            same = where is not None and os.path.samefile(where, real)
+        except OSError:
+            same = False
+        req_missing = not os.path.lexists(req)
+        # the plain case returns exactly the requested path
+        rd2, good2, cache2, src2 = _setup(tmp, "loc_plain")
+        plain = os.path.join(good2, "manifest.json")
+        res2 = _run(protect, src2, plain, [], [cache2])
+        plain_ok = res2[0] == "written" and LAST.get("path") == plain
+        got = (res, rec, "returned:", where, "leads to the output:", same,
+               "requested path missing:", req_missing, "plain returns request:",
+               plain_ok)
+        return (rec.get("mutation") and res[0] == "written" and same and
+                _read(where) == SRC and where != os.path.abspath(req) and
+                req_missing and plain_ok), got, \
+            "written in the verified folder; the RETURNED path leads to it (not the " \
+            "re-pointed request); plain export returns the request"
+    add("a link in the path re-pointed after binding -> the returned location is "
+        "the real, verified output (not the request that now leads elsewhere)",
+        r_location)
+
+    # 21. Review r4 finding 3: the exact path of a protected folder that didn't
+    # exist at inspection.
+    def r_absent_exact():
+        rd, good, cache, src = _setup(tmp, "abs")
+        missing = os.path.join(rd, "blendcache_new")
+        guard = protect.ExportGuard([], [cache, missing])
+        res = _run(protect, src, missing, guard=guard)
+        inside = _run(protect, src, os.path.join(missing, "m.json"), guard=guard)
+        created = os.path.lexists(missing)
+        return res[0] == "refused" and not created and inside[0] != "written", \
+            (res, "inside:", inside[0], "created:", created), \
+            "refused before anything is created; nothing at the protected name"
+    add("the exact path of a protected folder that did not exist -> refused before "
+        "anything is created there", r_absent_exact)
     return rows
 
 

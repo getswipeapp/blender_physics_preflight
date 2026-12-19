@@ -558,7 +558,12 @@ def scan(path, args, blender=None, version=None, timeout=300, facts=None,
             src = os.path.join(outdir, name)
             if os.path.isfile(src):
                 try:
-                    files.append(protect.export_file(src, dst, guard=guard))
+                    where = protect.export_file(src, dst, guard=guard)
+                    files.append(where)
+                    if where != os.path.abspath(dst):
+                        # Written, complete, in the folder that was checked; but the
+                        # requested path no longer leads there. Say where it is.
+                        extra.setdefault("output_moved", {})[dst] = where
                 except (protect.Refused, OSError) as exc:
                     reason = exc.reason if isinstance(exc, protect.Refused) else \
                         "the output couldn't be written (%s)" % protect._short(exc)

@@ -12427,11 +12427,11 @@ EXPECTED_GROUP_COUNTS = {
     "test_render_tests": 21,
     "profiles_tests": 12,
     "project_write_audit_tests": 17,
-    "audit01_unit_tests": 47,
+    "audit01_unit_tests": 51,
     "audit01_runtime_tests": 9,
-    "audit01_scan_tests": 31,
+    "audit01_scan_tests": 32,
     "audit01_snapshot_tests": 12,
-}  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 1665
+}  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 1670
 
 
 

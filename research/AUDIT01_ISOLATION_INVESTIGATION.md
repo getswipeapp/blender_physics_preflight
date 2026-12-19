@@ -1019,3 +1019,40 @@ publishing. Scan group: the hard-link attack end to end (refused, the cache's ex
 name empty, originals identical, the project change reported). Local plain-Python
 run on macOS (builder-reported): 17/17 on this branch, 6/17 on `8ed7c4e`, 4/17 on
 `98aee9e`.
+
+## Review round 4 (relayed 2026-12-18: independent review of `1614f12` = NEEDS CHANGE)
+The six round-3 findings were judged substantially addressed (the reviewer re-ran the
+plain-Python rows on Linux: 17/17, 6/17, 4/17, and reconstructed the source tree from
+the bundle). Five findings remained: (1) the published output truncated before the
+post-checks was still reported as exported (size checked only before publishing);
+(2) after a link in the path was re-pointed, the file landed correctly in the
+verified folder but `export_file` returned the request, which no longer led to it;
+(3) the exact path of a protected folder that didn't exist could receive an emptied
+file (`check_absent` judged only the parent); (4) Windows "blocked" branches accepted
+any OS error; (5) the threat model over-claimed. `1614f12` stays frozen; fixes are on
+`rpf-audit01-r5`.
+
+- **Content re-verified (1).** `_copy_into` also returns the SHA-256 of what was
+  written; the staged file (POSIX, O_RDWR) / created file (Windows, GENERIC_READ
+  added) is re-read through Failsafe's own descriptor as the LAST check
+  (`_verify_content`): exact size and hash, else refused (and emptied).
+- **Usable location (2).** `export_file` returns a path verified by identity to lead
+  to the output: the request, else the opened folder's path then (POSIX
+  `realpath` at open; current path via `/proc/self/fd` / `F_GETPATH`), else refused.
+  Windows returns the created file's final path if the request's folder no longer
+  resolves to the held folder. `scan()` records `output_moved`; the CLI exits 3
+  naming where the manifest actually is.
+- **Exact absent path (3).** `check_absent` judges the destination itself.
+- **Windows classification (4).** A Windows "blocked" result counts only as
+  `PermissionError` with winerror 5/32 (or `FileExistsError` 80 for a taken name),
+  the native code is recorded, and each blocked mutation has a control showing the
+  same operation succeeds on something not held.
+- **Threat model (5)** rewritten in `protect.py`: per-platform behaviour, the moment-
+  of-check boundary, failed withdrawal reported, possible residue, Windows final name
+  existing during writing.
+
+Regressions: 4 new export rows (truncation, same-size rewrite — each with a negative
+control that disables the re-check and is reported as a success —; returned
+location; exact absent path) and one scan-level row (the moved output end to end:
+scan result and CLI exit 3). Local macOS run (builder-reported): 21/21 on this
+branch; 17/21 on `1614f12` (exactly the four new rows fail).
