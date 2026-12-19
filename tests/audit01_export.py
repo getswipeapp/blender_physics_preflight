@@ -136,6 +136,30 @@ def _try(rec, key, fn):
 WIN_BLOCK = {"PermissionError": (5, 32), "FileExistsError": (80,)}
 
 
+def win_native_open(path, create_new=False):
+    """Windows: open ``path`` for writing through CreateFileW (not the C runtime,
+    whose errors carry no Windows code), so a refusal raises OSError WITH its
+    winerror (32 sharing violation, 80 file exists, ...). Returns a handle that
+    the caller closes with win_close."""
+    import ctypes
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateFileW.restype = wintypes.HANDLE
+    k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                                ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD,
+                                wintypes.HANDLE]
+    h = k32.CreateFileW(path, 0x40000000, 0x7, None, 1 if create_new else 3, 0x80,
+                        None)
+    if h in (None, wintypes.HANDLE(-1).value):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return h
+
+
+def win_close(h):
+    import ctypes
+    ctypes.WinDLL("kernel32").CloseHandle(ctypes.c_void_p(h))
+
+
 def win_blocked(rec, key="mutation", cls="PermissionError"):
     return IS_WIN and rec.get(key) == "blocked: %s" % cls and \
         rec.get(key + "_winerror") in WIN_BLOCK[cls]
@@ -519,6 +543,9 @@ def export_rows(protect, tmp):
 
         def take(d, _i):
             def go():
+                if IS_WIN:
+                    win_close(win_native_open(d, create_new=True))
+                    return
                 with open(d, "xb") as fh:
                     fh.write(theirs)
             _try(rec, "mutation", go)
@@ -528,8 +555,8 @@ def export_rows(protect, tmp):
             ctl = {}
 
             def free_create():
-                with open(os.path.join(good, "free.json"), "xb") as fh:
-                    fh.write(theirs)
+                win_close(win_native_open(os.path.join(good, "free.json"),
+                                          create_new=True))
             _try(ctl, "created", free_create)
             got = got + ("control:", ctl)
             ok = win_blocked(rec, cls="FileExistsError") and \
@@ -666,6 +693,9 @@ def export_rows(protect, tmp):
             dst = os.path.join(good, "manifest.json")
 
             def mutate_path(d):
+                if IS_WIN:              # the attempt by path, with its native code
+                    win_close(win_native_open(d))
+                    return
                 with open(d, "r+b") as fh:
                     if kind == "truncate":
                         fh.truncate(0)

@@ -992,16 +992,17 @@ def audit01_scan_tests():
                 protect._EXPORT_RACE_HOOK = None
             real = os.path.join(lk_good, "manifest_%s.json" % via)
             ok_file = os.path.isfile(real) and os.path.getsize(real) > 0
+            if via == "scan":           # checked now: the next pass empties lk_good
+                try:
+                    sc_same = len(res_lk[1]) == 1 and os.path.samefile(res_lk[1][0],
+                                                                       real)
+                except OSError:
+                    sc_same = False
             loc_rows.append((via, lrec.get("hook"), res_lk if via == "scan" else
                              (res_lk[0], res_lk[1][:200]), ok_file,
                              os.path.lexists(req)))
         sc, cl = loc_rows
         o_files, o_moved = sc[2][1], sc[2][2] or {}
-        try:
-            sc_same = len(o_files) == 1 and os.path.samefile(
-                o_files[0], os.path.join(lk_good, "manifest_scan.json"))
-        except OSError:
-            sc_same = False
         ok_loc = (sc[1] == "bound" and sc[2][0] == "scanned" and sc_same and
                   list(o_moved.values()) == o_files and sc[3] and not sc[4] and
                   cl[1] == "bound" and cl[2][0] == 3 and "NOT at" in cl[2][1] and
