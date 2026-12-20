@@ -1112,3 +1112,23 @@ Linux bind-mount rows run in a private mount namespace (`unshare -rm`, else
 no namespace can be made. Local macOS run (builder-reported): 27/27 here (bind rows
 and the case-sensitive row n/a on macOS); `a0e8903` 26/27 (the absent + redirection
 combination fails); `1614f12` 22/27. Linux and Windows discrimination: CI.
+
+## Review round 7: independent closure review of `b951a1d` (NEEDS CHANGE) and the fix (branch `rpf-audit01-r8`)
+
+`b951a1d` is frozen (branch `rpf-audit01-r7`). Builder-reported until independently reviewed.
+
+| Finding | Change |
+|---|---|
+| 1. CRITICAL: the stale-folder sweep removed any folder in the temp folder whose name began `failsafe_protect_` once it was old, when its ownership record was missing or unreadable (falling back to the folder's age); it ran before the version check. The reviewer lost a real project folder this way during a batch scan refused for an unmeasured Blender. | `new_workdir` writes a versioned ownership record (`OWNER_MAGIC`, pid, time, and the folder's own identity). `sweep_stale` removes a folder only when `_owned_record` proves ownership: a real folder (not a link or junction), owned by this user (POSIX), holding a plain-file record (not a link, opened with `O_NOFOLLOW`) in the current format whose identity is the folder's own. A missing, unreadable, malformed, old-format, linked or copied record means the folder is never touched. The sweep now runs only after the project was accepted (version, containment, inspection). `rmtree_force` removes a link given to it (never its target) and never calls `chmod` on a link (it followed the link; reproduced on macOS by the builder). |
+| 2. HIGH: a cache folder the project names but that doesn't exist yet was dropped in `_build` (only existing folders were kept), so the export guard never protected it and the manifest could take its name. | `_build` keeps every named cache folder in `Project.cache_dests` (point caches' default `blendcache_<file>`, external point caches, fluid, configured GN bake folders, `<file>_bake` when none is set, ocean), separately from `caches` (what is copied). `scan()` gives all of them to `ExportGuard`, which already refuses an absent protected folder's name (round 5). |
+| 3. HIGH: the manifest destination was not held to the supported-file-system list. | `check_export` refuses an unsupported destination folder by path; `check_fs_bound` judges the OPENED folder itself right after opening and again right before anything is created (Linux: the descriptor's mount in mountinfo; macOS: `fstatfs` on the descriptor; Windows: the held folder's final path). |
+
+Regressions (`tests/audit01_closure.py`, 20 plain-Python rows, also run in the suite's unit group; plus one real-Blender runtime row):
+- Sweep: unrelated folders named like throwaway folders with no record, a malformed record, an old-format record, a record copied from a genuine folder, a record that is a link (POSIX), and a link named like a throwaway folder leading to a project: all untouched. Controls: a genuine folder of a dead Failsafe IS removed (read-only file too); a live one is kept. `rmtree_force` on a link leaves the target; macOS immutable link: target permissions unchanged.
+- Integrated scan (real `build`, guard, export and final comparison; only the inspection result and the contained worker are stand-ins): a manifest at a missing point cache's default folder, a missing configured fluid folder, a missing configured bake folder's first missing part, and the point and fluid cases reached through a link to the project folder: refused, nothing created. Control: an ordinary manifest is written.
+- File systems: unsupported destination refused by path; unsupported only after the folder was opened (hook at "bound") refused; integrated scan with a simulated network destination refused; nothing created in each. Control: a supported destination is written.
+- Runtime (real Blender, real temp folder): a real `.blend` saved by Blender in a month-old folder named `failsafe_protect_user_project_<pid>` with no record survives the sweep and a scan refused for Blender 4.3.2, byte-identical.
+
+Local macOS (builder-reported): fix 20/20; `b951a1d` 3/20 (only the three controls pass). The 27 export rows still pass (27/27) and the round-6 harness 4/4. Linux and Windows: CI.
+
+Stated limits: an abandoned folder from before this change (old-format record) is no longer swept automatically (left, never deleted); the default GN bake folder name `<file>_bake` follows the existing copy rule and was not separately measured; the macOS `fstatfs` struct is read at its 64-bit-inode layout (Apple silicon and Intel `$INODE64`), Intel not run in CI.

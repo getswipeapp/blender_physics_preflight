@@ -220,6 +220,10 @@ class Project:
         self.files = []        # originals of the closure's .blend files
         self.caches = []       # original cache folders
         self.inputs = []       # original relative inputs (files)
+        # EVERY cache folder the closure names, whether or not it exists now
+        # (a missing one is still Blender's: nothing else may take its name).
+        # ``caches`` is only what is copied; this is what the export protects.
+        self.cache_dests = []
         self.root = None       # common folder of everything above
         self.base = os.path.join(work, "m")
         self.mirror = None     # the root's copy: base padded by the root's depth
@@ -314,6 +318,7 @@ def _build(proj, top, blender, timeout, inspect):
     queue = [top]
     ids = set()
     caches, inputs = set(), set()
+    dests = set()           # every named cache folder, existing or not
     n = 0
     while queue:
         f = queue.pop(0)
@@ -367,8 +372,12 @@ def _build(proj, top, blender, timeout, inspect):
             elif kind == "bake":
                 for raw in c.get("dirs") or []:
                     d = _cache_dir(f, raw, where)
+                    dests.add(os.path.normpath(d))
                     if os.path.isdir(d):
                         caches.add(os.path.normpath(d))
+                if not c.get("dirs"):
+                    dests.add(os.path.normpath(os.path.join(os.path.dirname(f),
+                                                            stem + "_bake")))
                 # A bake with no folder set uses one Blender names after the file
                 # next to it; copy every candidate.
                 for d in glob.glob(os.path.join(glob.escape(os.path.dirname(f)),
@@ -385,12 +394,15 @@ def _build(proj, top, blender, timeout, inspect):
                     continue
             else:
                 continue
+            if d:
+                dests.add(os.path.normpath(d))
             if d and os.path.isdir(d):
                 caches.add(os.path.normpath(d))
         for raw in res.get("inputs") or []:
             p = protect.rel_resolve(f, raw)
             if p is not None and os.path.isfile(p):
                 inputs.add(os.path.normpath(p))
+    proj.cache_dests = sorted(dests | caches)
     # A cache folder inside another is copied once, with its parent.
     cl = sorted(caches, key=len)
     proj.caches = [c for c in cl if not any(
@@ -491,7 +503,6 @@ def scan(path, args, blender=None, version=None, timeout=300, facts=None,
     from . import location
     blender = blender or bpy.app.binary_path
     version = tuple(version or bpy.app.version)
-    protect.sweep_stale()
     t0 = time.time()
     try:
         proj = build(path, blender, version)
@@ -503,14 +514,26 @@ def scan(path, args, blender=None, version=None, timeout=300, facts=None,
     # (return, refusal, unexpected exception) goes through the ``finally`` below,
     # which removes it exactly once.
     try:
+        # Throwaway folders of a dead Failsafe are swept only now, after the
+        # version and the containment were accepted, and only those whose
+        # ownership is proved (protect.sweep_stale).
+        try:
+            protect.sweep_stale()
+        except Exception:
+            pass                # a leftover folder is kept, never a reason to fail
         # Outputs written outside the containment (the manifest) may not land in
         # or on the project: checked before anything runs, and again when
         # written. The protected identities are taken HERE, once, right after
         # inspection and mirroring, and kept: renaming a cache later can't make
         # it unprotected. A folder that can't be read is a refusal, not a crash.
         try:
-            guard = protect.ExportGuard(list(proj.files) + list(proj.inputs),
-                                        list(proj.caches) + [proj.work])
+            # Every cache folder the project names is protected, including
+            # one that doesn't exist yet (AUDIT-01 closure review): the manifest
+            # may not take its name.
+            guard = protect.ExportGuard(
+                list(proj.files) + list(proj.inputs),
+                list(proj.caches) + [d for d in getattr(proj, "cache_dests", [])
+                                     if d not in proj.caches] + [proj.work])
             for dst in (outputs or {}).values():
                 protect.check_export(dst, guard=guard)
         except protect.Refused as exc:

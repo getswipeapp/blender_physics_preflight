@@ -91,12 +91,9 @@ def leftovers():
 
 
 def _owner(p):
-    try:
-        with open(os.path.join(p, ".failsafe_owner"), encoding="ascii") as fh:
-            pid = int(fh.read().split()[0])
-        return pid if pid == os.getpid() else -1
-    except (OSError, ValueError, IndexError):
-        return -1
+    from failsafe import protect
+    rec = protect._owned_record(p)
+    return rec[0] if rec and rec[0] == os.getpid() else -1
 
 
 # ======================================================================== unit
@@ -248,6 +245,16 @@ def audit01_unit_tests():
             sys.path.insert(0, HERE)
         import audit01_export
         for label, ok, got, want in audit01_export.export_rows(protect, tmp):
+            add(label, ok, got, want)
+        # Closure review of b951a1d: the stale sweep's ownership, missing cache
+        # folders in the integrated scan, unsupported manifest file systems.
+        import audit01_closure
+        from failsafe import protected_scan as _ps
+        crow = audit01_closure.closure_rows(protect, _ps, tmp)
+        add("closure: all %d closure-review rows ran" % audit01_closure.EXPECTED_ROWS,
+            len(crow) == audit01_closure.EXPECTED_ROWS, len(crow),
+            audit01_closure.EXPECTED_ROWS)
+        for label, ok, got, want in crow:
             add(label, ok, got, want)
         add("a same-size rewrite with the mtime restored (metadata unchanged) is "
             "caught, in a closure .blend and in a cache file",
@@ -605,18 +612,52 @@ def audit01_runtime_tests():
     gone = protect.rmtree_force(wd) and not os.path.lexists(wd)
     add("read-only files a contained child leaves are removed completely",
         made and gone, (r.rc, made, gone), (True, True))
-    # stale throwaway folders of a dead Failsafe are swept
-    stale = os.path.join(protect.work_base(), protect.WORK_PREFIX + "stale_test")
+    # stale throwaway folders of a dead Failsafe are swept (ownership proved by
+    # the record new_workdir writes; a dead owner and an old time are forged)
+    stale = protect.new_workdir("stale_test")
     os.makedirs(os.path.join(stale, "x"), exist_ok=True)
+    dead = subprocess.Popen([protect.python_for(binary), "-c", "pass"])
+    dead.wait()
+    dev, ino = protect._ident(os.lstat(stale))
     with open(os.path.join(stale, protect.OWNER_FILE), "w") as fh:
-        fh.write("999999 1\n")
+        fh.write("%s %d 1 %d %d\n" % (protect.OWNER_MAGIC, dead.pid, dev, ino))
     with open(os.path.join(stale, "x", "ro"), "w") as fh:
         fh.write("x")
     os.chmod(os.path.join(stale, "x", "ro"), 0o444)
+    # Closure review: an unrelated REAL Blender project in the real temp folder,
+    # named like a throwaway folder, no ownership record, a month old. Neither the
+    # sweep nor a scan refused for an unmeasured Blender may touch it.
+    proj = os.path.join(protect.work_base(), protect.WORK_PREFIX + "user_project_%d"
+                        % os.getpid())
+    os.makedirs(proj, exist_ok=True)
+    blend = os.path.join(proj, "shot.blend")
+    subprocess.run([binary, "-b", "--factory-startup", "--python-expr",
+                    "import bpy; bpy.ops.wm.save_as_mainfile(filepath=%r)" % blend],
+                   capture_output=True, timeout=300)
+    blend_hash = None
+    if os.path.isfile(blend):
+        with open(blend, "rb") as fh:
+            blend_hash = hashlib.sha256(fh.read()).hexdigest()
+        old = time.time() - 30 * 86400
+        os.utime(blend, (old, old))
+        os.utime(proj, (old, old))
     swept = protect.sweep_stale(min_age=0)
     add("a dead Failsafe's throwaway folder is swept (read-only files too)",
         os.path.basename(stale) in swept and not os.path.lexists(stale), swept[:3],
         "swept")
+    from failsafe import protected_scan as _ps
+    o = _ps.scan(blend, ["--json"], version=(4, 3, 2))
+    try:
+        with open(blend, "rb") as fh:
+            same = hashlib.sha256(fh.read()).hexdigest() == blend_hash
+    except OSError:
+        same = False
+    add("an unrelated real project named like a throwaway folder (no ownership "
+        "record, old) survives the sweep and an unmeasured-version scan",
+        blend_hash is not None and same and os.path.basename(proj) not in swept and
+        o.status == "refused", (same, os.path.basename(proj) in swept, o.status,
+                                o.reason[:80]), "same, not swept, refused")
+    shutil.rmtree(proj, ignore_errors=True)
     return out
 
 

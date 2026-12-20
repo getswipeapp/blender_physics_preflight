@@ -186,20 +186,78 @@ def work_base():
     return os.path.realpath(tempfile.gettempdir())
 
 
+OWNER_MAGIC = "failsafe-protect-owner 2"
+
+
 def new_workdir(tag):
+    """A new throwaway folder, with an ownership record naming this process and
+    the folder's own identity, so a later sweep removes ONLY folders this code
+    made (never one that merely has a similar name)."""
     d = os.path.realpath(tempfile.mkdtemp(prefix=WORK_PREFIX + tag + "_",
                                           dir=work_base()))
-    with open(os.path.join(d, OWNER_FILE), "w", encoding="ascii") as fh:
-        fh.write("%d %d\n" % (os.getpid(), int(time.time())))
+    dev, ino = _ident(os.lstat(d))
+    with open(os.path.join(d, OWNER_FILE), "x", encoding="ascii") as fh:
+        fh.write("%s %d %d %d %d\n" % (OWNER_MAGIC, os.getpid(), int(time.time()),
+                                       dev, ino))
     return d
+
+
+def _owned_record(p):
+    """(pid, time) from the ownership record of throwaway folder ``p``, or None
+    when ownership can't be established. ``p`` must be a real folder (not a link
+    or junction), owned by this user (POSIX), holding a plain-file record in the
+    current format whose recorded identity is ``p``'s own. A missing, unreadable,
+    malformed, old-format, linked or copied record is None: never deleted."""
+    try:
+        st = os.lstat(p)
+        if not stat.S_ISDIR(st.st_mode) or link_kind(p) is not None:
+            return None
+        if not IS_WIN and st.st_uid != os.getuid():
+            return None
+        rec = os.path.join(p, OWNER_FILE)
+        rst = os.lstat(rec)
+        if not stat.S_ISREG(rst.st_mode) or link_kind(rec) is not None or \
+                rst.st_size > 256:
+            return None
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        fd = os.open(rec, flags)
+        try:
+            if _ident(os.fstat(fd)) != _ident(rst):
+                return None
+            raw = os.read(fd, 257)
+        finally:
+            os.close(fd)
+        parts = raw.decode("ascii").split()
+        magic = " ".join(OWNER_MAGIC.split())
+        n = len(magic.split())
+        if " ".join(parts[:n]) != magic or len(parts) != n + 4:
+            return None
+        pid, t, dev, ino = (int(x) for x in parts[n:])
+        if (dev, ino) != _ident(os.lstat(p)) or (dev, ino) != _ident(st):
+            return None
+        return pid, t
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
 
 
 def rmtree_force(path):
     """Remove a throwaway folder completely: read-only files and folders (which a
     plain rmtree leaves on Windows) are made writable first. Never follows links:
-    a link inside is removed, not its target. Returns True when it is gone."""
+    a link inside (or ``path`` itself, if it is one) is removed, not its target,
+    and no permission is ever changed through a link. Returns True when it is
+    gone."""
     if not os.path.lexists(path):
         return True
+    if _is_link(path):
+        # The folder itself is a link: remove the link, never what it leads to.
+        try:
+            if IS_WIN and os.path.isdir(path):
+                os.rmdir(path)
+            else:
+                os.unlink(path)
+        except OSError:
+            pass
+        return not os.path.lexists(path)
     for _ in range(3):
         # A read-only FOLDER (POSIX) blocks deleting what's in it: open every
         # folder for its owner first (links aren't followed by os.walk).
@@ -216,7 +274,11 @@ def rmtree_force(path):
                 p = os.path.join(root, n)
                 try:
                     st = os.lstat(p)
-                    if IS_WIN and getattr(st, "st_file_attributes", 0) & 0x1:
+                    linked = _is_link(p)
+                    # os.chmod follows links: never call it on one (it would
+                    # change the target, which may be outside this folder).
+                    if IS_WIN and not linked and \
+                            getattr(st, "st_file_attributes", 0) & 0x1:
                         os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
                     if stat.S_ISDIR(st.st_mode) and not _is_link(p):
                         if IS_WIN:
@@ -228,6 +290,8 @@ def rmtree_force(path):
                         try:
                             os.unlink(p)
                         except PermissionError:
+                            if linked:
+                                raise
                             os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
                             os.unlink(p)
                 except FileNotFoundError:
@@ -249,7 +313,9 @@ def rmtree_force(path):
 
 def sweep_stale(min_age=60):
     """Remove throwaway folders (and, on Windows, AppContainer profiles) left by a
-    Failsafe process that is no longer running (a crash or a kill)."""
+    Failsafe process that is no longer running (a crash or a kill). Only folders
+    whose ownership record proves this code made them (``_owned_record``) are
+    removed; anything else with a similar name is never touched."""
     removed = []
     base = work_base()
     try:
@@ -261,14 +327,13 @@ def sweep_stale(min_age=60):
         if not n.startswith(WORK_PREFIX):
             continue
         p = os.path.join(base, n)
-        try:
-            with open(os.path.join(p, OWNER_FILE), encoding="ascii") as fh:
-                pid, t = (int(x) for x in fh.read().split()[:2])
-        except (OSError, ValueError):
-            try:
-                pid, t = 0, os.lstat(p).st_mtime
-            except OSError:
-                continue
+        # Ownership must be established, or the folder is left alone: a name
+        # alone proves nothing (AUDIT-01 closure review: an unrelated project in a
+        # folder named like this was deleted when only its age was checked).
+        rec = _owned_record(p)
+        if rec is None:
+            continue
+        pid, t = rec
         if now - t < min_age or _pid_alive(pid):
             continue
         if rmtree_force(p):
@@ -330,6 +395,74 @@ def check_fs(path, what=None):
     k = fs_kind(path)
     if k not in SUPPORTED_FS.get(platform_key(), ()):
         raise Refused(R_FS % (what or path, k))
+    return k
+
+
+def _linux_fd_fs_kind(fd):
+    """The file-system type of the mount the open folder ``fd`` was reached
+    through (/proc/self/fdinfo mnt_id -> /proc/self/mountinfo), or None."""
+    try:
+        mnt = None
+        with open("/proc/self/fdinfo/%d" % fd, "rb") as fh:
+            for line in fh:
+                if line.startswith(b"mnt_id:"):
+                    mnt = line.split()[1]
+                    break
+        if mnt is None:
+            return None
+        with open("/proc/self/mountinfo", "rb") as fh:
+            for line in fh:
+                parts = line.split()
+                if parts and parts[0] == mnt and b"-" in parts:
+                    return parts[parts.index(b"-") + 1].decode("ascii", "replace")
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+def _mac_fd_fs_kind(fd):
+    """macOS: the file-system kind of the open folder ``fd`` from fstatfs (the
+    64-bit-inode struct): its type name, prefixed "network:" unless the volume is
+    local (MNT_LOCAL), as ``_mount_table`` names them. None if unavailable."""
+    import ctypes
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        try:
+            fn = getattr(libc, "fstatfs$INODE64")       # Intel: the 64-bit struct
+        except AttributeError:
+            fn = libc.fstatfs                           # Apple silicon
+        buf = ctypes.create_string_buffer(2168)        # sizeof(struct statfs)
+        if fn(ctypes.c_int(fd), buf) != 0:
+            return None
+        raw = buf.raw
+        flags = int.from_bytes(raw[64:68], sys.byteorder)
+        name = raw[72:88].split(b"\0", 1)[0].decode("ascii", "replace")
+        if not name:
+            return None
+        return name if flags & 0x1000 else "network:" + name     # MNT_LOCAL
+    except Exception:
+        return None
+
+
+def check_fs_bound(dst, fd=None, final_path=None):
+    """The OPENED destination folder is on a supported file system, or raises
+    Refused (before anything is created). Judged from the open folder itself, not
+    only from its path: Linux reads the mount the descriptor was reached through;
+    macOS asks fstatfs about the descriptor; Windows judges the held folder's
+    final path."""
+    what = "the output folder for %s" % dst
+    if IS_LINUX and fd is not None:
+        k = _linux_fd_fs_kind(fd)
+    elif IS_MAC and fd is not None:
+        k = _mac_fd_fs_kind(fd)
+    elif IS_WIN and final_path:
+        k = fs_kind(final_path)
+    else:
+        k = None
+    if k is None:
+        raise Refused(R_FS % (what, "its file system can't be established"))
+    if k not in SUPPORTED_FS.get(platform_key(), ()):
+        raise Refused(R_FS % (what, k))
     return k
 
 
@@ -1523,11 +1656,15 @@ def overlap_check(originals, allow):
 #  * A protected folder that did not exist can't be occupied: its exact path is
 #    refused, and so is creating its name in the folder actually opened when that
 #    folder is its parent (by the parent's identity at inspection and now), right
-#    before the name is created, whatever path led there.
-#  * Not recognised (stated boundary): a filesystem that re-exports a folder
-#    under NEW identities (a FUSE pass-through such as bindfs, a network share of
-#    a local folder). Writes through it into a cache are caught only by the
-#    protected scan's final re-verification of the project.
+#    before the name is created, whatever path led there. The protected scan
+#    protects EVERY cache folder the project names, existing or not
+#    (``Project.cache_dests``).
+#  * The destination must be on a supported file system (``SUPPORTED_FS``), as the
+#    project must: judged by path before, and on the OPENED folder itself
+#    (``check_fs_bound``) right after opening and again before anything is
+#    created. A filesystem that re-exports a folder under NEW identities (a FUSE
+#    pass-through such as bindfs, a network share of a local folder) is not on
+#    that list, so a destination on one is refused, not judged.
 #  * The file is created only inside the destination folder that was opened and
 #    judged, never through a link and never over an existing entry.
 #  * Before reporting success: every byte was written, the file has exactly one
@@ -1819,6 +1956,9 @@ def check_export(dst, files=(), dirs=(), guard=None):
     parent = os.path.dirname(dst)
     if not os.path.isdir(parent):
         raise Refused(R_EXPORT % ("%s is not a folder" % parent))
+    # Unsupported file systems refuse here too, as they do for the project
+    # (AUDIT-01 closure review); judged again on the opened folder when written.
+    check_fs(parent, "the output folder for %s" % dst)
     guard.revalidate()
     p = os.path.realpath(parent)
     guard.check_absent(os.path.join(p, os.path.basename(dst)), dst)
@@ -2043,10 +2183,12 @@ def _export_posix(src, dst, guard):
     bound_real = os.path.realpath(parent)     # where the opened folder was then
     try:
         _posix_chain_check(dfd, guard, dst)
+        check_fs_bound(dst, fd=dfd)
         guard.check_name(_ident(os.fstat(dfd)), name, dst)
         guard.check_absent_at(_ident(os.fstat(dfd)), name, dst)
         info = {"tmp": None, "fd": None}
         _hook("bound", dst, info)
+        check_fs_bound(dst, fd=dfd)
         fd, tmp = _posix_stage(dfd)
         info.update(tmp=os.path.join(parent, tmp) if tmp else None, fd=fd)
         published = False
@@ -2196,12 +2338,14 @@ def _export_win(src, dst, guard):
     try:
         dpath = _win_final_path(k32, hd)
         _win_chain_check(dpath, guard, dst)
+        check_fs_bound(dst, final_path=dpath)
         d_ident = _ident(os.stat(dpath))
         guard.check_name(d_ident, name, dst)
         guard.check_absent_at(d_ident, name, dst)
         info = {"tmp": None, "fd": None}
         _hook("bound", dst, info)
         # The name is created right after the hook: judge it again first.
+        check_fs_bound(dst, final_path=dpath)
         guard.check_name(d_ident, name, dst)
         guard.check_absent_at(d_ident, name, dst)
         target = os.path.join(dpath, name)
