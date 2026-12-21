@@ -36,15 +36,38 @@ def get_prefs():
 
 
 class _HandlerCtx:
-    """Minimal stand-in for a Blender context during a render handler."""
+    """Minimal stand-in for a Blender context during a render handler.
 
-    __slots__ = ("scene", "_dg")
+    A dependency graph the render itself handed over is used as given (Blender
+    built it for the render). Otherwise one is asked for only on first use, and
+    only when that is proved not to touch the project's caches: the same rule as
+    every other scan (``scene_eval.eval_block``). In a background render an edit
+    may still be pending, and refreshing the graph then makes Blender delete
+    unbaked disk-cache frames (AUDIT-01 round 9: the automatic pre-render check
+    deleted frames 2-9 of a 10-frame cache). When it isn't proved safe the checks
+    that need the graph report Couldn't verify, and nothing is evaluated."""
+
+    __slots__ = ("scene", "_dg", "_given")
 
     def __init__(self, scene, depsgraph):
         self.scene = scene
         self._dg = depsgraph
+        self._given = depsgraph is not None
 
     def evaluated_depsgraph_get(self):
+        if self._dg is None:
+            from . import scene_eval
+            try:
+                active = self.scene == bpy.context.scene
+            except Exception:
+                active = False
+            why = scene_eval.eval_block(self.scene, active=active)
+            if why:
+                raise engine.EvalBlocked(why)
+            if not active:
+                self._dg = engine._layer_depsgraph(bpy.context, self.scene, None)
+            else:
+                self._dg = bpy.context.evaluated_depsgraph_get()
         return self._dg
 
 
@@ -116,11 +139,8 @@ def run_render_check(scene, depsgraph=None, include_warnings=True, profile=None)
     does, and the workflow profile chosen in the panel). Returns a dict the handler
     (or a test) can act on.
     """
-    if depsgraph is None:
-        try:
-            depsgraph = bpy.context.evaluated_depsgraph_get()
-        except Exception:
-            depsgraph = None
+    # No graph is asked for here: _HandlerCtx asks for it on first use, and only
+    # when that is safe (AUDIT-01 round 9).
     ctx = _HandlerCtx(scene, depsgraph)
     results = render_check_results(scene, ctx)
     if profile is None:

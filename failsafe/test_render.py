@@ -198,16 +198,46 @@ def start_test_render(frame=None, timeout=900, binary=None, extra_args=(), keep=
                            "turn off Disk Cache, then test again." % (
                                "%d.%d" % tuple(bpy.app.version[:2]),
                                ", ".join(touched[:5]))}
+    # The same rule as the isolated evaluation (AUDIT-01 round 9): in a background
+    # session an edit may still be pending, and writing the session copy then makes
+    # Blender rewrite the current frame of an unbaked disk cache in the project.
+    # Only the interactive app is known to have none pending.
+    blk = scene_eval.eval_block(getattr(bpy.context, "scene", None), active=True)
+    if blk:
+        return not_run("Not run: %s." % blk)
     try:
         work = protect.new_workdir("testrender")
     except Exception as exc:
         return not_run("Not run: no throwaway folder could be made (%s)." % exc)
+    mark = list(protect.CLEANUP_LEFT)
+
+    def drop(res):
+        # From the moment the throwaway folder exists until a running job owns it,
+        # every way out removes it, and says what (if anything) had to stay
+        # (AUDIT-01 round 9: a failed cache copy left the session copy, the
+        # ownership record and read-only cache copies behind).
+        if not protect.rmtree_force(work):
+            left = [x for x in protect.CLEANUP_LEFT if x not in mark] or [work]
+            if isinstance(res, dict):
+                res["cleanup_left"] = left
+        return res
+    try:
+        return _prepare_and_start(bpy, protect, scene_eval, work, frame, timeout,
+                                  binary, extra_args, keep, _test_hook,
+                                  _allow_scripts, not_run, drop)
+    except BaseException:
+        drop(None)
+        raise
+
+
+def _prepare_and_start(bpy, protect, scene_eval, work, frame, timeout, binary,
+                       extra_args, keep, _test_hook, _allow_scripts, not_run, drop):
     out_dir = os.path.join(work, "out")
-    os.makedirs(out_dir)
     src = bpy.data.filepath
     base = os.path.splitext(os.path.basename(src))[0] if src else "untitled"
     copy_path = os.path.join(work, base + ".blend")
     try:
+        os.makedirs(out_dir)
         protect.overlap_check([src] if src else [], [work])
         dirs = scene_eval.session_cache_dirs()
         before = scene_eval.cache_state(dirs)
@@ -218,37 +248,41 @@ def start_test_render(frame=None, timeout=900, binary=None, extra_args=(), keep=
         scene_eval.write_snapshot(copy_path)
         changed = scene_eval.state_changes(before, scene_eval.cache_state(dirs))
     except protect.Refused as exc:
-        protect.rmtree_force(work)
-        return not_run("Not run: the test render couldn't be protected from changing "
-                       "your project (%s)." % exc.reason)
+        return drop(not_run("Not run: the test render couldn't be protected from "
+                            "changing your project (%s)." % exc.reason))
     except Exception as exc:
-        protect.rmtree_force(work)
-        return not_run("Not run: the scene couldn't be copied for the test "
-                       "render (%s)." % exc)
+        return drop(not_run("Not run: the scene couldn't be copied for the test "
+                            "render (%s)." % exc))
     if changed:
-        protect.rmtree_force(work)
-        return not_run("Not run: copying the scene changed files in your project's "
-                       "caches (%s), so nothing more was run." % ", ".join(changed[:3]))
+        return drop(not_run("Not run: copying the scene changed files in your "
+                            "project's caches (%s), so nothing more was run."
+                            % ", ".join(changed[:3])))
     copied = 0
-    if src:
-        orig_cache = os.path.join(os.path.dirname(src), "blendcache_" + base)
-        pref = [("%s_" % (pc.name or o.name).encode("utf-8").hex().upper(),
-                 "_%02d." % pc.index) for o, md, pc in _point_caches(bpy.data.objects)
-                if getattr(pc, "use_disk_cache", False) and pc.is_baked]
-        if pref and os.path.isdir(orig_cache):
-            new_cache = os.path.join(work, "blendcache_" + base)
-            os.makedirs(new_cache, exist_ok=True)
-            for f in os.listdir(orig_cache):
-                if any(f.startswith(a) and b in f for a, b in pref):
-                    shutil.copy2(os.path.join(orig_cache, f), os.path.join(new_cache, f))
-                    copied += 1
-    script = os.path.join(work, "child.py")
-    with open(script, "w", encoding="utf-8") as fh:
-        fh.write(_CHILD)
+    try:
+        if src:
+            orig_cache = os.path.join(os.path.dirname(src), "blendcache_" + base)
+            pref = [("%s_" % (pc.name or o.name).encode("utf-8").hex().upper(),
+                     "_%02d." % pc.index)
+                    for o, md, pc in _point_caches(bpy.data.objects)
+                    if getattr(pc, "use_disk_cache", False) and pc.is_baked]
+            if pref and os.path.isdir(orig_cache):
+                new_cache = os.path.join(work, "blendcache_" + base)
+                os.makedirs(new_cache, exist_ok=True)
+                for f in os.listdir(orig_cache):
+                    if any(f.startswith(a) and b in f for a, b in pref):
+                        shutil.copy2(os.path.join(orig_cache, f),
+                                     os.path.join(new_cache, f))
+                        copied += 1
+        script = os.path.join(work, "child.py")
+        with open(script, "w", encoding="utf-8") as fh:
+            fh.write(_CHILD)
+        tmpd = os.path.join(work, "tmp")
+        os.makedirs(tmpd, exist_ok=True)
+    except OSError as exc:
+        return drop(not_run("Not run: the baked caches couldn't be prepared for the "
+                            "test render (%s)." % exc))
     result = os.path.join(work, "result.json")
     env = dict(os.environ)
-    tmpd = os.path.join(work, "tmp")
-    os.makedirs(tmpd, exist_ok=True)
     env.update({"TMPDIR": tmpd, "TEMP": tmpd, "TMP": tmpd})
     env.update({"FS_TR_OUT": out_dir, "FS_TR_RESULT": result,
                 "FS_TR_FRAME": str(int(frame if frame is not None
@@ -270,9 +304,8 @@ def start_test_render(frame=None, timeout=900, binary=None, extra_args=(), keep=
         return TestRenderJob(cmd, env, work, result, timeout, keep, copied,
                              addons=addons)
     except protect.Refused as exc:
-        protect.rmtree_force(work)
-        return not_run("Not run: the test render couldn't be protected from changing "
-                       "your project (%s)." % exc.reason)
+        return drop(not_run("Not run: the test render couldn't be protected from "
+                            "changing your project (%s)." % exc.reason))
 
 
 class TestRenderJob:
@@ -379,7 +412,10 @@ class TestRenderJob:
             out["folder"] = self.work
         else:
             from . import protect
-            protect.rmtree_force(self.work)
+            mark = list(protect.CLEANUP_LEFT)
+            if not protect.rmtree_force(self.work):
+                out["cleanup_left"] = [x for x in protect.CLEANUP_LEFT
+                                       if x not in mark] or [self.work]
         return out
 
     def _missing_addons(self, res):

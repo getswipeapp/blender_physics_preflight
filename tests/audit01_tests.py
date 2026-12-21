@@ -267,6 +267,18 @@ def audit01_unit_tests():
             audit01_round8.EXPECTED_ROWS)
         for label, ok, got, want in r8:
             add(label, ok, got, want)
+        # Outside closure reviews of ab28d5b (round 9): identity kept through
+        # cleanup, no permission change before the mount is known, leftovers
+        # reported everywhere, interrupted builds, folder replacement in the
+        # final comparison, output paths resolved from the original, dangling
+        # cache links.
+        import audit01_round9
+        r9 = audit01_round9.round9_rows(protect, _ps, tmp)
+        add("round9: all %d round-9 rows ran" % audit01_round9.EXPECTED_ROWS,
+            len(r9) == audit01_round9.EXPECTED_ROWS, len(r9),
+            audit01_round9.EXPECTED_ROWS)
+        for label, ok, got, want in r9:
+            add(label, ok, got, want)
         add("a same-size rewrite with the mtime restored (metadata unchanged) is "
             "caught, in a closure .blend and in a cache file",
             clean is None and meta_blind and bool(seen_blend) and bool(seen_cache)
@@ -1515,6 +1527,99 @@ def audit01_snapshot_tests():
                 "UNKNOWN" in st and "unbaked" in m for st, m in iu.get("check3", [])),
             {"diff": iu.get("diff"), "check3": iu.get("check3")},
             "nothing removed; check 3 UNKNOWN naming unbaked caches")
+        # AUDIT-01 round 9 (outside review): the automatic pre-render check and
+        # the test render, with the same pending edit, in this background session.
+        rc = ins.get("pending_render_check") or {}
+        add("round 9: the automatic pre-render check with an edit still pending "
+            "deletes no cache frame, and the checks that need the graph couldn't "
+            "verify", rc.get("frames_before", 0) >= 10 and kept("pending_render_check")
+            and (rc.get("result") or {}).get("unknown", 0) > 0,
+            {"before": rc.get("frames_before"), "diff": rc.get("diff"),
+             "result": rc.get("result"), "error": rc.get("error")},
+            "10+ frames, nothing removed, couldn't-verify > 0")
+        tr_ = ins.get("pending_test_render") or {}
+        add("round 9: the test render with an edit still pending changes no cache "
+            "file and doesn't run", tr_.get("frames_before", 0) >= 10 and
+            kept("pending_test_render") and
+            (tr_.get("result") or {}).get("status") == "not run",
+            {"before": tr_.get("frames_before"), "diff": tr_.get("diff"),
+             "result": tr_.get("result"), "error": tr_.get("error")},
+            "10+ frames, nothing changed, not run")
+        # Round 9: a test render whose baked-cache copy fails leaves nothing.
+        from failsafe import test_render as tr2
+        bd = os.path.join(tmp, "baked_tr")
+        os.makedirs(bd)
+        bpy.ops.wm.read_homefile(use_empty=True)
+        sc = bpy.context.scene
+        sc.frame_start, sc.frame_end = 1, 5
+        bpy.ops.mesh.primitive_ico_sphere_add()
+        em = bpy.context.active_object
+        em.modifiers.new("P", "PARTICLE_SYSTEM")
+        em.particle_systems[0].settings.frame_end = 5
+        em.particle_systems[0].point_cache.frame_end = 5
+        bf = os.path.join(bd, "baked.blend")
+        bpy.ops.wm.save_as_mainfile(filepath=bf)
+        pc = em.particle_systems[0].point_cache
+        pc.use_disk_cache = True
+        with bpy.context.temp_override(scene=sc, point_cache=pc, object=em,
+                                       active_object=em):
+            bpy.ops.ptcache.bake(bake=True)
+        bpy.ops.wm.save_mainfile()
+        nbaked = len(os.listdir(os.path.join(bd, "blendcache_baked"))) \
+            if os.path.isdir(os.path.join(bd, "blendcache_baked")) else 0
+        real_copy2 = tr2.shutil.copy2
+        calls = []
+
+        def failing_copy(a, b, *k, **kw):
+            calls.append(b)
+            if len(calls) > 1:
+                raise OSError(28, "No space left on device (simulated)")
+            return real_copy2(a, b, *k, **kw)
+        tr2.shutil.copy2 = failing_copy
+        try:
+            try:
+                rr = tr2.run_test_render(frame=1, timeout=60)
+                got = (rr.get("status"), rr.get("message", "")[:120])
+            except Exception as exc:
+                got = ("ESCAPED", "%s: %s" % (type(exc).__name__, exc))
+        finally:
+            tr2.shutil.copy2 = real_copy2
+        add("round 9: a test render whose baked-cache copy fails says it didn't run "
+            "and leaves no throwaway folder", nbaked >= 2 and len(calls) >= 2 and
+            got[0] == "not run" and leftovers() == [],
+            {"baked files": nbaked, "copies tried": len(calls), "result": got,
+             "left": leftovers()}, "not run, nothing left")
+        # Round 9: an inactive point-cache slot's folder is protected.
+        from failsafe import protected_scan as ps9
+        sd9 = os.path.join(tmp, "slots")
+        sl = build("slots", sd9)
+        ext = os.path.join(sd9, "ext_missing")
+        dests = None
+        try:
+            pj = ps9.build(sl.get("blend") or os.path.join(sd9, "slots.blend"),
+                           bpy.app.binary_path, tuple(bpy.app.version[:3]))
+            try:
+                dests = [os.path.normcase(x) for x in pj.cache_dests]
+            finally:
+                pj.cleanup()
+        except Exception as exc:
+            dests = "%s: %s" % (type(exc).__name__, getattr(exc, "reason", exc))
+        add("round 9: the inspection lists the folder of an INACTIVE point-cache slot",
+            sl.get("ok") and sl.get("slots") == 2 and isinstance(dests, list) and
+            os.path.normcase(os.path.normpath(ext)) in dests,
+            {"setup": {k: sl.get(k) for k in ("ok", "slots", "active", "inactive",
+                                              "error")}, "dests": dests},
+            "2 slots, ext_missing listed")
+        o9 = _scan(os.path.join(sd9, "slots.blend"), outputs={"manifest.json": ext})
+        add("round 9: a manifest can't take the name of an inactive cache slot's "
+            "missing folder", o9.status == "refused" and not os.path.lexists(ext),
+            (o9.status, o9.reason[-140:], os.path.lexists(ext)),
+            "refused, nothing at the name")
+        okm = os.path.join(sd9, "manifest_ok.json")
+        o9b = _scan(os.path.join(sd9, "slots.blend"), outputs={"manifest.json": okm})
+        add("round 9 control: the same project's manifest elsewhere is written",
+            o9b.status == "scanned" and os.path.isfile(okm),
+            (o9b.status, o9b.reason[-140:]), "scanned, written")
         ib = ins.get("inactive_baked") or {}
         add("in-session control: with the cache baked the same scan still evaluates "
             "that scene (check 3 finds the overlap) and changes nothing",

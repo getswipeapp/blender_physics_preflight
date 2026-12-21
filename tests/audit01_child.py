@@ -25,7 +25,11 @@ Modes (each writes a project into <dir> and a JSON summary to <out.json>):
              two cases of the outside review (a pending emitter edit; a
              simulation in a scene that isn't open) plus a baked control, runs the
              real Failsafe code in this (background) session, and records every
-             cache file before the first evaluation and after.
+             cache file before the first evaluation and after. Round 9 adds the
+             automatic pre-render check and the test render with the same
+             pending edit.
+``slots``    AUDIT-01 round 9: slots.blend, a particle cache with two slots whose
+             INACTIVE one is an external cache at a missing //ext_missing.
 """
 import hashlib
 import json
@@ -498,14 +502,26 @@ def m_insession(d):
         bpy.ops.wm.save_mainfile()
         return p, blend
 
+    from failsafe import handlers, test_render
+
+    def render_check():
+        # The automatic "Check before render" entry point, exactly as the render
+        # handler calls it (AUDIT-01 round 9).
+        return handlers.run_render_check(bpy.context.scene)
+
+    def test_render_start():
+        return test_render.run_test_render(frame=10, timeout=300)
+
     for case, run in (
             ("pending_noop", lambda: None),
             ("pending_evaluate", lambda: se.evaluate(
                 {"Other": [bpy.data.objects["Emitter"]]})),
-            ("pending_scan", lambda: engine.run_all(bpy.context))):
+            ("pending_scan", lambda: engine.run_all(bpy.context)),
+            ("pending_render_check", render_check),
+            ("pending_test_render", test_render_start)):
         p, blend = build_a(case)
         bpy.ops.wm.open_mainfile(filepath=blend, load_ui=False, use_scripts=False)
-        if case != "pending_scan":
+        if case in ("pending_noop", "pending_evaluate"):
             other = bpy.data.scenes.new("Other")
             other.collection.objects.link(bpy.data.objects["Emitter"])
         before = _cache_files(p)          # before Failsafe's first evaluation
@@ -518,6 +534,10 @@ def m_insession(d):
         after = _cache_files(p)
         res[case] = {"frames_before": len(before), "frames_after": len(after),
                      "diff": _diff(before, after), "error": err}
+        if isinstance(r, dict):
+            res[case]["result"] = {k: r.get(k) for k in (
+                "unknown", "fail", "warning", "banner", "status", "message")
+                if k in r}
 
     # ---- B: a simulation (emitter + two overlapping rigid bodies) in a scene
     # that isn't open; the open scene is empty. C: the same, cache baked.
@@ -580,11 +600,41 @@ def m_insession(d):
     RES.update(res)
 
 
+def m_slots(d):
+    """AUDIT-01 round 9: a particle cache with TWO slots; the inactive one is an
+    external cache whose folder (//ext_missing) doesn't exist."""
+    reset()
+    sc = bpy.context.scene
+    sc.frame_start, sc.frame_end = 1, 10
+    em = _emitter(sc)
+    blend = os.path.join(d, "slots.blend")
+    bpy.ops.wm.save_as_mainfile(filepath=blend)
+    psys = em.particle_systems[0]
+    pc = psys.point_cache
+    with bpy.context.temp_override(scene=sc, object=em, active_object=em,
+                                   point_cache=pc):
+        bpy.ops.ptcache.add()
+    pcs = psys.point_cache.point_caches
+    act = pcs[pcs.active_index]
+    act.name = "second"
+    act.use_external = True
+    act.filepath = "//ext_missing"
+    pcs.active_index = 0
+    bpy.ops.wm.save_mainfile()
+    bpy.ops.wm.open_mainfile(filepath=blend, load_ui=False, use_scripts=False)
+    pcs = bpy.data.objects["Emitter"].particle_systems[0].point_cache.point_caches
+    RES.update({"blend": blend, "slots": len(pcs), "active": pcs.active_index,
+                "inactive": [{"name": c.name, "external": c.use_external,
+                              "dir": c.filepath} for i, c in enumerate(pcs)
+                             if i != pcs.active_index]})
+
+
 def main():
     mode, d, out = ARGS[0], ARGS[1], ARGS[2]
     try:
         {"sim": m_sim, "nested": m_nested, "abscache": m_abscache,
-         "equiv": m_equiv, "snap": m_snap, "insession": m_insession}[mode](d)
+         "equiv": m_equiv, "snap": m_snap, "insession": m_insession,
+         "slots": m_slots}[mode](d)
         RES["ok"] = True
     except Exception as exc:
         import traceback

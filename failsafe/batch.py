@@ -231,33 +231,40 @@ def scan_file_protected(blend_file, opts, timeout=DEFAULT_TIMEOUT, scan=None):
         args.append("--strict")
     if opts.get("verify_hashes"):
         args.append("--verify-hashes")
+    from . import protect
+    mark = list(protect.CLEANUP_LEFT)
     try:
         o = (scan or protected_scan.scan)(blend_file, args, timeout=timeout)
     except Exception as exc:
-        return {"file": blend_file, "exit": cli.EXIT_USAGE,
-                "error": "could not scan this file: %s" % exc}
+        left = [x for x in protect.CLEANUP_LEFT if x not in mark]
+        return dict({"file": blend_file, "exit": cli.EXIT_USAGE,
+                     "error": "could not scan this file: %s" % exc},
+                    **({"cleanup_left": left} if left else {}))
+    # What a cleanup had to leave is reported with EVERY kind of result, not only
+    # a completed scan (AUDIT-01 round 9).
+    left = (getattr(o, "extra", None) or {}).get("cleanup_left")
+    tail = {"cleanup_left": left} if left else {}
     if o.status == "refused":
-        return {"file": blend_file, "exit": cli.EXIT_UNVERIFIED,
-                "error": "not scanned: %s" % o.reason, "refused": True}
+        return dict({"file": blend_file, "exit": cli.EXIT_UNVERIFIED,
+                     "error": "not scanned: %s" % o.reason, "refused": True}, **tail)
     if o.status != "scanned":
-        return {"file": blend_file, "exit": cli.EXIT_USAGE, "error": o.reason}
+        return dict({"file": blend_file, "exit": cli.EXIT_USAGE, "error": o.reason},
+                    **tail)
     try:
         data = json.loads(o.out)
     except ValueError:
         data = None
     if not isinstance(data, dict) or not isinstance(o.exit, int):
-        return {"file": blend_file, "exit": cli.EXIT_USAGE,
-                "error": "scan produced no result"}
+        return dict({"file": blend_file, "exit": cli.EXIT_USAGE,
+                     "error": "scan produced no result"}, **tail)
     findings = [c for c in (data.get("checks") or [])
                 if c.get("status") not in ("PASS", "NOT APPLICABLE")]
-    return {"file": blend_file, "exit": o.exit,
-            "overall": data.get("overall"),
-            "summary": data.get("summary"),
-            "findings": findings,
-            "cache_disk_usage": data.get("cache_disk_usage"),
-            "protected": True,
-            **({"cleanup_left": o.extra["cleanup_left"]}
-               if (o.extra or {}).get("cleanup_left") else {})}
+    return dict({"file": blend_file, "exit": o.exit,
+                 "overall": data.get("overall"),
+                 "summary": data.get("summary"),
+                 "findings": findings,
+                 "cache_disk_usage": data.get("cache_disk_usage"),
+                 "protected": True}, **tail)
 
 
 _EXIT_WORD = {cli.EXIT_CLEAN: "clean", cli.EXIT_BLOCKING: "BLOCKING",
@@ -286,6 +293,10 @@ def format_batch_report(folder, files_count, per_file, agg, as_json):
                          % (_EXIT_WORD.get(pf["exit"], "?"), pf["file"],
                             s.get("FAIL", 0), s.get("WARNING", 0),
                             s.get("UNKNOWN", 0)))
+        if pf.get("cleanup_left"):
+            lines.append("    warning: throwaway files left in place because they "
+                         "could not be removed safely: %s"
+                         % "; ".join(pf["cleanup_left"][:5]))
     lines.append("=" * 68)
     lines.append("Overall: %s" % _EXIT_WORD.get(agg, "?"))
     return "\n".join(lines)

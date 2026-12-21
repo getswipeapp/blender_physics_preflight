@@ -71,10 +71,17 @@ try:
             continue
         for md in o.modifiers:
             for pc in pcs(md):
-                caches.append({"kind": "point", "where": "%s: %s" % (o.name, md.name),
-                               "disk": bool(pc.use_disk_cache),
-                               "external": bool(getattr(pc, "use_external", False)),
-                               "dir": pc.filepath})
+                # EVERY slot of the cache's list, not only the active one: an
+                # inactive slot keeps its own folder and files, and becomes the
+                # active one with a click (AUDIT-01 round 9).
+                slots = list(getattr(pc, "point_caches", None) or []) or [pc]
+                for sl in slots:
+                    caches.append({"kind": "point",
+                                   "where": "%s: %s" % (o.name, md.name),
+                                   "disk": bool(sl.use_disk_cache),
+                                   "external": bool(getattr(sl, "use_external",
+                                                            False)),
+                                   "dir": sl.filepath})
             ds = getattr(md, "domain_settings", None)
             if ds is not None and getattr(md, "fluid_type", "") == "DOMAIN":
                 caches.append({"kind": "fluid", "where": "%s: %s" % (o.name, md.name),
@@ -270,8 +277,10 @@ class Project:
         for c, before in self.tree_dirs.items():
             now = sub_dirs(c)
             if now != before:
+                diff = sorted(set(now) ^ set(before)) or sorted(
+                    k for k in now if now[k] != before.get(k))
                 return "%s changed (folders %s)" % (
-                    c, ", ".join(sorted(set(now) ^ set(before))[:3]) or "relisted")
+                    c, ", ".join(diff[:3]) or "relisted")
         return None
 
     def cleanup(self):
@@ -293,10 +302,20 @@ def dir_state(d):
     tgt = None
     if kind == "link":
         try:
-            tgt = protect._ident(os.stat(d))
+            tgt = _dir_ident(os.stat(d))
         except OSError:
             tgt = "dangling"
-    return (kind, protect._ident(st), tgt)
+    return (kind, _dir_ident(st), tgt)
+
+
+def _dir_ident(st):
+    """A folder's identity for the final comparison: device and inode PLUS its
+    change and modification times (and creation time where the OS has one). A
+    folder deleted and made again can get the same inode number back; it can't
+    get the same change time back (AUDIT-01 round 9). Nothing in a protected scan
+    writes to an original folder, so any of these changing is a change."""
+    return (protect._ident(st), getattr(st, "st_ctime_ns", None),
+            getattr(st, "st_mtime_ns", None), getattr(st, "st_birthtime", None))
 
 
 def _state_change(before, now):
@@ -310,50 +329,66 @@ def _state_change(before, now):
 
 
 def sub_dirs(root):
-    """Every sub-folder of ``root`` (relative; links followed, as when copied),
-    or a marker when it can't be listed."""
-    out = set()
+    """Every folder of ``root``, itself included: relative name -> its identity
+    (``_dir_ident``; links followed, as when copied), plus a marker when something
+    can't be listed. A sub-folder replaced by another of the same name is a
+    change (AUDIT-01 round 9: only the names were compared)."""
+    out = {}
     seen = set()
+
+    def err(_e):
+        out["<unlistable>"] = None
     try:
-        for dp, dns, _fns in os.walk(root, followlinks=True,
-                                     onerror=lambda e: out.add("<unlistable>")):
+        for dp, dns, _fns in os.walk(root, followlinks=True, onerror=err):
+            rel = os.path.relpath(dp, root)
             try:
-                ident = protect._ident(os.stat(dp))
+                st = os.stat(dp)
             except OSError:
-                out.add(os.path.relpath(dp, root) + "<unreadable>")
+                out[rel + "<unreadable>"] = None
                 dns[:] = []
                 continue
+            out[rel] = _dir_ident(st)
+            ident = protect._ident(st)
             if ident in seen:
                 dns[:] = []
                 continue
             seen.add(ident)
             for n in dns:
-                out.add(os.path.relpath(os.path.join(dp, n), root))
+                q = os.path.join(dp, n)
+                try:
+                    out[os.path.relpath(q, root)] = _dir_ident(os.stat(q))
+                except OSError:
+                    out[os.path.relpath(q, root) + "<unreadable>"] = None
     except OSError:
-        out.add("<unlistable>")
+        out["<unlistable>"] = None
     return out
 
 
 def _run_inspect(blender, original, work, n, timeout):
-    d = os.path.join(work, "inspect_%d" % n)
-    os.makedirs(os.path.join(d, "tmp"))
-    cp = os.path.join(d, "copy.blend")
-    _sig, sha = protect.copy_checked(original, cp)
-    payload = os.path.join(d, "payload.json")
-    out = os.path.join(d, "result.json")
-    with open(payload, "w", encoding="utf-8") as fh:
-        json.dump({"copy": cp, "out": out}, fh)
-    tmp = os.path.join(d, "tmp")
-    r = protect.run([blender, "-b", "--factory-startup", "-Y", "--python-expr", _INSPECT,
-                     "--", payload], [d], timeout,
-                    env=dict(os.environ, TMPDIR=tmp, TEMP=tmp, TMP=tmp))
+    # Made and remembered here, so its cleanup removes it only while it is still
+    # this folder (AUDIT-01 round 9: a replacement put at the name survived only
+    # by luck before).
+    d = protect.make_owned_dir(os.path.join(work, "inspect_%d" % n))
     try:
-        with open(out, encoding="utf-8") as fh:
-            res = json.load(fh)
-    except (OSError, ValueError):
-        res = {"ok": False, "error": "no result (exit %s%s)" % (
-            r.rc, ", timed out" if r.timed_out else "")}
-    protect.rmtree_force(d)
+        os.makedirs(os.path.join(d, "tmp"))
+        cp = os.path.join(d, "copy.blend")
+        _sig, sha = protect.copy_checked(original, cp)
+        payload = os.path.join(d, "payload.json")
+        out = os.path.join(d, "result.json")
+        with open(payload, "w", encoding="utf-8") as fh:
+            json.dump({"copy": cp, "out": out}, fh)
+        tmp = os.path.join(d, "tmp")
+        r = protect.run([blender, "-b", "--factory-startup", "-Y", "--python-expr",
+                         _INSPECT, "--", payload], [d], timeout,
+                        env=dict(os.environ, TMPDIR=tmp, TEMP=tmp, TMP=tmp))
+        try:
+            with open(out, encoding="utf-8") as fh:
+                res = json.load(fh)
+        except (OSError, ValueError):
+            res = {"ok": False, "error": "no result (exit %s%s)" % (
+                r.rc, ", timed out" if r.timed_out else "")}
+    finally:
+        protect.rmtree_force(d)
     if isinstance(res, dict):
         res["sha256"] = sha     # the exact bytes this inspection read
     return res
@@ -380,6 +415,12 @@ def build(top, blender, version, timeout=INSPECT_TIMEOUT, inspect=None):
     except Exception as exc:
         proj.cleanup()
         raise protect.Refused(protect.R_INSPECT % protect._short(exc))
+    except BaseException:
+        # Interrupted (KeyboardInterrupt, SystemExit): the throwaway folder,
+        # which already holds a copy of the project, is removed too (AUDIT-01
+        # round 9).
+        proj.cleanup()
+        raise
 
 
 def _cache_dir(holder, raw, where, needs_relative=True):
@@ -536,8 +577,11 @@ def _build(proj, top, blender, timeout, inspect):
         protect.check_fs(p if os.path.isdir(p) else os.path.dirname(p), p)
     # A named cache folder that doesn't exist yet: its nearest existing folder
     # must be on a supported file system too (Blender would create it there).
+    # A link at the name that leads nowhere (yet) counts as missing: what is
+    # checked is the nearest existing folder of where it LEADS (AUDIT-01 round 9:
+    # a dangling link to a ramfs folder was accepted).
     for d in proj.cache_dests:
-        if not os.path.lexists(d):
+        if not os.path.exists(d):
             protect.check_fs(d, d)
     protect.check_fs(proj.work, "Failsafe's throwaway folder (%s)" % proj.work)
     protect.overlap_check(proj.files + proj.caches + proj.inputs, [proj.work])
@@ -631,27 +675,38 @@ def scan(path, args, blender=None, version=None, timeout=300, facts=None,
     blender = blender or bpy.app.binary_path
     version = tuple(version or bpy.app.version)
     t0 = time.time()
+    mark = list(protect.CLEANUP_LEFT)
+
+    def with_left(o, extra_left=None):
+        # Whatever a cleanup had to leave (a mount or a folder that is no longer
+        # the one Failsafe made is never removed) is said in EVERY outcome, not
+        # only a successful one (AUDIT-01 round 9).
+        left = [x for x in protect.CLEANUP_LEFT if x not in mark] or extra_left
+        if left:
+            o.extra["cleanup_left"] = left
+        return o
     try:
         proj = build(path, blender, version)
     except protect.Refused as exc:
-        return Outcome("refused", reason=exc.reason)
+        return with_left(Outcome("refused", reason=exc.reason))
     except CantOpen as exc:
-        return Outcome("error", reason=str(exc))
+        return with_left(Outcome("error", reason=str(exc)))
     # From here on the throwaway project exists: EVERY way out of this function
-    # (return, refusal, unexpected exception) goes through the ``finally`` below,
-    # which removes it exactly once.
+    # (return, refusal, unexpected exception, interruption) goes through the
+    # ``finally`` below, which removes it exactly once.
     out = None
     try:
-        out = _scan_project(proj, blender, args, timeout, facts, outputs, t0)
+        try:
+            out = _scan_project(proj, blender, args, timeout, facts, outputs, t0)
+        except Exception as exc:
+            out = Outcome("error", reason="the protected scan stopped unexpectedly "
+                          "(%s)" % protect._short(exc))
         return out
     finally:
-        mark = list(protect.CLEANUP_LEFT)
         if not proj.cleanup() and out is not None:
-            # Whatever the cleanup had to leave (a mount or a folder that is no
-            # longer the one Failsafe made is never removed) is said, not hidden.
-            left = [x for x in protect.CLEANUP_LEFT if x not in mark] or \
-                [proj.work]
-            out.extra["cleanup_left"] = left
+            with_left(out, [proj.work])
+        elif out is not None:
+            with_left(out)
 
 
 def _scan_project(proj, blender, args, timeout, facts, outputs, t0):

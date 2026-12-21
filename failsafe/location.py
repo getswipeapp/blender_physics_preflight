@@ -146,19 +146,83 @@ def blend_filepath():
     return _MAP["ofile"] if _MAP is not None else bpy.data.filepath
 
 
+def _holder_dir(library=None):
+    """The folder (in the mirror) of the .blend a ``//`` path belongs to."""
+    if library is None:
+        return os.path.dirname(os.path.normpath(_MAP["mfile"]))
+    # Exactly as bpy.path.abspath(path, library=...) finds the holder's folder.
+    lp = bpy.path.abspath(library.filepath)
+    if lp.startswith("//"):
+        raise OSError("the library %s can't be located" % library.filepath)
+    return os.path.dirname(os.path.normpath(lp))
+
+
+def _original_of_raw(raw, library=None):
+    """Where the saved ``//`` path ``raw`` leads from the ORIGINAL .blend that
+    holds it. Resolved against the original's own folder BEFORE any
+    normalisation, never by mapping the mirror's answer back: a path that climbs
+    above the project (``//../d/renders``) can come down again through the
+    mirror's padding folders, and mapping that back names the wrong folder
+    (AUDIT-01 round 9). Raises OSError when it can't be established."""
+    hd = _holder_dir(library)
+    if _rel(hd) is None:
+        raise OSError("%s can't be mapped to the original project" % raw)
+    ohd = to_original(hd)
+    tail = raw[2:].replace("\\", "/")
+    return os.path.normpath(os.path.join(ohd, *[c for c in tail.split("/") if c]))
+
+
+def _present(orig):
+    """The path to READ for the original location ``orig``: its copy in the
+    mirror when it is something that was mirrored, else the original itself."""
+    o = _norm(_MAP["original"])
+    n = _norm(orig)
+    if n == o or n.startswith(o.rstrip(os.sep) + os.sep):
+        rel = os.path.relpath(n, o)
+        rel = "" if rel == os.curdir else rel
+        if _is_mirrored(rel):
+            return os.path.normpath(os.path.join(_MAP["mirror"], rel)) if rel \
+                else os.path.normpath(_MAP["mirror"])
+    return os.path.normpath(orig)
+
+
 def abspath(path, library=None):
-    """``bpy.path.abspath`` followed by ``resolve``."""
+    """``bpy.path.abspath`` followed by ``resolve``. In a protected scan a saved
+    ``//`` path is resolved from the ORIGINAL .blend (``_original_of_raw``)."""
     p = bpy.path.abspath(path, library=library) if library is not None \
         else bpy.path.abspath(path)
     if p.startswith("//"):
         return p
-    return resolve(os.path.normpath(p)) if _MAP is not None else p
+    if _MAP is None:
+        return p
+    if path.startswith("//"):
+        return _present(_original_of_raw(path, library))
+    return resolve(os.path.normpath(p))
 
 
 def frame_path(scene, frame):
-    """``scene.render.frame_path`` at the original location."""
+    """``scene.render.frame_path`` at the original location. A ``//`` output path
+    is resolved from the ORIGINAL .blend; only the file name (where Blender puts
+    the frame number and extension) is taken from Blender's own answer, and when
+    Blender's folder isn't exactly the one the saved path names, the location is
+    uncertain and this raises (the check is then UNKNOWN, never PASS)."""
     p = scene.render.frame_path(frame=frame)
-    return resolve(os.path.normpath(p)) if _MAP is not None else p
+    if _MAP is None:
+        return p
+    raw = scene.render.filepath or ""
+    if not raw.startswith("//"):
+        return resolve(os.path.normpath(p))
+    ends_dir = raw.endswith(("/", "\\"))
+    tail = raw[2:].replace("\\", "/")
+    m_raw = os.path.normpath(os.path.join(_holder_dir(None),
+                                          *[c for c in tail.split("/") if c]))
+    m_dir = m_raw if ends_dir else os.path.dirname(m_raw)
+    if _norm(os.path.dirname(os.path.normpath(p))) != _norm(m_dir):
+        raise OSError("the output path %s can't be mapped to the original project "
+                      "with certainty" % raw)
+    o_raw = _original_of_raw(raw)
+    o_dir = o_raw if ends_dir else os.path.dirname(o_raw)
+    return _present(os.path.join(o_dir, os.path.basename(os.path.normpath(p))))
 
 
 def display(text):
