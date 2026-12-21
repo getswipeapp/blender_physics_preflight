@@ -584,8 +584,7 @@ class FAILSAFE_OT_test_render(Operator):
         wm = context.window_manager
         job = tr.start_test_render(frame=context.scene.frame_current)
         if isinstance(job, dict):
-            self._show(wm, job, context.scene)
-            self.report({"WARNING"}, job["message"])
+            self.report({"WARNING"}, self._show(wm, job, context.scene))
             return {"CANCELLED"}
         self._job = job
         wm.failsafe_test_render_status = "running"
@@ -608,18 +607,23 @@ class FAILSAFE_OT_test_render(Operator):
         else:
             return {"PASS_THROUGH"}
         wm.event_timer_remove(self._timer)
-        self._show(wm, res, context.scene)
+        text = self._show(wm, res, context.scene)
         self._redraw(context)
         level = {"passed": "INFO", "cancelled": "INFO"}.get(res["status"], "WARNING")
-        self.report({level}, res["message"])
+        if res.get("cleanup_left"):
+            level = "WARNING"
+        self.report({level}, text)
         return {"FINISHED"}
 
     @staticmethod
     def _show(wm, res, scene):
+        """Put the result in the panel and return the same text for the status
+        bar: message, estimate and any leftover throwaway files."""
         from . import test_render as tr
         wm.failsafe_test_render_status = res["status"]
-        extra = tr.estimate_line(res, scene)
-        wm.failsafe_test_render_message = res["message"] + (" " + extra if extra else "")
+        text = tr.user_message(res, scene)
+        wm.failsafe_test_render_message = text
+        return text
 
     @staticmethod
     def _redraw(context):

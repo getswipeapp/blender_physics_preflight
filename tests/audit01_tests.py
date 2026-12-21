@@ -1608,6 +1608,100 @@ def audit01_snapshot_tests():
             got[0] == "not run" and leftovers() == [],
             {"baked files": nbaked, "copies tried": len(calls), "result": got,
              "left": leftovers()}, "not run, nothing left")
+        # Round 10 (supplemental review): a leftover throwaway folder is SHOWN to
+        # the user by the test-render interface, not only recorded in the result.
+        # (a) The real operator, refused after its folder exists (cache copy
+        # fails) and cleanup can't prove the folder: panel text and the text
+        # reported to the status bar name the leftover.
+        import failsafe as fs_pkg
+        from failsafe import operators as ops10
+        wm = bpy.context.window_manager
+        reg10 = False
+        try:
+            fs_pkg.register()
+            reg10 = True
+        except Exception:
+            pass                       # already registered
+        reported = []
+        real_report = ops10.FAILSAFE_OT_test_render.report
+        real_rm = protect.rmtree_force
+        calls.clear()
+        tr2.shutil.copy2 = failing_copy
+        protect.rmtree_force = lambda *a, **k: False
+        ops10.FAILSAFE_OT_test_render.report = \
+            lambda self, lv, msg: reported.append((sorted(lv), msg))
+        try:
+            try:
+                r10 = list(bpy.ops.failsafe.test_render('EXEC_DEFAULT'))
+            except Exception as exc:
+                r10 = ["ESCAPED %s: %s" % (type(exc).__name__, exc)]
+        finally:
+            tr2.shutil.copy2 = real_copy2
+            protect.rmtree_force = real_rm
+            ops10.FAILSAFE_OT_test_render.report = real_report
+        left10 = leftovers()
+        panel = getattr(wm, "failsafe_test_render_message", "")
+        named = bool(left10) and all(n in panel for n in left10)
+        shown_a = ("CANCELLED" in r10 and "left in place" in panel and named and
+                   len(reported) == 1 and reported[0][1] == panel and
+                   reported[0][0] == ["WARNING"])
+        for n in left10:                # the real cleanup now; it made them
+            fp = os.path.join(protect.work_base(), n)
+            if not real_rm(fp):
+                shutil.rmtree(fp, ignore_errors=True)
+        add("round 10: the test-render button, refused with a throwaway folder it "
+            "couldn't remove, shows the leftover and where it is in the panel and "
+            "the status bar", shown_a and leftovers() == [],
+            {"op": r10, "left": left10, "panel": panel[-220:],
+             "reported": reported[:1]}, "warning with the folder, both places")
+        # (b) A finished job, here really cancelled, whose folder can't be
+        # removed; then the operator's own display of passed / failed / crashed /
+        # timed-out results carrying a leftover, and a control without one.
+        real_rm = protect.rmtree_force
+        job = None
+        try:
+            job = tr2.start_test_render(frame=1, timeout=120)
+            if isinstance(job, dict):
+                cres = job
+            else:
+                protect.rmtree_force = lambda *a, **k: False
+                cres = job.cancel()
+        finally:
+            protect.rmtree_force = real_rm
+        cl = list(cres.get("cleanup_left") or [])
+        shown = {}
+        st0 = wm.failsafe_test_render_status
+        cases = [("cancelled", cres)] + [
+            (st, {"status": st, "message": "The test render %s." % st,
+                  "seconds": 1.0, "cleanup_left": ["/x/fs_x_%d" % i
+                                                   for i in range(7)]})
+            for st in ("passed", "failed", "crashed", "timed out")]
+        for name, res in cases:
+            text = ops10.FAILSAFE_OT_test_render._show(wm, res, bpy.context.scene)
+            want = res.get("cleanup_left") or []
+            shown[name] = (bool(want) and text == wm.failsafe_test_render_message
+                           and "left in place" in text and want[0] in text and
+                           text.startswith(res.get("message") or ""))
+        ctl = ops10.FAILSAFE_OT_test_render._show(
+            wm, {"status": "passed", "message": "Frame 1 rendered in 1.0 s.",
+                 "seconds": 1.0}, bpy.context.scene)
+        wm.failsafe_test_render_status = st0
+        for fp in cl + [os.path.join(protect.work_base(), n) for n in leftovers()]:
+            if os.path.isdir(fp) and not real_rm(fp):
+                shutil.rmtree(fp, ignore_errors=True)
+        if reg10:
+            try:
+                fs_pkg.unregister()
+            except Exception:
+                pass
+        add("round 10: a cancelled test render whose folder can't be removed, and "
+            "finished results with leftovers, show the warning; a clean result "
+            "doesn't", cres.get("status") == "cancelled" and bool(cl) and
+            all(shown.values()) and "left in place" not in ctl and
+            "rendered" in ctl and leftovers() == [],
+            {"cancel": {k: cres.get(k) for k in ("status", "cleanup_left")},
+             "shown": shown, "control": ctl[:160]},
+            "all shown; control clean")
         # Round 9: an inactive point-cache slot's folder is protected.
         from failsafe import protected_scan as ps9
         sd9 = os.path.join(tmp, "slots")

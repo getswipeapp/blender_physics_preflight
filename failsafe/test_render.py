@@ -437,6 +437,25 @@ def run_test_render(frame=None, timeout=900, binary=None, extra_args=(), keep=Fa
     return job if isinstance(job, dict) else job.wait()
 
 
+def user_message(result, scene=None):
+    """The text the user sees for a test-render result: its message, the
+    render-time estimate, and (never hidden) any throwaway files that had to be
+    left in place because they couldn't be removed safely (AUDIT-01: the result
+    records them; the panel and the status bar must say so too)."""
+    text = result.get("message") or ""
+    extra = estimate_line(result, scene) if scene is not None else ""
+    if extra:
+        text += " " + extra
+    left = result.get("cleanup_left")
+    if left:
+        text += (" Warning: throwaway files were left in place because they could "
+                 "not be removed safely: %s" % "; ".join(left[:5]))
+        if len(left) > 5:
+            text += " (and %d more)" % (len(left) - 5)
+        text += "."
+    return text
+
+
 def estimate_line(result, scene):
     """The render-time extrapolation from one measured frame (RPF-18), or ''."""
     if result.get("status") != "passed" or not result.get("seconds"):

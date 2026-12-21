@@ -211,6 +211,9 @@ class FAILSAFE_PT_panel(Panel):
         if trs:
             icon = {"passed": "CHECKMARK", "running": "TIME", "cancelled": "INFO",
                     "not run": "INFO"}.get(trs, "ERROR")
+            if "throwaway files were left" in getattr(
+                    wm, "failsafe_test_render_message", ""):
+                icon = "ERROR"       # never a green tick over a cleanup warning
             box = layout.box()
             col = box.column(align=True)
             words = getattr(wm, "failsafe_test_render_message", "").split()
