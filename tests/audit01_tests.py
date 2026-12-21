@@ -1623,7 +1623,10 @@ def audit01_snapshot_tests():
         except Exception:
             pass                       # already registered
         reported = []
-        real_report = ops10.FAILSAFE_OT_test_render.report
+        # Blender gives operators report() through its own data layer, not as a
+        # Python class attribute: shadow it for this one call, then remove it.
+        had_report = "report" in vars(ops10.FAILSAFE_OT_test_render)
+        real_report = vars(ops10.FAILSAFE_OT_test_render).get("report")
         real_rm = protect.rmtree_force
         calls.clear()
         tr2.shutil.copy2 = failing_copy
@@ -1638,7 +1641,13 @@ def audit01_snapshot_tests():
         finally:
             tr2.shutil.copy2 = real_copy2
             protect.rmtree_force = real_rm
-            ops10.FAILSAFE_OT_test_render.report = real_report
+            if had_report:
+                ops10.FAILSAFE_OT_test_render.report = real_report
+            else:
+                try:
+                    del ops10.FAILSAFE_OT_test_render.report
+                except Exception:
+                    pass
         left10 = leftovers()
         panel = getattr(wm, "failsafe_test_render_message", "")
         named = bool(left10) and all(n in panel for n in left10)
