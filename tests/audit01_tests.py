@@ -1389,7 +1389,24 @@ def audit01_snapshot_tests():
             other.collection.children.link(c)
         objs = [o for o in bpy.data.objects if o.library is not None and
                 o.type == "MESH"]
-        r = se.evaluate({"Other": objs})
+        # Round 8: in a background session with unbaked disk caches no session
+        # copy is written at all (a pending edit makes 4.x/5.0 rewrite the
+        # current frame). That refusal is checked first; this file was just
+        # opened (nothing pending), so the contained evaluation itself is then
+        # exercised with that one gate lifted, as before.
+        r_bg = se.evaluate({"Other": objs})
+        n_bg = walk(nd)
+        add("round 8: in a background session with unbaked disk caches the isolated "
+            "evaluation writes no session copy and says why (nothing changed)",
+            r_bg.error is not None and "unbaked cache frames" in str(r_bg.error)
+            and n_bg == n1, (str(r_bg.error)[:160], n_bg == n1),
+            "refused with the reason; nothing changed")
+        _real_block = se.eval_block
+        se.eval_block = lambda *a_, **k_: None
+        try:
+            r = se.evaluate({"Other": objs})
+        finally:
+            se.eval_block = _real_block
         n2 = walk(nd)
         if safe:
             unk = (getattr(r, "unknown", None) or {}).get("Other") or {}

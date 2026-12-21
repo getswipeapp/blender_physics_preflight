@@ -460,11 +460,12 @@ def _cache_files(d):
     return out
 
 
-def _play(sc, n=10):
+def _play(sc, n=10, back=True):
     with bpy.context.temp_override(scene=sc):
         for f in range(1, n + 1):
             sc.frame_set(f)
-        sc.frame_set(1)
+        if back:
+            sc.frame_set(1)
 
 
 def _diff(a, b):
@@ -490,7 +491,10 @@ def m_insession(d):
         _disk(bpy.data.objects["Emitter"])
         # Frames 1-10 on disk, then saved (as the inactive-scene cases, which CI
         # showed keep all ten after reopening; saving before playing left one).
-        _play(sc)
+        # Left at the LAST frame: opening the file in a background session
+        # builds the open scene's graph, which (CI) drops unbaked frames past
+        # the current one; at frame 10 all ten survive the open.
+        _play(sc, back=False)
         bpy.ops.wm.save_mainfile()
         return p, blend
 
