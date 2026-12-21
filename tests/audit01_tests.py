@@ -609,6 +609,52 @@ def audit01_runtime_tests():
         secs < 10 and (fast[0] == "refused" or (fast[1] not in (0, None)
                                                  and not fast[2])),
         (fast, secs), "< 10 s, not a success")
+    # Outside review of a238138 (finding 9): the delay happened with a program
+    # that EXISTS but the containment can't use (a portable Blender Python in the
+    # user's folders, which an AppContainer can't read), not a missing one. Copy
+    # this Blender's own Python and its DLLs into the user's profile under a
+    # unique name, launch it contained, and require a bounded refusal (or a
+    # failed start) and no process of it left running.
+    if IS_WIN:
+        port = tempfile.mkdtemp(prefix="fs_portable_", dir=os.path.expanduser("~"))
+        exe_name = "fs_portable_probe_%d.exe" % os.getpid()
+        pw = protect.new_workdir("fastport")
+        try:
+            pysrc = protect.python_for(binary)
+            pdir = os.path.dirname(pysrc)
+            shutil.copy2(pysrc, os.path.join(port, exe_name))
+            for n in os.listdir(pdir):
+                if n.lower().endswith(".dll"):
+                    shutil.copy2(os.path.join(pdir, n), os.path.join(port, n))
+            exe = os.path.join(port, exe_name)
+            t0 = time.time()
+            try:
+                r = protect.run([exe, "-I", "-c", "print('started')"], [pw], 120)
+                res9 = ("ran", r.rc, r.timed_out,
+                        r.out.decode("utf-8", "replace")[-80:])
+            except protect.Refused as exc:
+                res9 = ("refused", exc.reason[-160:])
+            secs9 = round(time.time() - t0, 2)
+            time.sleep(1)
+            tl = subprocess.run(["tasklist", "/FI", "IMAGENAME eq %s" % exe_name,
+                                 "/NH"], capture_output=True, timeout=60)
+            left9 = exe_name.lower() in tl.stdout.decode("utf-8", "replace").lower()
+            ok9 = secs9 < 30 and not left9 and (
+                res9[0] == "refused" or (res9[1] not in (0, None) and not res9[2]
+                                         and "started" not in res9[3]))
+        except Exception as exc:
+            res9, secs9, left9, ok9 = ("setup failed: %s" % exc,), None, None, False
+        finally:
+            protect.rmtree_force(pw)
+            shutil.rmtree(port, ignore_errors=True)
+        add("an EXISTING portable program the containment can't read (Blender's "
+            "Python copied into the user's folder) is refused within 30 s and no "
+            "process of it is left", ok9, (res9, secs9, "left running" if left9
+                                           else "none left"),
+            "< 30 s, not a success, none left")
+    else:
+        add("an EXISTING portable program the containment can't read is refused "
+            "within bounds (n/a: Windows AppContainer)", True, "n/a", "n/a")
     # cleanup of read-only files a contained child leaves
     wd = protect.new_workdir("rocleanup")
     # (Linux's filter refuses chmod even inside; then the files stay writable.)
