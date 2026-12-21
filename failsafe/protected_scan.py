@@ -31,6 +31,7 @@ import glob
 import json
 import os
 import shutil
+import stat
 import time
 
 from . import protect
@@ -231,6 +232,12 @@ class Project:
         self.sigs = {}         # original path -> content signature at copy time
         self.inspected = {}    # original .blend -> SHA-256 of the copy inspected
         self.tree_sigs = {}    # original cache folder -> {rel: signature}
+        # Every named cache folder (existing or not) -> its state when first
+        # seen: absent, or its identity; and each copied cache's sub-folders. The
+        # final comparison checks both (AUDIT-01 round 8: a cache folder created,
+        # removed or replaced during the scan went unnoticed).
+        self.dir_states = {}
+        self.tree_dirs = {}
         self.links = []
         self.bytes = 0
         self.inspections = []
@@ -256,10 +263,75 @@ class Project:
                 diff = sorted(set(now) ^ set(before)) or sorted(
                     k for k in now if now[k] != before.get(k))
                 return "%s changed (%s)" % (c, ", ".join(diff[:3]))
+        for d, before in self.dir_states.items():
+            now = dir_state(d)
+            if now != before:
+                return "%s %s" % (d, _state_change(before, now))
+        for c, before in self.tree_dirs.items():
+            now = sub_dirs(c)
+            if now != before:
+                return "%s changed (folders %s)" % (
+                    c, ", ".join(sorted(set(now) ^ set(before))[:3]) or "relisted")
         return None
 
     def cleanup(self):
         return protect.rmtree_force(self.work)
+
+
+def dir_state(d):
+    """('absent',) when nothing is at ``d``; ('unreadable', why) when it can't be
+    examined; else what is there and its identity (and, for a link, the identity
+    of what it leads to)."""
+    try:
+        st = os.lstat(d)
+    except FileNotFoundError:
+        return ("absent",)
+    except OSError as exc:
+        return ("unreadable", protect._short(exc))
+    kind = "dir" if stat.S_ISDIR(st.st_mode) else (
+        "link" if protect._is_link(d) else "other")
+    tgt = None
+    if kind == "link":
+        try:
+            tgt = protect._ident(os.stat(d))
+        except OSError:
+            tgt = "dangling"
+    return (kind, protect._ident(st), tgt)
+
+
+def _state_change(before, now):
+    if before[0] == "absent":
+        return "appeared during the scan"
+    if now[0] == "absent":
+        return "disappeared during the scan"
+    if now[0] == "unreadable":
+        return "can't be examined any more (%s)" % now[1]
+    return "was replaced during the scan"
+
+
+def sub_dirs(root):
+    """Every sub-folder of ``root`` (relative; links followed, as when copied),
+    or a marker when it can't be listed."""
+    out = set()
+    seen = set()
+    try:
+        for dp, dns, _fns in os.walk(root, followlinks=True,
+                                     onerror=lambda e: out.add("<unlistable>")):
+            try:
+                ident = protect._ident(os.stat(dp))
+            except OSError:
+                out.add(os.path.relpath(dp, root) + "<unreadable>")
+                dns[:] = []
+                continue
+            if ident in seen:
+                dns[:] = []
+                continue
+            seen.add(ident)
+            for n in dns:
+                out.add(os.path.relpath(os.path.join(dp, n), root))
+    except OSError:
+        out.add("<unlistable>")
+    return out
 
 
 def _run_inspect(blender, original, work, n, timeout):
@@ -312,6 +384,12 @@ def _cache_dir(holder, raw, where, needs_relative=True):
             raise protect.Refused(protect.R_ABS_CACHE % ("%s: %s" % (where, raw)))
         return None
     return p
+
+
+def _note(proj, d):
+    d = os.path.normpath(d)
+    if d not in proj.dir_states:
+        proj.dir_states[d] = dir_state(d)
 
 
 def _build(proj, top, blender, timeout, inspect):
@@ -372,12 +450,15 @@ def _build(proj, top, blender, timeout, inspect):
             elif kind == "bake":
                 for raw in c.get("dirs") or []:
                     d = _cache_dir(f, raw, where)
+                    _note(proj, d)
                     dests.add(os.path.normpath(d))
                     if os.path.isdir(d):
                         caches.add(os.path.normpath(d))
                 if not c.get("dirs"):
-                    dests.add(os.path.normpath(os.path.join(os.path.dirname(f),
-                                                            stem + "_bake")))
+                    dd = os.path.normpath(os.path.join(os.path.dirname(f),
+                                                       stem + "_bake"))
+                    _note(proj, dd)
+                    dests.add(dd)
                 # A bake with no folder set uses one Blender names after the file
                 # next to it; copy every candidate.
                 for d in glob.glob(os.path.join(glob.escape(os.path.dirname(f)),
@@ -395,6 +476,7 @@ def _build(proj, top, blender, timeout, inspect):
             else:
                 continue
             if d:
+                _note(proj, d)
                 dests.add(os.path.normpath(d))
             if d and os.path.isdir(d):
                 caches.add(os.path.normpath(d))
@@ -450,6 +532,7 @@ def _build(proj, top, blender, timeout, inspect):
             raise protect.Refused(protect.R_CHANGED % f)
         proj.sigs[f] = sig
     for c in proj.caches:
+        proj.tree_dirs[c] = sub_dirs(c)
         proj.tree_sigs[c] = protect.mirror_tree(
             c, os.path.join(proj.mirror, os.path.relpath(c, proj.root)), notes=proj.links)
     proj.mirror_top = os.path.join(proj.mirror, os.path.relpath(top, proj.root))

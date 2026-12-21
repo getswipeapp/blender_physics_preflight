@@ -285,6 +285,73 @@ def _ns_child(repo, base):
     print(json.dumps(out))
 
 
+# ================================================ 7. the final comparison
+def _drift_rows(protect, ps, tmp, add):
+    C = _closure()
+    state, restore = C._scan_env(protect, ps)
+    real_run = protect.run
+    try:
+        def make_new(d):
+            os.makedirs(os.path.join(d, "cache_fluid", "data"))
+            with open(os.path.join(d, "cache_fluid", "data", "fluid_0001.vdb"),
+                      "wb") as fh:
+                fh.write(b"frame")
+
+        def remove(d):
+            os.rmdir(os.path.join(d, "cache_fluid"))
+
+        def replace(d):
+            os.rename(os.path.join(d, "cache_fluid"), os.path.join(d, "old_cache"))
+            os.makedirs(os.path.join(d, "cache_fluid"))
+
+        def subdir(d):
+            os.makedirs(os.path.join(d, "cache_fluid", "config"))
+
+        cases = [("a named cache folder that didn't exist is created (with a frame)",
+                  False, make_new, "refused"),
+                 ("an existing empty cache folder is removed", True, remove,
+                  "refused"),
+                 ("an existing empty cache folder is replaced by another empty "
+                  "folder", True, replace, "refused"),
+                 ("an empty sub-folder appears inside a cache folder", True, subdir,
+                  "refused"),
+                 ("control: nothing changes", True, None, "scanned")]
+        for i, (what, exists, mutate, want) in enumerate(cases):
+            d = os.path.join(tmp, "dr%d" % i)
+            os.makedirs(d)
+            if exists:
+                os.makedirs(os.path.join(d, "cache_fluid"))
+            blend = os.path.join(d, "shot.blend")
+            with open(blend, "wb") as fh:
+                fh.write(b"BLENDER-v300 drift %d" % i)
+            state["caches"] = [{"kind": "fluid", "where": "Fluid",
+                                "dir": "//cache_fluid"}]
+
+            def run_then(argv, allow, timeout, env=None, oracle=None, _m=mutate,
+                         _d=d, **kw):
+                r = real_run(argv, allow, timeout, env=env, oracle=oracle, **kw)
+                if _m:
+                    _m(_d)
+                return r
+            protect.run = run_then
+            try:
+                o = ps.scan(blend, ["--json"], blender="blender", version=(5, 2, 3),
+                            facts={})
+                got = (o.status, o.reason)
+            except Exception as exc:
+                got = ("ESCAPED", "%s: %s" % (type(exc).__name__, exc))
+            finally:
+                protect.run = real_run
+            label = ("final comparison: %s during a scan with no export -> refused"
+                     % what) if want == "refused" else \
+                ("final comparison control: %s -> scanned" % what.split(": ")[1])
+            add(label, got[0] == want, {"outcome": got[0], "reason": got[1][-110:]},
+                want)
+    finally:
+        protect.run = real_run
+        restore()
+
+
 # ===================================================================== the rows
 def round8_rows(protect, ps, tmp):
     rows = []
@@ -292,7 +359,7 @@ def round8_rows(protect, ps, tmp):
     def add(label, ok, got, want):
         rows.append(("round8: " + label, bool(ok), got, want))
 
-    for name, fn in (("cleanup", _cleanup_rows),):
+    for name, fn in (("cleanup", _cleanup_rows), ("drift", _drift_rows)):
         sub = tempfile.mkdtemp(prefix="r8_%s_" % name.replace(" ", ""), dir=tmp)
         try:
             fn(protect, ps, sub, add)
@@ -302,7 +369,7 @@ def round8_rows(protect, ps, tmp):
     return rows
 
 
-EXPECTED_ROWS = 8
+EXPECTED_ROWS = 13
 
 
 def _load(repo):
