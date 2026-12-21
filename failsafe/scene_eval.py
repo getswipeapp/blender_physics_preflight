@@ -77,6 +77,22 @@ C_CACHES = ("copying the session would make Blender %s rewrite unbaked disk-cach
 SAVE_COPY_SAFE = frozenset({(4, 2, 9), (4, 5, 9), (5, 0, 1)})
 
 
+def unbaked_fluid_domains():
+    """'Object: modifier' for every fluid domain that isn't baked. On no version
+    is saving a session copy measured safe for these (AUDIT-01 round 10: on 4.5.9
+    and 5.0.1 a copy saved with the play head on the cache's first frame deleted
+    the unbaked fluid frames and rewrote the first)."""
+    out = []
+    for o in bpy.data.objects:
+        for md in o.modifiers:
+            ds = getattr(md, "domain_settings", None)
+            if ds is not None and getattr(md, "fluid_type", "") == "DOMAIN" and \
+                    not any(getattr(ds, a, False) for a in ("has_cache_baked_data",
+                                                            "has_cache_baked_any")):
+                out.append("%s: %s" % (o.name, md.name))
+    return out
+
+
 def unbaked_disk_caches():
     """'Object: modifier' for every cache whose files a save could rewrite: point
     caches with Disk Cache on that aren't baked (particles, cloth, soft body,
@@ -148,8 +164,6 @@ def snapshot_would_touch_project(version=None):
     protected scan the session IS the throwaway copy, so nothing of the project
     can be touched."""
     v = tuple((version or bpy.app.version)[:3])
-    if len(v) == 3 and v in SAVE_COPY_SAFE:
-        return []
     try:
         from . import protect
         if protect.already_contained():
@@ -157,6 +171,10 @@ def snapshot_would_touch_project(version=None):
     except Exception:
         pass
     try:
+        if len(v) == 3 and v in SAVE_COPY_SAFE:
+            # Measured safe for point caches only; an unbaked fluid domain is
+            # never (AUDIT-01 round 10).
+            return unbaked_fluid_domains()
         return unbaked_disk_caches()
     except Exception:
         return ["(caches couldn't be listed)"]
@@ -778,20 +796,33 @@ def evaluate(requests, timeout=TIMEOUT, runner=None, trusted=None):
     try:
         snap = os.path.join(tmp, "snapshot.blend")
         try:
-            protect.overlap_check([bpy.data.filepath] if bpy.data.filepath else [],
-                                  [tmp])
+            dirs = session_cache_dirs()
+        except Exception as exc:
+            fail_all(C_SAVE % ("its caches couldn't be listed: %s" % _short(exc)))
+            return res
+        try:
+            # The session's cache folders too (AUDIT-01 round 10): the copy may
+            # not be written in, or over, any of them.
+            protect.overlap_check(([bpy.data.filepath] if bpy.data.filepath
+                                   else []) + list(dirs), [tmp])
+            # Blender saves by NAME: the throwaway folder must still be the
+            # folder made (no link or other folder put at its name).
+            protect.verify_held(tmp)
         except protect.Refused as exc:
             fail_all(C_PROTECT % exc.reason)
             return res
         try:
-            dirs = session_cache_dirs()
             before = cache_state(dirs)
         except Exception as exc:
             fail_all(C_SAVE % ("its caches couldn't be listed: %s" % _short(exc)))
             return res
         try:
             write_snapshot(snap)
+            protect.verify_held(tmp)
             size = os.path.getsize(snap)
+        except protect.Refused as exc:
+            fail_all(C_PROTECT % exc.reason)
+            return res
         except Exception as exc:
             fail_all(C_SAVE % _short(exc))
             return res
@@ -869,7 +900,10 @@ def evaluate(requests, timeout=TIMEOUT, runner=None, trusted=None):
                         res.unknown.setdefault(s, {})[n] = R_MISSING
         return res
     finally:
-        protect.rmtree_force(tmp)
+        if not protect.rmtree_force(tmp) and \
+                not any(x.startswith(tmp) for x in protect.CLEANUP_LEFT):
+            # Never silent (AUDIT-01 round 10): it holds a copy of the session.
+            protect._note_left(tmp, "a copy of your session; couldn't be removed")
 
 
 class EvaluatedObject:

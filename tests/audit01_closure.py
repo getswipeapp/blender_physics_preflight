@@ -206,11 +206,9 @@ def _sweep_rows(protect, tmp, add):
         with open(f, "wb") as fh:
             fh.write(b"BLEND")
         os.chmod(f, 0o444)
-        wd = os.path.join(tmp, "work_imm")
-        if hasattr(protect, "make_owned_dir"):
-            wd = protect.make_owned_dir(wd)    # round 9: cleanup needs its identity
-        else:
-            os.makedirs(wd)
+        # A throwaway folder made the way Failsafe makes them (cleanup removes
+        # only folders whose identity it recorded at creation).
+        wd = protect.new_workdir("imm")
         lk3 = os.path.join(wd, "l")
         os.symlink(f, lk3)
         subprocess.run(["chflags", "-h", "uchg", lk3], check=True)

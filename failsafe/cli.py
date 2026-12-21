@@ -286,7 +286,13 @@ def verify_floor(report, requested):
 def _scan_current(context, opts):
     """Scan the open file — every scene (PHYS-04). Returns (exit_code, output_string)."""
     hr = _hash_report(opts)
+    from . import protect
+    mark = list(protect.CLEANUP_LEFT)
     results = engine.run_all(context, hash_verify=hr)
+    note = protect.left_note(protect.left_since(mark))
+    if note:
+        # Never hidden (AUDIT-01 round 10).
+        sys.stderr.write("Failsafe: %s\n" % note)
     if opts.get("profile"):
         from . import profiles
         results = profiles.apply(results, opts["profile"])
@@ -429,13 +435,13 @@ def _manifest_mode(opts, context):
     fs, fe = opts["frames"] if opts.get("frames") else (None, None)
     man = mf.build(context, fs, fe)
     try:
-        mf.write(man, opts["manifest"])
+        where = mf.write(man, opts["manifest"])
     except OSError as exc:
         return EXIT_USAGE, "Failsafe: can't write the manifest: %s\n" % exc
     code = mf.build_exit(man)
     if as_json:
         return code, mf.dumps(man)
-    lines = ["Failsafe upload manifest written: %s" % opts["manifest"],
+    lines = ["Failsafe upload manifest written: %s" % where,
              "Frames %d-%d: %d file(s), %d bytes" % (
                  man["frame_range"][0], man["frame_range"][1], len(man["files"]),
                  man["total_bytes"])]

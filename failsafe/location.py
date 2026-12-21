@@ -294,6 +294,67 @@ def disk_free(path):
     return a["free"]
 
 
+def place_of(folder):
+    """Everything checks #30 and #36 need about an output FOLDER, answered in one
+    go from the filesystem where it is called (AUDIT-01 round 10: existence, type,
+    links, permission and volume were answered piecemeal, partly from the
+    mirror, and gave PASS for a cache file in the way, a dangling link onto a
+    read-only folder on another volume, and a folder without search permission).
+
+    Walks up from ``folder``; a link on the way is followed to where it leads,
+    dangling or not. Returns a dict: ``kind`` "dir" (``anc`` the existing folder
+    the frames would go in or be made under, ``missing`` the names Blender would
+    create, ``w_ok`` whether this user can create entries there: write AND
+    search, ``free`` bytes free on ITS volume), "file" (``anc`` an entry in the
+    way that isn't a folder), "none" (nothing exists up to the top) or "unknown"
+    (``why``)."""
+    cur = os.path.normpath(folder)
+    missing = []
+    for _ in range(256):
+        try:
+            st = os.lstat(cur)
+        except (FileNotFoundError, NotADirectoryError):
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                return {"kind": "none"}
+            missing.insert(0, os.path.basename(cur))
+            cur = parent
+            continue
+        except OSError as exc:
+            return {"kind": "unknown", "why": "%s: %s" % (cur, exc)}
+        import stat as _st
+        if _st.S_ISLNK(st.st_mode):
+            try:
+                tgt = os.readlink(cur)
+            except OSError as exc:
+                return {"kind": "unknown", "why": "%s: %s" % (cur, exc)}
+            cur = os.path.normpath(os.path.join(os.path.dirname(cur), tgt))
+            continue
+        if not _st.S_ISDIR(st.st_mode):
+            return {"kind": "file", "anc": cur, "missing": missing}
+        try:
+            w_ok = bool(os.access(cur, os.W_OK | os.X_OK))
+            free = int(shutil.disk_usage(cur).free)
+        except OSError as exc:
+            return {"kind": "unknown", "why": "%s: %s" % (cur, exc)}
+        return {"kind": "dir", "anc": cur, "missing": missing, "w_ok": w_ok,
+                "free": free}
+    return {"kind": "unknown", "why": "too many links from %s" % folder}
+
+
+def output_place(folder):
+    """``place_of`` for the ORIGINAL location of ``folder``: in a protected scan
+    asked of Failsafe outside the containment (never read in the mirror). Raises
+    OSError when there's no answer."""
+    if _MAP is None:
+        return place_of(folder)
+    _mappable(folder)
+    a = _ask({"q": "place", "path": to_original(folder)})
+    if a.get("kind") not in ("dir", "file", "none", "unknown"):
+        raise OSError("no answer about %s" % to_original(folder))
+    return a
+
+
 def answer(q):
     """The parent's side of the oracle (never runs inside the containment)."""
     p = q.get("path") if isinstance(q, dict) else None
@@ -305,6 +366,8 @@ def answer(q):
             return {"w_ok": bool(os.access(p, os.W_OK))}
         if k == "free":
             return {"free": int(shutil.disk_usage(p).free)}
+        if k == "place":
+            return place_of(p)
         if k == "exists":
             return {"v": os.path.exists(p)}
         if k == "isfile":

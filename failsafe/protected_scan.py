@@ -370,14 +370,18 @@ def _run_inspect(blender, original, work, n, timeout):
     # by luck before).
     d = protect.make_owned_dir(os.path.join(work, "inspect_%d" % n))
     try:
-        os.makedirs(os.path.join(d, "tmp"))
+        # Everything written here goes through the folder held since it was
+        # made, never through a link at its name (AUDIT-01 round 10).
+        protect.held_makedirs(os.path.join(d, "tmp"))
         cp = os.path.join(d, "copy.blend")
         _sig, sha = protect.copy_checked(original, cp)
         payload = os.path.join(d, "payload.json")
         out = os.path.join(d, "result.json")
-        with open(payload, "w", encoding="utf-8") as fh:
-            json.dump({"copy": cp, "out": out}, fh)
+        protect.held_write(payload, json.dumps({"copy": cp, "out": out}).encode(
+            "utf-8"))
         tmp = os.path.join(d, "tmp")
+        protect.verify_held(d)
+        protect.verify_held(work)
         r = protect.run([blender, "-b", "--factory-startup", "-Y", "--python-expr",
                          _INSPECT, "--", payload], [d], timeout,
                         env=dict(os.environ, TMPDIR=tmp, TEMP=tmp, TMP=tmp))
@@ -508,8 +512,13 @@ def _build(proj, top, blender, timeout, inspect):
                         # A linked object's disk cache is named after the file
                         # that links it (library path off), or after the name
                         # the library is linked by (on): protect both.
-                        for alt in (os.path.join(os.path.dirname(top),
-                                                 "blendcache_" + top_stem),):
+                        # Every .blend on the way counts: a library linked
+                        # through another library (top -> mid -> child) names
+                        # it after the one in between (AUDIT-01 round 10).
+                        for alt in [os.path.join(
+                                os.path.dirname(g), "blendcache_" +
+                                os.path.splitext(os.path.basename(g))[0])
+                                for g in proj.files if g != f]:
                             _note(proj, alt)
                             dests.add(os.path.normpath(alt))
                             if os.path.isdir(alt):
@@ -558,8 +567,17 @@ def _build(proj, top, blender, timeout, inspect):
                 caches.add(os.path.normpath(d))
         for raw in res.get("inputs") or []:
             p = protect.rel_resolve(f, raw)
-            if p is not None and os.path.isfile(p):
+            if p is None:
+                continue
+            if os.path.isfile(p):
                 inputs.add(os.path.normpath(p))
+            else:
+                # Declared but not there (yet), or not a plain file: its name
+                # is the project's all the same, so nothing Failsafe writes
+                # may take it (AUDIT-01 round 10: a missing input, and a
+                # missing input folder, could be taken by the manifest).
+                _note(proj, p)
+                dests.add(os.path.normpath(p))
     proj.cache_dests = sorted(dests | caches)
     # A cache folder inside another is copied once, with its parent.
     cl = sorted(caches, key=len)
@@ -631,8 +649,17 @@ def _copy_code(work):
     Blender may not be able to read the add-on's own folder)."""
     src = os.path.dirname(os.path.abspath(__file__))
     dst = os.path.join(work, "code", "failsafe")
-    shutil.copytree(src, dst, ignore=shutil.ignore_patterns("__pycache__", "*.pyc",
-                                                            "icons"))
+    # Written through the held throwaway folder (AUDIT-01 round 10).
+    for dp, dns, fns in os.walk(src):
+        dns[:] = [x for x in dns if x not in ("__pycache__", "icons")]
+        rel = os.path.relpath(dp, src)
+        out = dst if rel == "." else os.path.join(dst, rel)
+        protect.held_makedirs(out)
+        for f in fns:
+            if f.endswith(".pyc"):
+                continue
+            with open(os.path.join(dp, f), "rb") as fh:
+                protect.held_write(os.path.join(out, f), fh.read())
     return os.path.dirname(dst)
 
 
@@ -741,8 +768,8 @@ def _scan_project(proj, blender, args, timeout, facts, outputs, t0):
     code = _copy_code(proj.work)
     outdir = os.path.join(proj.work, "out")
     tmp = os.path.join(proj.work, "tmp")
-    os.makedirs(outdir)
-    os.makedirs(tmp)
+    protect.held_makedirs(outdir)
+    protect.held_makedirs(tmp)
     payload = {"code": code, "mirror_root": proj.mirror, "mirror_base": proj.base,
                "original_root": proj.root,
                "mirror_top": proj.mirror_top, "original_top": proj.top,
@@ -750,11 +777,14 @@ def _scan_project(proj, blender, args, timeout, facts, outputs, t0):
                "facts": facts if facts is not None else location.collect_facts(),
                "args": [a.replace("@OUT@", outdir) for a in args]}
     pfile = os.path.join(proj.work, "payload.json")
-    with open(pfile, "w", encoding="utf-8") as fh:
-        json.dump(payload, fh)
+    protect.held_write(pfile, json.dumps(payload).encode("utf-8"))
     argv = [blender, "-b", "-Y", proj.mirror_top, "--factory-startup",
             "--python-expr", _WORKER, "--", pfile]
     try:
+        # The contained Blender reaches the throwaway folder by NAME: it must
+        # still be the folder made (no link or other folder put there), right
+        # before, and right after (AUDIT-01 round 10).
+        protect.verify_held(proj.work)
         r = protect.run(argv, [proj.work], timeout,
                         env=dict(os.environ, TMPDIR=tmp, TEMP=tmp, TMP=tmp),
                         oracle=location.answer)
@@ -765,6 +795,11 @@ def _scan_project(proj, blender, args, timeout, facts, outputs, t0):
     extra = {"seconds": round(time.time() - t0, 2), "bytes": proj.bytes,
              "files": len(proj.files), "caches": len(proj.caches)}
     ch = proj.changed()
+    try:
+        protect.verify_held(proj.work)
+    except protect.Refused as exc:
+        return Outcome("refused", reason=exc.reason + ((
+            "; and " + protect.R_CHANGED % ch) if ch else ""), extra=extra)
     if ch:
         return Outcome("refused", reason=protect.R_CHANGED % ch, extra=extra)
     if r.timed_out:

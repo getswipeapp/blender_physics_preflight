@@ -24,6 +24,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 
 import bpy
 
@@ -279,6 +280,17 @@ def audit01_unit_tests():
             audit01_round9.EXPECTED_ROWS)
         for label, ok, got, want in r9:
             add(label, ok, got, want)
+        # Outside reviews of ad02b93 (round 10): sub-folders replaced after their
+        # cleanup refused, held writes, the standalone manifest, links inside
+        # caches, intermediate libraries, missing inputs, '///', stacked
+        # mounts, unreadable folders, interrupted creation, output places.
+        import audit01_round10
+        r10 = audit01_round10.round10_rows(protect, _ps, tmp)
+        add("round10: all %d round-10 rows ran" % audit01_round10.EXPECTED_ROWS,
+            len(r10) == audit01_round10.EXPECTED_ROWS, len(r10),
+            audit01_round10.EXPECTED_ROWS)
+        for label, ok, got, want in r10:
+            add(label, ok, got, want)
         add("a same-size rewrite with the mtime restored (metadata unchanged) is "
             "caught, in a closure .blend and in a cache file",
             clean is None and meta_blind and bool(seen_blend) and bool(seen_cache)
@@ -344,7 +356,7 @@ def audit01_unit_tests():
         # rmtree_force: read-only files and folders
         # Made the way Failsafe makes its own sub-folders (round 9: cleanup
         # removes only a folder whose identity it recorded at creation).
-        rt = protect.make_owned_dir(os.path.join(tmp, "ro"))
+        rt = protect.new_workdir("ro")
         os.makedirs(os.path.join(rt, "sub"))
         f = os.path.join(rt, "sub", "ro.txt")
         with open(f, "w") as fh:
@@ -1373,8 +1385,12 @@ def audit01_snapshot_tests():
         if safe:
             add("R3: on this Blender the session copy changes NO project cache file, "
                 "for every cache kind", b.get("ok") and ch == [], ch[:6], [])
-            add("R3: …so the guard lets it run", b.get("would_touch") == [],
-                b.get("would_touch"), [])
+            add("round 10: …but the guard still refuses for an unbaked fluid domain "
+                "(a copy at its first frame deletes its frames on this family)",
+                bool(b.get("unbaked_fluid")) and
+                b.get("would_touch") == b.get("unbaked_fluid"),
+                (b.get("would_touch"), b.get("unbaked_fluid")),
+                "exactly the unbaked fluid domains")
         else:
             unb = {"blendcache_sim", "cache_fluid"}
             add("R3: on this Blender the copy only touches unbaked point/fluid caches "
@@ -1383,6 +1399,114 @@ def audit01_snapshot_tests():
                 "only unbaked caches")
             add("R3: …and the guard refuses before any copy is written",
                 bool(b.get("would_touch")), b.get("would_touch"), "non-empty")
+        # Round 10: with the play head on the caches' first frame the guard
+        # refuses on EVERY version, and a copy written anyway changes only the
+        # unbaked caches (on 4.5.9/5.0.1 it deletes the fluid frames).
+        cs = b.get("changed_start") or []
+        add("round 10: at the caches' first frame the session copy is refused on "
+            "every version (what a copy written anyway changes is only unbaked "
+            "caches)", b.get("ok") and bool(b.get("would_touch_start")) and
+            all(c.split("/")[0] in {"blendcache_sim", "cache_fluid"} for c in cs),
+            {"guard": b.get("would_touch_start"), "copy changed": cs[:6]},
+            "refused; only unbaked caches")
+        # Round 10: the same refusal, at the first frame, through the test
+        # render and the ordinary scan, and neither changes a project file.
+        from failsafe import test_render as tr_s, engine as en_s
+        import shutil as _sh
+        sd2 = os.path.join(tmp, "snap_start")
+        _sh.copytree(sd, sd2)
+        bpy.ops.wm.open_mainfile(filepath=os.path.join(sd2, "sim.blend"),
+                                 load_ui=False, use_scripts=False)
+        scs = bpy.context.scene
+        for f in range(1, 4):
+            scs.frame_set(f)
+        scs.frame_set(1)
+        w0 = walk(sd2)
+        trr = tr_s.start_test_render(frame=1, timeout=120)
+        if not isinstance(trr, dict):
+            trr = trr.cancel()
+        try:
+            en_s.run_all(bpy.context)
+            scan_err = None
+        except Exception as exc:
+            scan_err = "%s: %s" % (type(exc).__name__, exc)
+        r_ev = se.evaluate({scs.name: list(scs.objects)})
+        w1 = walk(sd2)
+        chg = sorted(k for k in set(w0) | set(w1) if w0.get(k) != w1.get(k))
+        add("round 10: at the first frame the test render and the scan don't run "
+            "the session copy and change no project file",
+            trr.get("status") == "not run" and scan_err is None and
+            r_ev.error is not None and chg == [] and leftovers() == [],
+            {"test render": (trr.get("status"), (trr.get("message") or "")[:120]),
+             "scan": scan_err, "evaluation": str(r_ev.error)[:120],
+             "changed": chg[:6]}, "both refused, nothing changed")
+        # Round 10: the throwaway folder of the in-session copy swapped for a
+        # link right before Blender saves by name is caught (the evaluation is
+        # refused, nothing is believed), and a throwaway folder that couldn't be
+        # removed is reported, never silent.
+        clean = os.path.join(tmp, "clean", "clean.blend")
+        os.makedirs(os.path.dirname(clean))
+        subprocess.run([bpy.app.binary_path, "-b", "--factory-startup",
+                        "--python-expr", "import bpy\nbpy.ops.wm.save_as_mainfile("
+                        "filepath=%r)" % clean], capture_output=True, timeout=300)
+        bpy.ops.wm.open_mainfile(filepath=clean, load_ui=False, use_scripts=False)
+        scc = bpy.context.scene
+        decoy = os.path.join(tmp, "decoy")
+        os.makedirs(decoy)
+        real_ws = se.write_snapshot
+        swapped = []
+
+        def swap_then_save(path):
+            wd = os.path.dirname(path)
+            os.rename(wd, wd + "_aside")
+            os.symlink(decoy, wd)
+            swapped.append(wd)
+            return real_ws(path)
+        mark = list(protect.CLEANUP_LEFT)
+        if os.name == "nt":
+            # Making links needs a privilege the Windows runners don't give;
+            # the swap check itself is the same code (verify_held).
+            r_sw = types.SimpleNamespace(error="n/a protect (Windows links)")
+            swapped, noted = ["n/a"], ["n/a"]
+        else:
+            se.write_snapshot = swap_then_save
+            try:
+                r_sw = se.evaluate({scc.name: list(scc.objects)})
+            finally:
+                se.write_snapshot = real_ws
+            noted = [x for x in protect.CLEANUP_LEFT if x not in mark]
+        swapped = [w for w in swapped if w != "n/a"] or swapped
+        for wd in [w for w in swapped if w != "n/a"]:
+            if os.path.islink(wd):
+                os.unlink(wd)
+            if os.path.isdir(wd + "_aside"):
+                os.rename(wd + "_aside", wd)
+            if os.path.isdir(wd) and not protect.rmtree_force(wd):
+                shutil.rmtree(wd, ignore_errors=True)
+        add("round 10: the session copy's throwaway folder swapped for a link right "
+            "before the save is caught: the evaluation is refused, and the folder "
+            "left at its name is reported",
+            bool(swapped) and r_sw.error is not None and
+            "protect" in str(r_sw.error).lower() and bool(noted),
+            {"swapped": bool(swapped), "error": str(r_sw.error)[:160],
+             "reported left": noted[:2]}, "refused and reported")
+        # The ordinary case, with cleanup failing: reported too (it was ignored).
+        real_rm = protect.rmtree_force
+        mark = list(protect.CLEANUP_LEFT)
+        protect.rmtree_force = lambda *a, **k: False
+        try:
+            r_ok = se.evaluate({scc.name: list(scc.objects)})
+        finally:
+            protect.rmtree_force = real_rm
+        noted2 = [x for x in protect.CLEANUP_LEFT if x not in mark]
+        for n in leftovers():
+            fp = os.path.join(protect.work_base(), n)
+            if not real_rm(fp):
+                shutil.rmtree(fp, ignore_errors=True)
+        add("round 10: an evaluation folder that couldn't be removed is reported "
+            "(control: the evaluation itself succeeded)",
+            r_ok.error is None and bool(noted2) and leftovers() == [],
+            {"error": r_ok.error, "reported left": noted2[:2]}, "reported")
         # Review finding 1: the save-copy guard trusts EXACT builds only. On an
         # unmeasured patch of each "safe" family, and on a version given without
         # its patch number, it must list the unbaked caches (76daf2b trusted them).
@@ -1720,6 +1844,81 @@ def audit01_snapshot_tests():
             {"cancel": {k: cres.get(k) for k in ("status", "cleanup_left")},
              "shown": shown, "control": ctl[:160]},
             "all shown; control clean")
+        # Round 10 (outside reviews of ad02b93): Esc pressed after the child
+        # Blender already finished, but before the next poll, gives the job's
+        # own complete result exactly once and cleans up (it returned None and
+        # left the copy behind).
+        job = tr2.start_test_render(frame=1, timeout=120)
+        if isinstance(job, dict):
+            esc = ("NOT STARTED", job.get("message"))
+            esc_ok = False
+        else:
+            job.proc.wait()
+            r1 = job.cancel()
+            r2 = job.cancel()
+            esc = (r1 and r1.get("status"), r1 is r2, leftovers())
+            esc_ok = isinstance(r1, dict) and r1 is r2 and \
+                r1.get("status") in ("passed", "failed", "crashed") and \
+                leftovers() == [] and job not in tr2._ACTIVE
+        add("round 10: Esc after the test render's child already finished gives "
+            "its result once and removes the copy", esc_ok, esc,
+            "a result, the same both times, nothing left")
+        # Quitting Blender, opening another file, switching the add-on off, or
+        # Blender ending the operator: the running child is stopped and its
+        # copy removed (the child ran on, the copy stayed).
+        from failsafe import handlers as h10
+        stops = {}
+        try:
+            fs_pkg.register()
+            reg10 = True
+        except Exception:
+            reg10 = False
+        stops["load_pre handler installed"] = \
+            h10.failsafe_stop_test_renders in bpy.app.handlers.load_pre
+        stops["quit hook"] = callable(getattr(tr2, "_at_exit", None))
+        jl = tr2.start_test_render(frame=1, timeout=300)
+        if isinstance(jl, dict):
+            stops["file load"] = ("NOT STARTED", jl.get("message"))
+        else:
+            h10.failsafe_stop_test_renders(None)       # what opening a file runs
+            stops["file load"] = (jl.proc.poll() is not None and
+                                  jl not in tr2._ACTIVE and leftovers() == [])
+        jq = tr2.start_test_render(frame=1, timeout=300)
+        if isinstance(jq, dict):
+            stops["quit"] = ("NOT STARTED", jq.get("message"))
+        else:
+            tr2._at_exit()                             # what quitting runs
+            stops["quit"] = (jq.proc.poll() is not None and leftovers() == [])
+
+        class _OpStub:
+            _show = staticmethod(ops10.FAILSAFE_OT_test_render._show)
+            _timer = None
+        jo = tr2.start_test_render(frame=1, timeout=300)
+        if isinstance(jo, dict):
+            stops["operator cancel"] = ("NOT STARTED", jo.get("message"))
+        else:
+            stub = _OpStub()
+            stub._job = jo
+            ops10.FAILSAFE_OT_test_render.cancel(stub, bpy.context)
+            stops["operator cancel"] = (jo.proc.poll() is not None and
+                                        leftovers() == [] and
+                                        wm.failsafe_test_render_status == "cancelled")
+        wm.failsafe_test_render_status = st0
+        try:
+            fs_pkg.unregister()
+            stops["handler removed with the add-on"] = \
+                h10.failsafe_stop_test_renders not in bpy.app.handlers.load_pre
+        except Exception as exc:
+            stops["handler removed with the add-on"] = "unregister: %s" % exc
+        if not reg10:
+            try:
+                fs_pkg.register()            # it was registered before: as it was
+            except Exception:
+                pass
+        add("round 10: a running test render is stopped and its copy removed when "
+            "a file is opened, Blender quits, the add-on is switched off or Blender "
+            "ends the operator", all(v is True for v in stops.values()), stops,
+            "all True")
         # Round 9: an inactive point-cache slot's folder is protected.
         from failsafe import protected_scan as ps9
         sd9 = os.path.join(tmp, "slots")

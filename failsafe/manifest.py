@@ -154,11 +154,15 @@ def build(context=None, frame_start=None, frame_end=None):
                          bool(getattr(scene.render, "use_motion_blur", False)))
     files, missing, unknown = [], [], []
     seen = set()
+    # Every project file and cache folder this manifest names, present or not:
+    # writing the manifest may never land on, or in, any of them (AUDIT-01).
+    guard_files, guard_dirs = [], []
 
     def add(kind, owner, abspath, frame=None):
         if abspath is None:
             return
         abspath = location.to_original(abspath)
+        guard_files.append(abspath)
         key, outside = _key(abspath, blend_dir)
         if key in seen:
             return
@@ -224,6 +228,8 @@ def build(context=None, frame_start=None, frame_end=None):
             add(kind.lower().replace(" ", "_"), owner, p)
     # Caches: exactly the frames the range reads, per cache (and fluid stage).
     for rec in ci.iter_hashable_cache_files(scenes):
+        if getattr(rec, "cache_dir", None):
+            guard_dirs.append(location.to_original(rec.cache_dir))
         present = {}
         for tok, _idx, path in rec.files:
             present.setdefault(tok, path)
@@ -250,6 +256,7 @@ def build(context=None, frame_start=None, frame_end=None):
         "files": sorted(files, key=lambda r: r["path"]),
         "missing": missing, "unknown": unknown,
         "total_bytes": sum(r["size"] for r in files),
+        "_guard": (guard_files, guard_dirs),
     }
 
 
@@ -274,16 +281,47 @@ def build_exit(manifest):
 
 
 def dumps(manifest):
-    return json.dumps(manifest, indent=1, sort_keys=True, ensure_ascii=True)
+    return json.dumps({k: v for k, v in manifest.items() if not k.startswith("_")},
+                      indent=1, sort_keys=True, ensure_ascii=True)
 
 
 def write(manifest, path):
-    """Write the manifest atomically (a partial manifest is never left behind)."""
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="ascii", newline="\n") as fh:
-        fh.write(dumps(manifest))
-        fh.write("\n")
-    os.replace(tmp, path)
+    """Write the manifest, never over anything (AUDIT-01).
+
+    Inside a protected scan ``path`` is in the scan's own fresh output folder:
+    created exclusively, never through a link. Anywhere else it goes through the
+    same guarded export as the protected scan's manifest: written completely in
+    a throwaway folder of Failsafe's own, then published at ``path`` only if
+    nothing exists there and it isn't a project file or inside a cache folder the
+    manifest names (an earlier version followed a link at ``path + ".tmp"`` and
+    could overwrite a .blend). Raises OSError (incl. a refusal) if not written.
+    Returns where the complete manifest is."""
+    from . import location
+    data = dumps(manifest) + "\n"
+    if location.mapped():
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL |
+                     getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0), 0o644)
+        with os.fdopen(fd, "w", encoding="ascii", newline="\n") as fh:
+            fh.write(data)
+        return path
+    from . import protect
+    gf, gd = manifest.get("_guard") or ([], [])
+    work = protect.new_workdir("manifest")
+    try:
+        src = os.path.join(work, "manifest.json")
+        with open(src, "x", encoding="ascii", newline="\n") as fh:
+            fh.write(data)
+        try:
+            return protect.export_file(src, path, files=gf, dirs=gd)
+        except protect.Refused as exc:
+            raise OSError("not written: %s" % exc.reason)
+    finally:
+        mark = list(protect.CLEANUP_LEFT)
+        if not protect.rmtree_force(work):
+            left = [x for x in protect.CLEANUP_LEFT if x not in mark] or [work]
+            sys.stderr.write("Failsafe: warning: throwaway files were left in place "
+                             "because they could not be removed safely: %s\n"
+                             % "; ".join(left[:5]))
 
 
 # -------------------------------------------------------------- verifying --

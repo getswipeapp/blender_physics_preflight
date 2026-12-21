@@ -142,7 +142,11 @@ def run_render_check(scene, depsgraph=None, include_warnings=True, profile=None)
     # No graph is asked for here: _HandlerCtx asks for it on first use, and only
     # when that is safe (AUDIT-01 round 9).
     ctx = _HandlerCtx(scene, depsgraph)
+    from . import protect
+    mark = list(protect.CLEANUP_LEFT)
     results = render_check_results(scene, ctx)
+    # Never silent (AUDIT-01 round 10): throwaway files that had to stay.
+    cleanup = protect.left_note(protect.left_since(mark))
     if profile is None:
         try:
             profile = bpy.context.window_manager.failsafe_profile
@@ -163,10 +167,14 @@ def run_render_check(scene, depsgraph=None, include_warnings=True, profile=None)
     # warning-only scene with include_warnings=False is still reported honestly.
     problem = (f > 0) or (include_warnings and w > 0)
     banner = render_banner(f, w, u)
+    if cleanup:
+        banner = banner + " " + cleanup
+        problem = True
     return {
         "fail": f, "warning": w, "unknown": u,
         "problem": problem, "banner": banner,
-        "fail_lines": _fail_lines(results),
+        "fail_lines": _fail_lines(results) + ([cleanup] if cleanup else []),
+        "cleanup": cleanup,
     }
 
 
@@ -275,7 +283,20 @@ def _ensure_handler(add):
             handlers.remove(h)
 
 
+@persistent
+def failsafe_stop_test_renders(*_a):
+    """Another file is being opened: running test renders are stopped and their
+    throwaway folders removed (AUDIT-01 round 10)."""
+    try:
+        from . import test_render
+        test_render.stop_all()
+    except Exception:
+        pass
+
+
 def register():
+    if failsafe_stop_test_renders not in bpy.app.handlers.load_pre:
+        bpy.app.handlers.load_pre.append(failsafe_stop_test_renders)
     bpy.utils.register_class(FAILSAFE_AddonPreferences)
     bpy.types.WindowManager.failsafe_render_banner = bpy.props.StringProperty(
         default="")
@@ -285,6 +306,11 @@ def register():
 
 
 def unregister():
+    failsafe_stop_test_renders()
+    try:
+        bpy.app.handlers.load_pre.remove(failsafe_stop_test_renders)
+    except ValueError:
+        pass
     _ensure_handler(False)
     try:
         del bpy.types.WindowManager.failsafe_render_had_problem

@@ -445,20 +445,28 @@ def c30_output_location(ctx, mk):
         return [mk(Status.UNKNOWN, "Couldn't resolve the output path: %s" % exc,
                    hint="Check Output Properties > Output.")]
     folder = os.path.dirname(os.path.normpath(target))
-    anc, missing = _first_existing_ancestor(folder)
-    if anc is None:
+    try:
+        # AUDIT-01: the ORIGINAL folder, answered in one go outside the protected
+        # scan: existence, type, links, permission (round 10).
+        pl = location.output_place(folder)
+    except OSError as exc:
+        return [mk(Status.UNKNOWN, "Couldn't check the output folder (%s): %s"
+                   % (folder, exc))]
+    if pl["kind"] == "unknown":
+        return [mk(Status.UNKNOWN, "Couldn't check the output folder (%s): %s"
+                   % (folder, pl.get("why", "")))]
+    if pl["kind"] == "none":
         return [mk(Status.FAIL, "The output drive or mount doesn't exist: %s" % folder,
                    hint="Point Output Properties > Output at a folder that exists.")]
-    if not location.isdir(anc):
+    anc, missing = pl["anc"], pl.get("missing") or []
+    if pl["kind"] == "file":
         return [mk(Status.FAIL, "The output path goes through a FILE, not a folder "
                    "(%s), so no frame can be saved." % anc,
                    hint="Choose a different output folder.")]
-    try:
-        # AUDIT-01: the ORIGINAL folder, asked outside the protected scan.
-        can_write = location.writable(anc)
-    except OSError as exc:
+    can_write = pl.get("w_ok")
+    if not isinstance(can_write, bool):
         return [mk(Status.UNKNOWN, "Couldn't check whether the output folder (%s) is "
-                   "writable: %s" % (anc, exc))]
+                   "writable." % anc)]
     if not can_write:
         return [mk(Status.FAIL, "The output folder is read-only (%s), so no frame can "
                    "be saved." % anc,
@@ -934,13 +942,22 @@ def c36_disk_space(ctx, mk):
         target = location.frame_path(scene, scene.frame_start)
     except Exception as exc:
         return [mk(Status.UNKNOWN, "Couldn't resolve the output path: %s" % exc)]
-    anc, _m = _first_existing_ancestor(os.path.dirname(os.path.normpath(target)))
-    if anc is None or not location.isdir(anc):
-        return []    # #30 reports an unusable output location
+    folder = os.path.dirname(os.path.normpath(target))
     try:
-        free = location.disk_free(anc)    # AUDIT-01: the ORIGINAL drive
+        # AUDIT-01: the ORIGINAL drive: the volume of the folder the frames really
+        # go in, links followed (round 10).
+        pl = location.output_place(folder)
     except OSError as exc:
-        return [mk(Status.UNKNOWN, "Couldn't read free space at %s: %s" % (anc, exc))]
+        return [mk(Status.UNKNOWN, "Couldn't read free space for %s: %s"
+                   % (folder, exc))]
+    if pl["kind"] == "unknown":
+        return [mk(Status.UNKNOWN, "Couldn't read free space for %s: %s"
+                   % (folder, pl.get("why", "")))]
+    if pl["kind"] != "dir":
+        return []    # #30 reports an unusable output location
+    anc, free = pl["anc"], pl.get("free")
+    if not isinstance(free, int):
+        return [mk(Status.UNKNOWN, "Couldn't read free space at %s." % anc)]
     gib = 1024.0 ** 3
     if getattr(scene.render, "is_movie_format", False):
         if free < gib:

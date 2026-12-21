@@ -75,6 +75,11 @@ EXIT_UNSUPPORTED = 77
 ENV_CONTAINED = "FAILSAFE_CONTAINED"   # set for every contained child: a canary path
 WORK_PREFIX = "failsafe_protect_"
 OWNER_FILE = ".failsafe_owner"
+# Inside a throwaway folder: the sub-folders Failsafe made in it, one
+# "<relative path> <dev> <ino>" per line, so cleanup (and a later sweep by
+# another process) never empties or removes a folder that was put at one of
+# those names instead (AUDIT-01 round 10).
+DIRS_FILE = ".failsafe_dirs"
 
 # File systems measured in CI with this containment (R5: only measured kinds are
 # supported; network, cloud-sync, FUSE and anything unknown refuse).
@@ -194,6 +199,72 @@ OWNER_MAGIC = "failsafe-protect-owner 2"
 # Throwaway folders made by this process: path -> (dev, ino) at creation. Cleanup
 # removes a folder only while it is still that folder (AUDIT-01 round 8).
 _CREATED = {}
+# POSIX: path -> a descriptor held on that folder from creation until it is
+# removed. While it is held the folder's inode can't be freed and handed to
+# another folder, and everything Failsafe itself writes at creation goes through
+# it (AUDIT-01 round 10: an inode reused by a replacement passed the identity
+# check; a link put at the new folder's name redirected the record).
+_HELD = {}
+_RECORDS = {}           # path -> the exact ownership record written
+
+
+class _Masked:
+    """Ordinary interruptions (Ctrl+C, termination, hang-up) are held back while
+    a throwaway folder is made and registered, so none can arrive between the
+    folder existing and Failsafe knowing its identity (AUDIT-01 round 10: an
+    interrupt there left an unrecorded folder). Delivered right after."""
+
+    def __enter__(self):
+        import signal
+        self.old = None
+        if not IS_WIN and hasattr(signal, "pthread_sigmask") and \
+                threading.current_thread() is threading.main_thread():
+            sigs = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}
+            self.old = signal.pthread_sigmask(signal.SIG_BLOCK, sigs)
+        return self
+
+    def __exit__(self, *exc):
+        if self.old is not None:
+            import signal
+            signal.pthread_sigmask(signal.SIG_SETMASK, self.old)
+        return False
+
+
+def _rand_name(prefix):
+    import secrets
+    return prefix + "".join(secrets.choice("abcdefghijklmnopqrstuvwxyz0123456789_")
+                            for _ in range(8))
+
+
+def _mkdir_held(pfd, name):
+    """POSIX: make folder ``name`` in the open folder ``pfd`` and return a
+    descriptor on THAT folder and its identity: opened through ``pfd`` without
+    following a link, and accepted only while it is a real, empty folder owned
+    by this user that the name still leads to. Raises OSError otherwise (the
+    entry at the name is then never taken as Failsafe's)."""
+    os.mkdir(name, 0o700, dir_fd=pfd)
+    fd = os.open(name, _DIR_FLAGS, dir_fd=pfd)
+    try:
+        st = os.fstat(fd)
+        here = os.stat(name, dir_fd=pfd, follow_symlinks=False)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or \
+                _ident(here) != _ident(st) or os.listdir(fd):
+            raise OSError(errno.ESTALE, "not the folder just made", name)
+        return fd, _ident(st)
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _write_record_fd(fd, text):
+    """Create a small file in the held folder ``fd`` (never through a link, never
+    over anything) and write ``text`` to it."""
+    w = os.open(OWNER_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW |
+                getattr(os, "O_CLOEXEC", 0), 0o600, dir_fd=fd)
+    try:
+        os.write(w, text.encode("ascii"))
+    finally:
+        os.close(w)
 
 
 def new_workdir(tag):
@@ -201,17 +272,80 @@ def new_workdir(tag):
     the folder's own identity, so a later sweep removes ONLY folders this code
     made (never one that merely has a similar name). Cleanup responsibility starts
     the moment the folder exists: if the record can't be written, the new folder
-    is removed again and this is a refusal (never an escaping error)."""
+    is removed again and this is a refusal (never an escaping error).
+
+    POSIX: the folder is made through the held temp folder and held from that
+    moment (``_HELD``); its record is written through the held folder, so a link
+    or folder put at its name can never receive it. Interruptions are held back
+    until the folder is registered."""
+    if IS_WIN:
+        return _new_workdir_win(tag)
+    base = work_base()
+    bfd = os.open(base, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) |
+                  getattr(os, "O_CLOEXEC", 0))
+    made = []
+    try:
+        with _Masked():
+            for _ in range(100):
+                name = _rand_name(WORK_PREFIX + tag + "_")
+                try:
+                    fd, ident = _mkdir_held(bfd, name)
+                    break
+                except FileExistsError:
+                    continue
+                except OSError as exc:
+                    if os.path.lexists(os.path.join(base, name)):
+                        _note_left(os.path.join(base, name), "not Failsafe's "
+                                   "folder after it was made; never touched")
+                    raise Refused(R_WORKDIR % _short(exc))
+            else:
+                raise Refused(R_WORKDIR % "no free name")
+            d = os.path.join(base, name)
+            _CREATED[d] = ident
+            _HELD[d] = fd
+            rec = "%s %d %d %d %d\n" % (OWNER_MAGIC, os.getpid(), int(time.time()),
+                                         ident[0], ident[1])
+            try:
+                _write_record_fd(fd, rec)
+                _RECORDS[d] = rec.encode("ascii")
+            except OSError as exc:
+                left = not rmtree_force(d)
+                _release(d)
+                raise Refused(R_WORKDIR % (_short(exc) + (
+                    "; the unfinished folder %s could not be removed" % d
+                    if left else "")))
+            except BaseException:
+                # Interrupted another way: no complete record, so no later sweep
+                # could remove it. Removed now, by its held identity.
+                rmtree_force(d)
+                _release(d)
+                raise
+            made.append(d)
+            return d
+    except BaseException:
+        # An interruption held back while the folder was made arrives as the
+        # mask is lifted: the folder, complete and registered, is removed too.
+        for d in made:
+            rmtree_force(d)
+            _release(d)
+        raise
+    finally:
+        os.close(bfd)
+
+
+def _new_workdir_win(tag):
     d = os.path.realpath(tempfile.mkdtemp(prefix=WORK_PREFIX + tag + "_",
                                           dir=work_base()))
     ok = False
     try:
         dev, ino = _bind_new_dir(d)
         _CREATED[d] = (dev, ino)
+        rec = "%s %d %d %d %d\n" % (OWNER_MAGIC, os.getpid(), int(time.time()),
+                                     dev, ino)
         with open(os.path.join(d, OWNER_FILE), "x", encoding="ascii") as fh:
-            fh.write("%s %d %d %d %d\n" % (OWNER_MAGIC, os.getpid(), int(time.time()),
-                                           dev, ino))
+            fh.write(rec)
             fh.flush()
+        _RECORDS[d] = rec.encode("ascii")
         ok = True
     except OSError as exc:
         left = d not in _CREATED or not rmtree_force(d)
@@ -220,49 +354,110 @@ def new_workdir(tag):
                                                    "not be removed" % d if left else "")))
     finally:
         if not ok and d in _CREATED:
-            # Interrupted (KeyboardInterrupt, SystemExit, ...) after the folder
-            # existed: it has no complete record, so no later sweep could remove
-            # it. Remove it now (AUDIT-01 round 9).
+            # Interrupted after the folder existed: it has no complete record,
+            # so no later sweep could remove it. Remove it now.
             rmtree_force(d)
             _CREATED.pop(d, None)
     return d
 
 
 def _bind_new_dir(d):
-    """The identity of the folder just created at ``d``, read through a held
-    descriptor (never by following a link at the name), and accepted only while it
-    is still what was just made: a real, empty folder owned by this user (POSIX).
-    Anything else at the name raises: its identity is never taken as ours."""
-    if IS_WIN:
-        h, k32 = _win_hold_dir(d)
-        try:
-            st = os.lstat(d)
-            if not stat.S_ISDIR(st.st_mode) or link_kind(d) is not None or \
-                    os.listdir(d):
-                raise OSError(errno.ESTALE, "not the folder just made", d)
-            return _ident(st)
-        finally:
-            k32.CloseHandle(h)
-    fd = os.open(d, _DIR_FLAGS)
+    """Windows: the identity of the folder just created at ``d``, read while it is
+    held (never through a link at the name), and accepted only while it is still a
+    real, empty folder. Anything else at the name raises."""
+    h, k32 = _win_hold_dir(d)
     try:
-        st = os.fstat(fd)
-        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or \
-                os.listdir(fd):
+        st = os.lstat(d)
+        if not stat.S_ISDIR(st.st_mode) or link_kind(d) is not None or \
+                os.listdir(d):
             raise OSError(errno.ESTALE, "not the folder just made", d)
         return _ident(st)
     finally:
-        os.close(fd)
+        k32.CloseHandle(h)
+
+
+def _top_of(path):
+    """The registered throwaway folder that ``path`` is inside, or None."""
+    best = None
+    for t in _CREATED:
+        if t in _RECORDS and path.startswith(t + os.sep) and \
+                (best is None or len(t) > len(best)):
+            best = t
+    return best
 
 
 def make_owned_dir(path):
     """Create the sub-folder ``path`` of a throwaway folder and remember the
     identity it had at creation, so cleanup removes it only while it is still that
-    folder (AUDIT-01 round 9: cleanup never takes the identity of whatever now
-    holds a name)."""
-    os.mkdir(path, 0o700)
-    path = os.path.realpath(path)
-    _CREATED[path] = _bind_new_dir(path)
+    folder (AUDIT-01 round 9). It is also listed in the throwaway folder's
+    ``DIRS_FILE``, so neither this process's cleanup nor a later sweep empties or
+    removes whatever is put at its name instead (round 10). POSIX: made and
+    held through its held parent folder."""
+    path = os.path.join(os.path.realpath(os.path.dirname(path)),
+                        os.path.basename(path))
+    top = _top_of(path)
+    if top is None:
+        raise OSError(errno.EINVAL, "not inside a throwaway folder", path)
+    rel = os.path.relpath(path, top)
+    if IS_WIN:
+        os.mkdir(path, 0o700)
+        ident = _bind_new_dir(path)
+        _CREATED[path] = ident
+        with open(os.path.join(top, DIRS_FILE), "a", encoding="utf-8") as fh:
+            fh.write("%s %d %d\n" % (rel.replace(os.sep, "/"), ident[0], ident[1]))
+        return path
+    parent = os.path.dirname(path)
+    with _Masked():
+        if parent in _HELD:
+            pfd = os.dup(_HELD[parent])
+        else:
+            pfd = os.open(parent, _DIR_FLAGS)
+            if _ident(os.fstat(pfd)) != _CREATED.get(parent, _ident(os.fstat(pfd))):
+                os.close(pfd)
+                raise OSError(errno.ESTALE, "its folder changed", parent)
+        try:
+            fd, ident = _mkdir_held(pfd, os.path.basename(path))
+        finally:
+            os.close(pfd)
+        _CREATED[path] = ident
+        _HELD[path] = fd
+        w = os.open(DIRS_FILE, os.O_WRONLY | os.O_CREAT | os.O_APPEND |
+                    os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0), 0o600,
+                    dir_fd=_HELD[top])
+        try:
+            os.write(w, ("%s %d %d\n" % (rel.replace(os.sep, "/"), ident[0],
+                                          ident[1])).encode("utf-8"))
+        finally:
+            os.close(w)
     return path
+
+
+def _release(path):
+    _CREATED.pop(path, None)
+    _RECORDS.pop(path, None)
+    fd = _HELD.pop(path, None)
+    if fd is not None:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _expected_children(top, dirs_raw):
+    """relative path ("/"-separated) -> identity of every sub-folder Failsafe made
+    in throwaway folder ``top``: this process's records plus ``DIRS_FILE``."""
+    exp = {}
+    for line in (dirs_raw or b"").decode("utf-8", "replace").splitlines():
+        parts = line.rsplit(" ", 2)
+        if len(parts) == 3:
+            try:
+                exp[parts[0]] = (int(parts[1]), int(parts[2]))
+            except ValueError:
+                pass
+    for p, ident in _CREATED.items():
+        if p.startswith(top + os.sep):
+            exp[os.path.relpath(p, top).replace(os.sep, "/")] = ident
+    return exp
 
 
 def _owned_record(p, full=False):
@@ -319,6 +514,20 @@ def _owned_ident(p):
 
 
 CLEANUP_LEFT = []       # what the last cleanups had to leave, and why
+
+
+def left_since(mark):
+    """What cleanups had to leave since ``mark`` (a copy of CLEANUP_LEFT)."""
+    return [x for x in CLEANUP_LEFT if x not in mark]
+
+
+def left_note(left):
+    """The sentence the user sees when throwaway files had to stay, or ''."""
+    if not left:
+        return ""
+    return ("Warning: throwaway files were left in place because they could not be "
+            "removed safely: %s%s." % ("; ".join(left[:5]), " (and %d more)" %
+                                       (len(left) - 5) if len(left) > 5 else ""))
 
 
 def _note_left(path, why):
@@ -415,11 +624,16 @@ def _open_child_dir(dfd, name, want, mnt=None):
     return cfd
 
 
-def _rm_contents_fd(dfd, where, root_dev, root_mnt):
+def _rm_contents_fd(dfd, where, root_dev, root_mnt, expect=None, rel=""):
     """Remove everything inside the open folder ``dfd`` through descriptors only:
     nothing is ever followed, nothing on another mount (or a bind mount on the
     same device) is entered, and a folder that is replaced while this runs is
-    left alone. Returns True when ``dfd`` is now empty."""
+    left alone. ``expect`` maps the relative path of every sub-folder Failsafe
+    made to its identity: whatever is at such a name instead (another folder, a
+    file) is never entered or removed, and neither is its parent (AUDIT-01 round
+    10: the inner cleanup refused a swapped-in project and the outer one deleted
+    it). Returns True when ``dfd`` is now empty."""
+    expect = expect or {}
     clean = True
     try:
         names = os.listdir(dfd)
@@ -428,12 +642,19 @@ def _rm_contents_fd(dfd, where, root_dev, root_mnt):
         return False
     for n in names:
         p = os.path.join(where, n)
+        r = (rel + "/" + n) if rel else n
         try:
             st = os.stat(n, dir_fd=dfd, follow_symlinks=False)
         except FileNotFoundError:
             continue
         except OSError as exc:
             _note_left(p, _short(exc))
+            clean = False
+            continue
+        if r in expect and (not stat.S_ISDIR(st.st_mode) or
+                            _ident(st) != expect[r]):
+            _note_left(p, "not removed: it is no longer the folder Failsafe made "
+                       "there")
             clean = False
             continue
         if stat.S_ISDIR(st.st_mode):
@@ -451,7 +672,7 @@ def _rm_contents_fd(dfd, where, root_dev, root_mnt):
             try:
                 if stat.S_IMODE(st.st_mode) & 0o700 != 0o700:
                     os.fchmod(cfd, stat.S_IMODE(st.st_mode) | 0o700)
-                ok = _rm_contents_fd(cfd, p, root_dev, root_mnt)
+                ok = _rm_contents_fd(cfd, p, root_dev, root_mnt, expect, r)
             except OSError as exc:
                 _note_left(p, _short(exc))
                 ok = False
@@ -461,11 +682,17 @@ def _rm_contents_fd(dfd, where, root_dev, root_mnt):
                 clean = False
                 continue
             try:
+                # rmdir only removes an EMPTY folder, by name: checked to be the
+                # folder just emptied immediately before.
+                if _ident(os.stat(n, dir_fd=dfd, follow_symlinks=False)) != \
+                        _ident(st):
+                    raise _NotOurs(errno.ESTALE, "replaced; left", n)
                 os.rmdir(n, dir_fd=dfd)
             except FileNotFoundError:
                 pass
             except OSError as exc:
-                _note_left(p, _short(exc))
+                _note_left(p, exc.strerror if isinstance(exc, _NotOurs) else
+                           _short(exc))
                 clean = False
         else:
             # A file, a link (removed itself, never its target) or anything else.
@@ -479,18 +706,18 @@ def _rm_contents_fd(dfd, where, root_dev, root_mnt):
     return clean
 
 
-def _read_record_fd(rfd):
-    """The ownership record read through the held folder ``rfd`` (never through a
-    link), or None."""
+def _read_record_fd(rfd, name=OWNER_FILE, size=257):
+    """The ownership record (or ``name``) read through the held folder ``rfd``
+    (never through a link), or None."""
     try:
-        fd = os.open(OWNER_FILE, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) |
+        fd = os.open(name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) |
                      getattr(os, "O_CLOEXEC", 0), dir_fd=rfd)
     except OSError:
         return None
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             return None
-        return os.read(fd, 257)
+        return os.read(fd, size)
     finally:
         os.close(fd)
 
@@ -529,14 +756,20 @@ def _rmtree_posix(path, want, record=None):
             st = os.fstat(rfd)
             if stat.S_IMODE(st.st_mode) & 0o700 != 0o700:
                 os.fchmod(rfd, stat.S_IMODE(st.st_mode) | 0o700)
-            clean = _rm_contents_fd(rfd, path, st.st_dev, root_mnt)
+            expect = _expected_children(path, _read_record_fd(rfd, DIRS_FILE,
+                                                              1 << 20))
+            clean = _rm_contents_fd(rfd, path, st.st_dev, root_mnt, expect)
         finally:
             os.close(rfd)
         if not clean:
             return False
         try:
-            # By name, but rmdir only ever removes an EMPTY folder: if the name
-            # now holds something else, it stays.
+            # By name, but rmdir only ever removes an EMPTY folder, and only
+            # after checking, immediately before, that the name still leads to
+            # the folder just emptied.
+            if _ident(os.stat(name, dir_fd=pfd, follow_symlinks=False)) != want:
+                _note_left(path, "not removed: another folder was put at its name")
+                return False
             os.rmdir(name, dir_fd=pfd)
         except FileNotFoundError:
             return True
@@ -568,7 +801,8 @@ def _win_hold_dir(path):
     return h, k32
 
 
-def _win_rm_contents(d, dev):
+def _win_rm_contents(d, dev, expect=None, rel=""):
+    expect = expect or {}
     clean = True
     try:
         names = os.listdir(d)
@@ -577,9 +811,17 @@ def _win_rm_contents(d, dev):
         return False
     for n in names:
         p = os.path.join(d, n)
+        r = (rel + "/" + n) if rel else n
         try:
             st = os.lstat(p)
             attrs = getattr(st, "st_file_attributes", 0)
+            if r in expect and (not stat.S_ISDIR(st.st_mode) or
+                                link_kind(p) is not None or attrs & 0x400 or
+                                _ident(st) != expect[r]):
+                _note_left(p, "not removed: it is no longer the folder Failsafe "
+                           "made there")
+                clean = False
+                continue
             if link_kind(p) is not None or attrs & 0x400:
                 # A link, junction or any reparse point: remove it, never enter.
                 if stat.S_ISDIR(st.st_mode) or attrs & 0x10:
@@ -604,7 +846,7 @@ def _win_rm_contents(d, dev):
                         _note_left(p, "changed while being removed; left")
                         clean = False
                         continue
-                    ok = _win_rm_contents(p, dev)
+                    ok = _win_rm_contents(p, dev, expect, r)
                 finally:
                     k32.CloseHandle(h)
                 if not ok:
@@ -652,7 +894,13 @@ def _rmtree_win(path, want, record=None):
         # Held: the folder can't be renamed away underneath this walk. Links and
         # junctions (mounted volumes are junctions too) are removed, never entered:
         # the walk is Failsafe's own (os.walk enters junctions on Windows).
-        clean = _win_rm_contents(path, root.st_dev)
+        try:
+            with open(os.path.join(path, DIRS_FILE), "rb") as fh:
+                draw = fh.read(1 << 20)
+        except OSError:
+            draw = None
+        clean = _win_rm_contents(path, root.st_dev,
+                                 _expected_children(path, draw))
         if getattr(root, "st_file_attributes", 0) & 0x1:
             try:
                 os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
@@ -683,8 +931,16 @@ def rmtree_force(path, ident=None, record=None):
     through a link, and never enters another mount (including a bind mount on the
     same device) or a junction. Anything uncertain is left in place and noted in
     ``CLEANUP_LEFT``. Returns True when the folder is gone."""
-    if not os.path.lexists(path):
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
         return True
+    except OSError as exc:
+        # Only confirmed absence counts as gone: a folder that can't even be
+        # looked at (no search permission above it) is left and named (AUDIT-01
+        # round 10: it was reported removed with 29 files still in it).
+        _note_left(path, "can't be checked: %s" % _short(exc))
+        return False
     if _is_link(path):
         # The folder itself is a link: remove the link, never what it leads to.
         try:
@@ -696,6 +952,10 @@ def rmtree_force(path, ident=None, record=None):
             _note_left(path, _short(exc))
         return not os.path.lexists(path)
     want = ident or _CREATED.get(path) or _CREATED.get(os.path.realpath(path))
+    if record is None:
+        # This process's own folder: its record must still be the one written
+        # (with the held folder its inode can't be reused either).
+        record = _RECORDS.get(path)
     if want is None:
         # Never the identity of whatever is at the name now (AUDIT-01 round 9):
         # a folder Failsafe didn't record making is not removed.
@@ -704,8 +964,8 @@ def rmtree_force(path, ident=None, record=None):
     gone = _rmtree_win(path, want, record) if IS_WIN else \
         _rmtree_posix(path, want, record)
     if gone:
-        _CREATED.pop(path, None)
-        _CREATED.pop(os.path.realpath(path), None)
+        _release(path)
+        _release(os.path.realpath(path))
     return gone
 
 
@@ -785,6 +1045,20 @@ def fs_kind(path):
     try:
         if IS_WIN:
             return _win_fs_kind(p)
+        if IS_LINUX or IS_MAC:
+            # The mount the folder is really on, from the OPEN folder: matching
+            # its path against the mount table picks the wrong one where two
+            # drives are mounted at the same place (AUDIT-01 round 10: a ramfs
+            # stacked over a tmpfs was judged a tmpfs). No answer: unknown.
+            try:
+                fd = os.open(p, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            except OSError as exc:
+                return "unknown (%s)" % _short(exc)
+            try:
+                k = _linux_fd_fs_kind(fd) if IS_LINUX else _mac_fd_fs_kind(fd)
+            finally:
+                os.close(fd)
+            return k or "unknown"
         best, kind = "", "unknown"
         for mp, k in _mount_table():
             if (p == mp or p.startswith(mp.rstrip("/") + "/")) and len(mp) > len(best):
@@ -960,6 +1234,89 @@ def content_sig(path):
     return _sig(s1) + (h.hexdigest(),)
 
 
+def _held_walk(path, final_file=False):
+    """POSIX: for ``path`` inside a registered throwaway folder, a descriptor
+    reached from the folder HELD since creation, one name at a time, never
+    following a link and making missing folders on the way: the open folder
+    ``path`` (or, with ``final_file``, a new file at ``path``, created
+    exclusively). None when ``path`` isn't inside a held throwaway folder (then
+    the caller uses the path). A link or replacement anywhere on the way raises
+    (AUDIT-01 round 10: a link put at the throwaway folder's name redirected the
+    copies into another folder)."""
+    if IS_WIN:
+        return None
+    # The deepest folder Failsafe made and holds above ``path``.
+    top = None
+    for t in _HELD:
+        if path.startswith(t + os.sep) and (top is None or len(t) > len(top)):
+            top = t
+    if top is None:
+        return None
+    parts = [x for x in os.path.relpath(path, top).split(os.sep) if x not in ("", ".")]
+    if not parts or ".." in parts:
+        raise OSError(errno.EINVAL, "not inside the throwaway folder", path)
+    fd = os.dup(_HELD[top])
+    try:
+        for comp in (parts[:-1] if final_file else parts):
+            try:
+                os.mkdir(comp, 0o700, dir_fd=fd)
+            except FileExistsError:
+                pass
+            nfd = os.open(comp, _DIR_FLAGS, dir_fd=fd)
+            os.close(fd)
+            fd = nfd
+        if final_file:
+            ffd = os.open(parts[-1], os.O_WRONLY | os.O_CREAT | os.O_EXCL |
+                          os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0), 0o600,
+                          dir_fd=fd)
+            os.close(fd)
+            return ffd
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def held_makedirs(path):
+    """``os.makedirs(path, exist_ok=True)``, through the held throwaway folder when
+    ``path`` is inside one (see ``_held_walk``)."""
+    fd = _held_walk(path)
+    if fd is None:
+        os.makedirs(path, exist_ok=True)
+    else:
+        os.close(fd)
+
+
+def held_write(path, data):
+    """Write the new file ``path`` (bytes), never over anything and, inside a
+    throwaway folder, through the folder held since creation."""
+    fd = _held_walk(path, final_file=True)
+    if fd is None:
+        with open(path, "xb") as fh:
+            fh.write(data)
+        return
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(data)
+
+
+def verify_held(path):
+    """Raise Refused unless ``path`` still leads, with no link anywhere on the way,
+    to the throwaway folder Failsafe made there (its identity at creation). Called
+    before and after anything that reaches the folder by NAME (a Blender save,
+    the contained Blender), so a folder or link put at its name is never used and
+    never goes unnoticed (AUDIT-01 round 10)."""
+    want = _CREATED.get(path)
+    try:
+        ok = want is not None and os.path.realpath(path) == path and \
+            _ident(os.lstat(path)) == want and _ident(os.stat(path)) == want and \
+            link_kind(path) is None
+    except OSError:
+        ok = False
+    if not ok:
+        raise Refused(R_WORKDIR % ("the throwaway folder %s was replaced or moved "
+                                   "while in use" % path))
+
+
 def copy_checked(src, dst, retries=1):
     """Copy ``src`` to ``dst`` from one open descriptor. The source's size, mtime
     and identity are recorded before and after the read, and checked again by
@@ -977,8 +1334,15 @@ def copy_checked(src, dst, retries=1):
             # unsupported one is refused.
             check_fs_open(fd, src)
             h = hashlib.sha256()
-            os.makedirs(os.path.dirname(dst), exist_ok=True)
-            with open(dst, "wb") as out:
+            # Inside a throwaway folder: written through the folder held since
+            # creation, never through a link (round 10).
+            ofd = _held_walk(dst, final_file=True)
+            if ofd is None:
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                out_cm = open(dst, "wb")
+            else:
+                out_cm = os.fdopen(ofd, "wb")
+            with out_cm as out:
                 while True:
                     b = os.read(fd, 1 << 20)
                     if not b:
@@ -1007,7 +1371,7 @@ def mirror_tree(src, dst, _seen=None, _depth=0, notes=None):
         raise Refused(R_LINK % ("link cycle at %s" % src))
     check_fs_dir(src)       # every folder copied, mounted or linked ones included
     seen = seen | {_ident(st)}
-    os.makedirs(dst, exist_ok=True)
+    held_makedirs(dst)
     sigs = {}
     for n in sorted(os.listdir(src)):
         p, q = os.path.join(src, n), os.path.join(dst, n)
@@ -1062,6 +1426,14 @@ def rel_resolve(holder, raw):
     if not raw or not raw.startswith("//"):
         return None
     r = raw[2:].replace("\\", "/")
+    if r.startswith("/"):
+        # ``///cache``: Blender read it inside the holder's folder, while a
+        # plain join takes the filesystem root (AUDIT-01 round 10). Which
+        # folder every supported Blender uses isn't measured, so the spelling
+        # is refused, never guessed.
+        raise Refused(R_LINK % ("the path %s has extra slashes after '//', so "
+                                "which folder Blender uses for it isn't certain; "
+                                "write it as //%s" % (raw, r.lstrip("/"))))
     return os.path.normpath(os.path.join(os.path.dirname(holder), r))
 
 
@@ -2350,11 +2722,24 @@ class ExportGuard:
                     with os.scandir(p) as it:
                         entries = list(it)
                     for e in entries:
-                        if e.is_symlink():
-                            continue
                         st = os.stat(e.path, follow_symlinks=False)
-                        if not stat.S_ISDIR(st.st_mode) or \
-                                getattr(st, "st_reparse_tag", 0):
+                        if e.is_symlink() or getattr(st, "st_reparse_tag", 0):
+                            # A link or junction inside a cache folder: the
+                            # folder it leads to holds cache files too (the
+                            # mirror copied them from there), so it and what is
+                            # inside it are protected (AUDIT-01 round 10).
+                            try:
+                                st = os.stat(e.path)
+                            except OSError:
+                                continue
+                            if not stat.S_ISDIR(st.st_mode):
+                                continue
+                            i = _ident(st)
+                            if i not in out:
+                                out[i] = d
+                                stack.append(os.path.realpath(e.path))
+                            continue
+                        if not stat.S_ISDIR(st.st_mode):
                             continue
                         i = _ident(st)
                         if i not in out:

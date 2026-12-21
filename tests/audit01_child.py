@@ -412,7 +412,18 @@ def m_snap(d):
                     "%d.%d.999" % v[:2]: se.snapshot_would_touch_project(
                         (v[0], v[1], 999)) for v in sorted(se.SAVE_COPY_SAFE)},
                 "would_touch_no_patch": se.snapshot_would_touch_project(
-                    tuple(bpy.app.version[:2]))})
+                    tuple(bpy.app.version[:2])),
+                "unbaked_fluid": se.unbaked_fluid_domains()})
+    # AUDIT-01 round 10: the play head back on the caches' FIRST frame. On 4.5.9
+    # and 5.0.1 a copy saved there deleted the unbaked fluid frames. What the
+    # guard says there, and what a copy written anyway changes, are recorded.
+    sc.frame_set(1)
+    RES["would_touch_start"] = se.snapshot_would_touch_project()
+    b2 = walk(d)
+    se.write_snapshot(os.path.join(tmpd, "snapshot_start.blend"))
+    a2 = walk(d)
+    RES["changed_start"] = sorted(k for k in set(b2) | set(a2)
+                                  if b2.get(k) != a2.get(k))
     shutil.rmtree(tmpd, ignore_errors=True)
 
 

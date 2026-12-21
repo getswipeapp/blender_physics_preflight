@@ -39,6 +39,22 @@ def _store_results(wm, results):
     wm.failsafe_has_run = True
 
 
+def _run_all_noted(op, context, **kw):
+    """``engine.run_all``, and never silent about throwaway files that had to stay
+    (AUDIT-01 round 10): reported and kept in the panel."""
+    from . import protect
+    mark = list(protect.CLEANUP_LEFT)
+    results = engine.run_all(context, **kw)
+    note = protect.left_note(protect.left_since(mark))
+    try:
+        context.window_manager.failsafe_cleanup_note = note
+    except Exception:
+        pass
+    if note:
+        op.report({"WARNING"}, note)
+    return results
+
+
 class FAILSAFE_OT_scan(Operator):
     bl_idname = "failsafe.scan"
     bl_label = "Scan Scene"
@@ -48,7 +64,7 @@ class FAILSAFE_OT_scan(Operator):
 
     def execute(self, context):
         from . import profiles
-        results = engine.run_all(context)
+        results = _run_all_noted(self, context)
         results = profiles.apply(results, context.window_manager.failsafe_profile)
         _store_results(context.window_manager, results)
         counts = engine.summary_counts(results)
@@ -192,7 +208,7 @@ class FAILSAFE_OT_export_report(Operator):
 
     def execute(self, context):
         from . import profiles
-        results = engine.run_all(context)
+        results = _run_all_noted(self, context)
         results = profiles.apply(results, context.window_manager.failsafe_profile)
         _store_results(context.window_manager, results)
         text = report_mod.build_text_report(results)
@@ -221,7 +237,7 @@ class FAILSAFE_OT_export_json(Operator):
 
     def execute(self, context):
         from . import profiles
-        results = engine.run_all(context)
+        results = _run_all_noted(self, context)
         results = profiles.apply(results, context.window_manager.failsafe_profile)
         _store_results(context.window_manager, results)
         text = report_mod.build_json_report(results)
@@ -391,7 +407,7 @@ class FAILSAFE_OT_cache_hash(Operator):
             return {"CANCELLED"}
         n = sum(len(s.get("frames", {})) for s in manifest.get("sims", {}).values())
         # Refresh the panel (settings/timing checks), hashes show on next Verify.
-        results = engine.run_all(context)
+        results = _run_all_noted(self, context)
         _store_results(context.window_manager, results)
         self.report({"INFO"},
                     "Saved a baseline with %d cache-frame hash(es) next to your "
@@ -399,7 +415,7 @@ class FAILSAFE_OT_cache_hash(Operator):
         return {"FINISHED"}
 
     def _finish_verify(self, context, report):
-        results = engine.run_all(context, hash_verify=report)
+        results = _run_all_noted(self, context, hash_verify=report)
         _store_results(context.window_manager, results)
         if report.cancelled:
             self.report({"WARNING"},
@@ -615,6 +631,23 @@ class FAILSAFE_OT_test_render(Operator):
         self.report({level}, text)
         return {"FINISHED"}
 
+    def cancel(self, context):
+        """Blender ends this operator (window closed, another file opened, quit):
+        the child is stopped and its throwaway folder removed (AUDIT-01 round 10)."""
+        wm = context.window_manager
+        try:
+            if self._timer is not None:
+                wm.event_timer_remove(self._timer)
+        except Exception:
+            pass
+        if self._job is not None:
+            res = self._job.cancel()
+            if res is not None:
+                try:
+                    self._show(wm, res, context.scene)
+                except Exception:
+                    pass
+
     @staticmethod
     def _show(wm, res, scene):
         """Put the result in the panel and return the same text for the status
@@ -676,11 +709,13 @@ def register():
                for k in profiles.ORDER],
         default="default")
     bpy.types.WindowManager.failsafe_test_render_message = StringProperty(default="")
+    bpy.types.WindowManager.failsafe_cleanup_note = StringProperty(default="")
 
 
 def unregister():
     del bpy.types.WindowManager.failsafe_profile
     del bpy.types.WindowManager.failsafe_test_render_message
+    del bpy.types.WindowManager.failsafe_cleanup_note
     del bpy.types.WindowManager.failsafe_test_render_status
     del bpy.types.WindowManager.failsafe_explain
     del bpy.types.WindowManager.failsafe_filter

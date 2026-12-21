@@ -222,7 +222,14 @@ def _cleanup_rows(protect, ps, tmp, add):
             if "x" in mode and str(f).endswith(protect.OWNER_FILE):
                 raise KeyboardInterrupt("simulated")
             return open(f, mode, *a, **k)
+        # POSIX (round 10) writes the record through the held folder.
+        real_wr = getattr(protect, "_write_record_fd", None)
+
+        def int_write(*a, **k):
+            raise KeyboardInterrupt("simulated")
         protect.open = int_open
+        if real_wr is not None and not IS_WIN:
+            protect._write_record_fd = int_write
         try:
             try:
                 protect.new_workdir("r9_int")
@@ -234,6 +241,8 @@ def _cleanup_rows(protect, ps, tmp, add):
                 del protect.open
             else:
                 protect.open = real_open
+            if real_wr is not None:
+                protect._write_record_fd = real_wr
         new = sorted(n for n in set(os.listdir(base)) - before_names
                      if n.startswith(protect.WORK_PREFIX))
         add("interrupted while the ownership record is written: no unrecorded "

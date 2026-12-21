@@ -12434,11 +12434,11 @@ EXPECTED_GROUP_COUNTS = {
     "test_render_tests": 21,
     "profiles_tests": 12,
     "project_write_audit_tests": 17,
-    "audit01_unit_tests": 132,
+    "audit01_unit_tests": 156,
     "audit01_runtime_tests": 11,
     "audit01_scan_tests": 35,
-    "audit01_snapshot_tests": 26,
-}  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 1770
+    "audit01_snapshot_tests": 32,
+}  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 1800
 
 
 
@@ -12460,6 +12460,19 @@ def flush_native_stdout():
 
 
 def main():
+    # The exact commit this log is about (outside review of ad02b93: each log
+    # should name it). GITHUB_SHA on GitHub; otherwise git, if it answers.
+    sha = os.environ.get("GITHUB_SHA") or ""
+    if not sha:
+        import subprocess
+        try:
+            sha = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True,
+                                 text=True, timeout=10,
+                                 cwd=os.path.dirname(os.path.abspath(__file__))
+                                 ).stdout.strip()
+        except Exception:
+            sha = ""
+    print("Commit under test: %s" % (sha or "unknown"))
     passed = 0
     failed = 0
     fails = []

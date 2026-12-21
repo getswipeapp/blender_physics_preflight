@@ -35,6 +35,7 @@ Windows the containment can't read the user's settings folder), the result is
 """
 import json
 import os
+import sys
 import shutil
 import subprocess
 import tempfile
@@ -176,8 +177,16 @@ def start_test_render(frame=None, timeout=900, binary=None, extra_args=(), keep=
     if binary is None:
         binary = bpy.app.binary_path
 
+    # Taken first: the containment check's own probe folder counts too (AUDIT-01
+    # round 10: a leftover probe folder was never reported).
+    mark0 = list(protect.CLEANUP_LEFT)
+
     def not_run(msg):
-        return {"status": "not run", "written": [], "redirected": [], "message": msg}
+        res = {"status": "not run", "written": [], "redirected": [], "message": msg}
+        left = protect.left_since(mark0)
+        if left:
+            res["cleanup_left"] = left
+        return res
     try:
         protect.require(binary, tuple(bpy.app.version[:3]))
     except protect.Refused as exc:
@@ -209,7 +218,7 @@ def start_test_render(frame=None, timeout=900, binary=None, extra_args=(), keep=
         work = protect.new_workdir("testrender")
     except Exception as exc:
         return not_run("Not run: no throwaway folder could be made (%s)." % exc)
-    mark = list(protect.CLEANUP_LEFT)
+    mark = mark0
 
     def drop(res):
         # From the moment the throwaway folder exists until a running job owns it,
@@ -222,9 +231,12 @@ def start_test_render(frame=None, timeout=900, binary=None, extra_args=(), keep=
                 res["cleanup_left"] = left
         return res
     try:
-        return _prepare_and_start(bpy, protect, scene_eval, work, frame, timeout,
-                                  binary, extra_args, keep, _test_hook,
-                                  _allow_scripts, not_run, drop)
+        job = _prepare_and_start(bpy, protect, scene_eval, work, frame, timeout,
+                                 binary, extra_args, keep, _test_hook,
+                                 _allow_scripts, not_run, drop)
+        if not isinstance(job, dict):
+            job.mark0 = mark0
+        return job
     except BaseException:
         drop(None)
         raise
@@ -237,15 +249,21 @@ def _prepare_and_start(bpy, protect, scene_eval, work, frame, timeout, binary,
     base = os.path.splitext(os.path.basename(src))[0] if src else "untitled"
     copy_path = os.path.join(work, base + ".blend")
     try:
-        os.makedirs(out_dir)
-        protect.overlap_check([src] if src else [], [work])
+        protect.held_makedirs(out_dir)
         dirs = scene_eval.session_cache_dirs()
+        # The session's cache folders too (AUDIT-01 round 10): the copy may not
+        # be written in, or over, any of them.
+        protect.overlap_check(([src] if src else []) + list(dirs), [work])
         before = scene_eval.cache_state(dirs)
         # The same copy PHYS-04a uses: Blender's own save in copy mode, with other
         # add-ons' save handlers held back. NOT bpy.data.libraries.write: on 5.2.3
         # it crashes Blender for a scene made with bpy.data.scenes.new, which would
         # take the user's session down (reproduced, project_write_audit_tests).
+        # Blender saves by NAME: the throwaway folder must still be the folder
+        # made, right before and right after (round 10).
+        protect.verify_held(work)
         scene_eval.write_snapshot(copy_path)
+        protect.verify_held(work)
         changed = scene_eval.state_changes(before, scene_eval.cache_state(dirs))
     except protect.Refused as exc:
         return drop(not_run("Not run: the test render couldn't be protected from "
@@ -267,17 +285,20 @@ def _prepare_and_start(bpy, protect, scene_eval, work, frame, timeout, binary,
                     if getattr(pc, "use_disk_cache", False) and pc.is_baked]
             if pref and os.path.isdir(orig_cache):
                 new_cache = os.path.join(work, "blendcache_" + base)
-                os.makedirs(new_cache, exist_ok=True)
+                protect.held_makedirs(new_cache)
                 for f in os.listdir(orig_cache):
                     if any(f.startswith(a) and b in f for a, b in pref):
                         shutil.copy2(os.path.join(orig_cache, f),
                                      os.path.join(new_cache, f))
                         copied += 1
         script = os.path.join(work, "child.py")
-        with open(script, "w", encoding="utf-8") as fh:
-            fh.write(_CHILD)
+        protect.held_write(script, _CHILD.encode("utf-8"))
         tmpd = os.path.join(work, "tmp")
-        os.makedirs(tmpd, exist_ok=True)
+        protect.held_makedirs(tmpd)
+        protect.verify_held(work)
+    except protect.Refused as exc:
+        return drop(not_run("Not run: the test render couldn't be protected from "
+                            "changing your project (%s)." % exc.reason))
     except OSError as exc:
         return drop(not_run("Not run: the baked caches couldn't be prepared for the "
                             "test render (%s)." % exc))
@@ -308,6 +329,38 @@ def _prepare_and_start(bpy, protect, scene_eval, work, frame, timeout, binary,
                             "changing your project (%s)." % exc.reason))
 
 
+# Running test renders. Each is stopped, and its throwaway folder removed, when
+# Blender quits, another file is opened or the add-on is switched off (AUDIT-01
+# round 10: quitting left the child running past its time limit and the copy of
+# the project behind).
+_ACTIVE = set()
+
+
+def stop_all():
+    """Stop every running test render and clean up after it; returns the
+    results (each names any throwaway files that had to stay)."""
+    out = []
+    for job in list(_ACTIVE):
+        try:
+            out.append(job.cancel())
+        except Exception:
+            _ACTIVE.discard(job)
+    return out
+
+
+def _at_exit():
+    for res in stop_all():
+        left = (res or {}).get("cleanup_left")
+        if left:
+            sys.stderr.write("Failsafe: warning: throwaway files were left in place "
+                             "because they could not be removed safely: %s\n"
+                             % "; ".join(left[:5]))
+
+
+import atexit as _atexit  # noqa: E402
+_atexit.register(_at_exit)
+
+
 class TestRenderJob:
     """A running test render. ``poll()`` returns None while it runs, then the
     result dict; ``cancel()`` stops it. Output goes to a file, so a chatty child
@@ -324,15 +377,22 @@ class TestRenderJob:
         self.proc = protect.Process(cmd, [work], env=env, cwd=work,
                                     log_path=self.log_path)
         self._done = None
+        _ACTIVE.add(self)
 
     def elapsed(self):
         return time.perf_counter() - self.t0
 
     def cancel(self):
-        if self._done is None and self.proc.poll() is None:
-            self.proc.kill()
-            self.proc.wait()
-            self._done = self._finish(stopped="cancelled")
+        """Stop the job and return its complete result, exactly once. A child
+        that had already exited (Esc pressed before the next poll) gives its own
+        result (AUDIT-01 round 10: this returned None and nothing was cleaned)."""
+        if self._done is None:
+            if self.proc.poll() is None:
+                self.proc.kill()
+                self.proc.wait()
+                self._done = self._finish(stopped="cancelled")
+            else:
+                self._done = self._finish()
         return self._done
 
     def poll(self):
@@ -353,6 +413,7 @@ class TestRenderJob:
         return self._done
 
     def _finish(self, stopped=None):
+        _ACTIVE.discard(self)
         self.proc.poll()
         rc = self.proc.returncode
         wall = round(self.elapsed(), 3)
@@ -408,14 +469,17 @@ class TestRenderJob:
             out["status"] = "failed"
             out["message"] = "The test render failed: %s" % (
                 res.get("error") or "no result")
+        from . import protect
+        mark = getattr(self, "mark0", None)
+        if mark is None:
+            mark = list(protect.CLEANUP_LEFT)
         if self.keep:
             out["folder"] = self.work
-        else:
-            from . import protect
-            mark = list(protect.CLEANUP_LEFT)
-            if not protect.rmtree_force(self.work):
-                out["cleanup_left"] = [x for x in protect.CLEANUP_LEFT
-                                       if x not in mark] or [self.work]
+        elif not protect.rmtree_force(self.work):
+            out["cleanup_left"] = protect.left_since(mark) or [self.work]
+        left = protect.left_since(mark)
+        if left and not out.get("cleanup_left"):
+            out["cleanup_left"] = left       # e.g. the containment probe's folder
         return out
 
     def _missing_addons(self, res):

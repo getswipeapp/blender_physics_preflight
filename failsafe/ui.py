@@ -245,6 +245,19 @@ class FAILSAFE_PT_panel(Panel):
                     icon = "QUESTION"      # warnings/unknowns -> not a clean tick
                 layout.box().label(text=banner, icon=icon)
 
+        note = getattr(wm, "failsafe_cleanup_note", "")
+        if note:
+            # Never hidden (AUDIT-01 round 10).
+            col = layout.box().column(align=True)
+            words, line, first = note.split(), "", True
+            for w_ in words:
+                if len(line) + len(w_) > 48:
+                    col.label(text=line, icon="ERROR" if first else "BLANK1")
+                    line, first = "", False
+                line = (line + " " + w_).strip()
+            if line:
+                col.label(text=line, icon="ERROR" if first else "BLANK1")
+
         if not wm.failsafe_has_run:
             box = layout.box()
             box.label(text="Press Scan Scene to check this scene.", icon="INFO")

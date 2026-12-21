@@ -185,9 +185,16 @@ def _cleanup_rows(protect, ps, tmp, add):
             if "x" in mode and str(f).endswith(protect.OWNER_FILE):
                 raise OSError(errno.ENOSPC, "No space left on device (simulated)")
             return open(f, mode, *a, **k)
+        # Round 10 (POSIX): the record is written through the held folder.
+        real_wr = getattr(protect, "_write_record_fd", None)
+
+        def full_write(*a, **k):
+            raise OSError(errno.ENOSPC, "No space left on device (simulated)")
         before_names = set(os.listdir(base))
         state, restore = C._scan_env(protect, ps)
         protect.open = full_open
+        if real_wr is not None and os.name != "nt":
+            protect._write_record_fd = full_write
         try:
             d = os.path.join(tmp, "scan_f")
             os.makedirs(d)
@@ -205,6 +212,8 @@ def _cleanup_rows(protect, ps, tmp, add):
                 del protect.open
             else:
                 protect.open = real_open
+            if real_wr is not None:
+                protect._write_record_fd = real_wr
             restore()
         new = sorted(n for n in set(os.listdir(base)) - before_names
                      if n.startswith(protect.WORK_PREFIX))
@@ -371,7 +380,8 @@ def _env(protect, ps):
             sha = hashlib.sha256(fh.read()).hexdigest()
         e = by_name.get(os.path.basename(f), {})
         return {"ok": True, "libraries": list(e.get("libraries", [])),
-                "caches": list(e.get("caches", [])), "inputs": [],
+                "caches": list(e.get("caches", [])),
+                "inputs": list(e.get("inputs", [])),
                 "path_props": [], "sha256": sha}
     ps._run_inspect = inspect
     return by_name, restore
