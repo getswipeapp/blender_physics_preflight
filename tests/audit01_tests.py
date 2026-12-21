@@ -256,6 +256,17 @@ def audit01_unit_tests():
             audit01_closure.EXPECTED_ROWS)
         for label, ok, got, want in crow:
             add(label, ok, got, want)
+        # Outside closure review of a238138 (round 8): cleanup bound to the
+        # folder's identity, no mount crossing, record-creation failure, final
+        # comparison of cache folders, cache destinations, resolved missing
+        # ancestors, names as opened, unmappable locations, source file systems.
+        import audit01_round8
+        r8 = audit01_round8.round8_rows(protect, _ps, tmp)
+        add("round8: all %d round-8 rows ran" % audit01_round8.EXPECTED_ROWS,
+            len(r8) == audit01_round8.EXPECTED_ROWS, len(r8),
+            audit01_round8.EXPECTED_ROWS)
+        for label, ok, got, want in r8:
+            add(label, ok, got, want)
         add("a same-size rewrite with the mtime restored (metadata unchanged) is "
             "caught, in a closure .blend and in a cache file",
             clean is None and meta_blind and bool(seen_blend) and bool(seen_cache)
@@ -1379,6 +1390,49 @@ def audit01_snapshot_tests():
             res.get("status") == "not run" and "protected" in res.get("message", ""),
             res.get("message"), "not run")
         add("no throwaway folder is left behind", leftovers() == [], leftovers(), [])
+        # AUDIT-01 round 8 (outside review, critical): the ordinary in-session
+        # scan must not evaluate a graph that deletes unbaked disk-cache frames.
+        # A fresh child Blender builds each case, runs the real Failsafe code,
+        # and lists every cache frame before the first evaluation and after.
+        ins = build("insession", os.path.join(tmp, "insession"))
+        cases = ("pending_evaluate", "pending_scan", "inactive_unbaked",
+                 "inactive_baked")
+        setup_ok = ins.get("ok") and all(
+            isinstance(ins.get(c), dict) and ins[c].get("frames_before", 0) >= 10
+            for c in cases) and all(ins.get(c, {}).get("open_scene") == "Empty"
+                                    for c in cases[2:])
+        add("in-session setup: each case has 10+ cache frames on disk (inactive "
+            "cases: the empty scene is the open one)", setup_ok,
+            {c: {k: (ins.get(c) or {}).get(k) for k in ("frames_before", "open_scene",
+                                                        "setup_error")}
+             for c in cases} if ins.get("ok") else ins.get("error"), "ok")
+
+        def kept(c):
+            r = ins.get(c) or {}
+            dd = r.get("diff") or {}
+            return bool(r) and not dd.get("removed") and not dd.get("modified") and \
+                r.get("frames_after") == r.get("frames_before")
+        add("in-session: an edit still pending when Failsafe evaluates another scene "
+            "deletes no cache frame", kept("pending_evaluate"),
+            (ins.get("pending_evaluate") or {}).get("diff"), "nothing removed")
+        add("in-session: an ordinary scan with an edit still pending deletes no cache "
+            "frame", kept("pending_scan"),
+            (ins.get("pending_scan") or {}).get("diff"), "nothing removed")
+        iu = ins.get("inactive_unbaked") or {}
+        add("in-session: an ordinary scan of a simulation in a scene that isn't open "
+            "deletes no cache frame, and the check that would need it says why it "
+            "couldn't verify",
+            kept("inactive_unbaked") and any(
+                "UNKNOWN" in st and "unbaked" in m for st, m in iu.get("check3", [])),
+            {"diff": iu.get("diff"), "check3": iu.get("check3")},
+            "nothing removed; check 3 UNKNOWN naming unbaked caches")
+        ib = ins.get("inactive_baked") or {}
+        add("in-session control: with the cache baked the same scan still evaluates "
+            "that scene (check 3 finds the overlap) and changes nothing",
+            kept("inactive_baked") and any("WARNING" in st or "FAIL" in st
+                                           for st, _m in ib.get("check3", [])),
+            {"diff": ib.get("diff"), "check3": ib.get("check3")},
+            "nothing removed; check 3 reports the overlap")
     finally:
         try:
             bpy.ops.wm.read_homefile(use_empty=True)

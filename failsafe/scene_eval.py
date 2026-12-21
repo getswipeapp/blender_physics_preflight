@@ -105,6 +105,44 @@ def unbaked_disk_caches():
     return out
 
 
+R_EVAL_BLOCKED = ("evaluating this scene in your Blender session could delete unbaked "
+                  "cache frames (%s), so Failsafe didn't; bake the caches, or check a "
+                  "protected copy with the batch scan")
+
+
+def eval_block(scene=None, active=False):
+    """Why evaluating ``scene``'s dependency graph in the user's session is not
+    proved safe, or None (AUDIT-01 round 8). Building a NEW graph (a scene that
+    isn't open, another view layer) evaluates every simulation at the current
+    frame, and Blender then deletes unbaked disk-cache frames past it; refreshing
+    the open scene's graph does the same when an edit is still pending. So:
+
+    * inside a protected scan the session IS the throwaway copy: always safe;
+    * the open scene's own graph (``active``) in the interactive app: Blender
+      brings it up to date after every event, before Failsafe runs, so asking for
+      it changes nothing; in a background session nothing does that, and an edit
+      may be pending;
+    * otherwise safe only when no cache in the file has unbaked frames on disk
+      (judged from the saved settings; nothing is evaluated to decide)."""
+    try:
+        from . import protect
+        if protect.already_contained():
+            return None
+    except Exception:
+        pass
+    if active and not getattr(bpy.app, "background", True):
+        return None
+    try:
+        risky = unbaked_disk_caches()
+    except Exception as exc:
+        return R_EVAL_BLOCKED % ("its caches couldn't be listed: %s" % _short(exc))
+    if not risky:
+        return None
+    more = len(risky) - 5
+    return R_EVAL_BLOCKED % (", ".join(risky[:5]) + (" and %d more" % more if more > 0
+                                                     else ""))
+
+
 def snapshot_would_touch_project(version=None):
     """The caches a session copy would rewrite on this Blender, or []. Inside a
     protected scan the session IS the throwaway copy, so nothing of the project
@@ -551,6 +589,10 @@ def trusted_driver_values(scenes, open_scene=None, view_layer=None):
         open_scene = getattr(bpy.context, "scene", None)
     if view_layer is None:
         view_layer = getattr(bpy.context, "view_layer", None)
+    if eval_block(open_scene, active=True):
+        # The open scene's results can't be brought up to date without risking
+        # its caches (AUDIT-01 round 8), so none of them is trusted for reuse.
+        return inject, probes, why
     try:
         if view_layer is not None and open_scene is not None:
             bpy.context.evaluated_depsgraph_get()   # results are current

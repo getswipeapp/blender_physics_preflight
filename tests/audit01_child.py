@@ -20,6 +20,12 @@ Modes (each writes a project into <dir> and a JSON summary to <out.json>):
 ``snap``     the session-copy audit (AUDIT-01 R3): builds every cache kind in one
              session, saves, then writes the session copy exactly as Failsafe
              does and records, per cache folder, what the copy changed.
+``insession`` AUDIT-01 round 8: the ordinary in-session scan must not evaluate a
+             dependency graph that deletes unbaked disk-cache frames. Builds the
+             two cases of the outside review (a pending emitter edit; a
+             simulation in a scene that isn't open) plus a baked control, runs the
+             real Failsafe code in this (background) session, and records every
+             cache file before the first evaluation and after.
 """
 import hashlib
 import json
@@ -406,11 +412,166 @@ def m_snap(d):
     shutil.rmtree(tmpd, ignore_errors=True)
 
 
+def _emitter(sc, name="Emitter", loc=(0, 0, 2)):
+    me = bpy.data.meshes.new(name)
+    import bmesh
+    bm = bmesh.new()
+    bmesh.ops.create_icosphere(bm, subdivisions=1, radius=0.5)
+    bm.to_mesh(me)
+    bm.free()
+    em = bpy.data.objects.new(name, me)
+    sc.collection.objects.link(em)
+    em.location = loc
+    em.modifiers.new("P", "PARTICLE_SYSTEM")
+    ps = em.particle_systems[0]
+    ps.settings.count = 50
+    ps.settings.frame_start, ps.settings.frame_end = 1, 10
+    ps.point_cache.frame_start, ps.point_cache.frame_end = 1, 10
+    ps.point_cache.use_disk_cache = True
+    return em
+
+
+def _cube(sc, name, loc, size):
+    me = bpy.data.meshes.new(name)
+    import bmesh
+    bm = bmesh.new()
+    bmesh.ops.create_cube(bm, size=size)
+    bm.to_mesh(me)
+    bm.free()
+    o = bpy.data.objects.new(name, me)
+    sc.collection.objects.link(o)
+    o.location = loc
+    return o
+
+
+def _cache_files(d):
+    out = {}
+    for dp, _dns, fns in os.walk(d):
+        for f in fns:
+            if f.endswith(".bphys"):
+                p = os.path.join(dp, f)
+                with open(p, "rb") as fh:
+                    out[os.path.relpath(p, d).replace(os.sep, "/")] = \
+                        hashlib.sha256(fh.read()).hexdigest()[:16]
+    return out
+
+
+def _play(sc, n=10):
+    with bpy.context.temp_override(scene=sc):
+        for f in range(1, n + 1):
+            sc.frame_set(f)
+        sc.frame_set(1)
+
+
+def _diff(a, b):
+    return {"removed": sorted(set(a) - set(b)), "created": sorted(set(b) - set(a)),
+            "modified": sorted(k for k in set(a) & set(b) if a[k] != b[k])}
+
+
+def m_insession(d):
+    from failsafe import engine, scene_eval as se
+    res = {"background": bool(bpy.app.background)}
+
+    # ---- A: an unbaked emitter with disk frames 1-10, then an edit that is
+    # still pending when Failsafe runs (nothing has refreshed the graph).
+    def build_a(sub):
+        reset()
+        p = os.path.join(d, sub)
+        os.makedirs(p)
+        sc = bpy.context.scene
+        sc.frame_start, sc.frame_end = 1, 10
+        _emitter(sc)
+        blend = os.path.join(p, "demo.blend")
+        bpy.ops.wm.save_as_mainfile(filepath=blend)
+        _play(sc)
+        bpy.ops.wm.save_mainfile()
+        return p, blend
+
+    for case, run in (
+            ("pending_evaluate", lambda: se.evaluate(
+                {"Other": [bpy.data.objects["Emitter"]]})),
+            ("pending_scan", lambda: engine.run_all(bpy.context))):
+        p, blend = build_a(case)
+        bpy.ops.wm.open_mainfile(filepath=blend, load_ui=False, use_scripts=False)
+        before = _cache_files(p)          # before Failsafe's first evaluation
+        bpy.data.objects["Emitter"].location.x += 1.0      # pending, not flushed
+        if case == "pending_evaluate":
+            other = bpy.data.scenes.new("Other")
+            other.collection.objects.link(bpy.data.objects["Emitter"])
+        err = None
+        try:
+            r = run()
+        except BaseException as exc:
+            r, err = None, "%s: %s" % (type(exc).__name__, exc)
+        after = _cache_files(p)
+        res[case] = {"frames_before": len(before), "frames_after": len(after),
+                     "diff": _diff(before, after), "error": err}
+
+    # ---- B: a simulation (emitter + two overlapping rigid bodies) in a scene
+    # that isn't open; the open scene is empty. C: the same, cache baked.
+    def build_b(sub, bake):
+        reset()
+        p = os.path.join(d, sub)
+        os.makedirs(p)
+        sim = bpy.context.scene
+        sim.name = "Sim"
+        sim.frame_start, sim.frame_end = 1, 10
+        em = _emitter(sim)
+        a = _cube(sim, "Cube", (4, 0, 1), 1.0)
+        b = _cube(sim, "Cube.001", (4, 0, 1), 3.0)          # a fully inside b
+        with bpy.context.temp_override(scene=sim):
+            bpy.ops.rigidbody.world_add()
+        for o in (a, b):
+            with bpy.context.temp_override(scene=sim, object=o, active_object=o,
+                                           selected_objects=[o]):
+                bpy.ops.rigidbody.object_add()
+        blend = os.path.join(p, "shot.blend")
+        bpy.ops.wm.save_as_mainfile(filepath=blend)
+        if bake:
+            pc = em.particle_systems[0].point_cache
+            with bpy.context.temp_override(scene=sim, point_cache=pc, object=em,
+                                           active_object=em):
+                bpy.ops.ptcache.bake(bake=True)
+        else:
+            _play(sim)
+        empty = bpy.data.scenes.new("Empty")
+        for w in bpy.context.window_manager.windows:
+            w.scene = empty
+        # Saved with the empty scene as the file's open scene (background has no
+        # window; the saved current scene is the context's).
+        with bpy.context.temp_override(scene=empty):
+            bpy.ops.wm.save_mainfile()
+        return p, blend
+
+    for case, bake in (("inactive_unbaked", False), ("inactive_baked", True)):
+        try:
+            p, blend = build_b(case, bake)
+        except Exception as exc:
+            res[case] = {"setup_error": "%s: %s" % (type(exc).__name__, exc)}
+            continue
+        bpy.ops.wm.open_mainfile(filepath=blend, load_ui=False, use_scripts=False)
+        open_scene = bpy.context.scene.name
+        before = _cache_files(p)
+        err = None
+        try:
+            rs = engine.run_all(bpy.context)
+        except BaseException as exc:
+            rs, err = [], "%s: %s" % (type(exc).__name__, exc)
+        after = _cache_files(p)
+        c3 = [(r.status, r.message) for r in rs if r.check_id == 3 and
+              (getattr(r, "scene", None) == "Sim" or "Sim" in (r.message or ""))]
+        res[case] = {"open_scene": open_scene, "frames_before": len(before),
+                     "frames_after": len(after), "diff": _diff(before, after),
+                     "check3": [(str(st), m[:160]) for st, m in c3], "error": err,
+                     "baked": bool(bake)}
+    RES.update(res)
+
+
 def main():
     mode, d, out = ARGS[0], ARGS[1], ARGS[2]
     try:
         {"sim": m_sim, "nested": m_nested, "abscache": m_abscache,
-         "equiv": m_equiv, "snap": m_snap}[mode](d)
+         "equiv": m_equiv, "snap": m_snap, "insession": m_insession}[mode](d)
         RES["ok"] = True
     except Exception as exc:
         import traceback

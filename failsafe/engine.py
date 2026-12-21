@@ -192,18 +192,22 @@ class ScanContext:
     """
 
     __slots__ = ("scene", "view_layer", "_context", "_dg", "_layer_dgs",
-                 "_failsafe_caches", "hash_verify", "role")
+                 "_failsafe_caches", "hash_verify", "role", "_active", "_block")
 
     def __init__(self, context, hash_verify=None, scene=None, view_layer=None):
+        from . import scene_eval
         self._context = context
+        self._active = scene is None
         if scene is None:
             self.scene = context.scene
             self.view_layer = getattr(context, "view_layer", None)
-            self._dg = context.evaluated_depsgraph_get()
         else:
             self.scene = scene
             self.view_layer = view_layer
-            self._dg = None          # built on first use (see evaluated_depsgraph_get)
+        # Nothing is evaluated here: the graph is asked for on first use, and only
+        # when that can't touch the project's caches (AUDIT-01 round 8).
+        self._dg = None
+        self._block = scene_eval.eval_block(self.scene, active=self._active)
         self._layer_dgs = {}
         self._failsafe_caches = None
         # Render role (ROLE_RENDER / ROLE_SET / None); run_all sets it. A context
@@ -216,7 +220,12 @@ class ScanContext:
 
     def evaluated_depsgraph_get(self):
         if self._dg is None:
-            self._dg = _layer_depsgraph(self._context, self.scene, self.view_layer)
+            if self._block:
+                raise EvalBlocked(self._block)
+            if self._active:
+                self._dg = self._context.evaluated_depsgraph_get()
+            else:
+                self._dg = _layer_depsgraph(self._context, self.scene, self.view_layer)
         return self._dg
 
     def depsgraph_for(self, obj):
@@ -239,10 +248,31 @@ class ScanContext:
                 return self.evaluated_depsgraph_get()
             dg = self._layer_dgs.get(vl.name)
             if dg is None:
+                # Another view layer's graph is a NEW graph: judged as one.
+                from . import scene_eval
+                why = scene_eval.eval_block(self.scene, active=False)
+                if why:
+                    raise EvalBlocked(why)
                 dg = _layer_depsgraph(self._context, self.scene, vl)
                 self._layer_dgs[vl.name] = dg
             return dg
         return self.evaluated_depsgraph_get()
+
+
+class EvalBlocked(BaseException):
+    """Raised instead of evaluating a dependency graph that could change the
+    project's caches. A BaseException on purpose: a check's own ``except
+    Exception`` fallback must not turn it into a verdict; ``run_scene_checks``
+    reports the check as UNKNOWN with the reason."""
+
+    def __init__(self, reason):
+        BaseException.__init__(self, reason)
+        self.reason = reason
+
+
+EVAL_BLOCKED_HINT = ("Nothing was evaluated, so nothing in the project changed. "
+                     "Bake the simulation caches, or run the batch scan, which checks "
+                     "a protected copy.")
 
 
 def _layer_depsgraph(context, scene, view_layer):
@@ -510,6 +540,9 @@ def run_scene_checks(ctx, is_open=True, evaluated=None):
             if swap:
                 ctx.scene = eval_scene
             out = meta.func(ctx, mk)
+        except EvalBlocked as exc:
+            out = [mk(Status.UNKNOWN, "Couldn't verify: %s." % exc.reason,
+                      hint=EVAL_BLOCKED_HINT)]
         except Exception:
             tb = traceback.format_exc()[-400:]
             out = [mk(Status.UNKNOWN, CHECK_INTERNAL_ERROR_MSG, hint=tb)]

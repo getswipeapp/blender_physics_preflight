@@ -325,7 +325,16 @@ def run_batch(folder, opts):
     import os
     import bpy
     from . import cache_inspect as ci
+    from . import protect
 
+    # AUDIT-01: opening each original in this Blender can delete its unbaked cache
+    # frames. Only allowed where this Blender is itself the protected throwaway
+    # copy; a direct call from anywhere else is refused, like --in-process
+    # (outside review of a238138, scope note).
+    if not protect.already_contained():
+        return not_scanned(opts, folder, "this helper opens each project in this "
+                           "Blender without protection; run the batch without "
+                           "--in-process")
     if not os.path.isdir(folder):
         return EXIT_USAGE, "Failsafe: not a folder: %s\n" % folder
     files = _list_blend_files(folder)
