@@ -255,7 +255,9 @@ def scan_file_protected(blend_file, opts, timeout=DEFAULT_TIMEOUT, scan=None):
             "summary": data.get("summary"),
             "findings": findings,
             "cache_disk_usage": data.get("cache_disk_usage"),
-            "protected": True}
+            "protected": True,
+            **({"cleanup_left": o.extra["cleanup_left"]}
+               if (o.extra or {}).get("cleanup_left") else {})}
 
 
 _EXIT_WORD = {cli.EXIT_CLEAN: "clean", cli.EXIT_BLOCKING: "BLOCKING",

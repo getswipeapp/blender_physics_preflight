@@ -44,6 +44,7 @@ opens anything (see ``Refused``). This module is standard-library only and is al
 run as a script (the Linux launcher and the probe), so it never imports the rest
 of the package.
 """
+import errno
 import hashlib
 import json
 import os
@@ -101,6 +102,7 @@ R_PATHPROPS = ("this Blender has file-path settings Failsafe hasn't classified (
 R_DRIVES = "the project spans more than one drive"
 R_OVERLAP = "the project overlaps Failsafe's own throwaway folder (%s)"
 R_EXPORT = "the output file can't be written there safely (%s)"
+R_WORKDIR = "Failsafe's throwaway folder couldn't be set up (%s)"
 
 
 class Refused(Exception):
@@ -189,16 +191,31 @@ def work_base():
 OWNER_MAGIC = "failsafe-protect-owner 2"
 
 
+# Throwaway folders made by this process: path -> (dev, ino) at creation. Cleanup
+# removes a folder only while it is still that folder (AUDIT-01 round 8).
+_CREATED = {}
+
+
 def new_workdir(tag):
     """A new throwaway folder, with an ownership record naming this process and
     the folder's own identity, so a later sweep removes ONLY folders this code
-    made (never one that merely has a similar name)."""
+    made (never one that merely has a similar name). Cleanup responsibility starts
+    the moment the folder exists: if the record can't be written, the new folder
+    is removed again and this is a refusal (never an escaping error)."""
     d = os.path.realpath(tempfile.mkdtemp(prefix=WORK_PREFIX + tag + "_",
                                           dir=work_base()))
-    dev, ino = _ident(os.lstat(d))
-    with open(os.path.join(d, OWNER_FILE), "x", encoding="ascii") as fh:
-        fh.write("%s %d %d %d %d\n" % (OWNER_MAGIC, os.getpid(), int(time.time()),
-                                       dev, ino))
+    try:
+        dev, ino = _ident(os.lstat(d))
+        _CREATED[d] = (dev, ino)
+        with open(os.path.join(d, OWNER_FILE), "x", encoding="ascii") as fh:
+            fh.write("%s %d %d %d %d\n" % (OWNER_MAGIC, os.getpid(), int(time.time()),
+                                           dev, ino))
+            fh.flush()
+    except OSError as exc:
+        left = not rmtree_force(d)
+        _CREATED.pop(d, None)
+        raise Refused(R_WORKDIR % (_short(exc) + ("; the unfinished folder %s could "
+                                                   "not be removed" % d if left else "")))
     return d
 
 
@@ -240,12 +257,289 @@ def _owned_record(p):
         return None
 
 
-def rmtree_force(path):
-    """Remove a throwaway folder completely: read-only files and folders (which a
-    plain rmtree leaves on Windows) are made writable first. Never follows links:
-    a link inside (or ``path`` itself, if it is one) is removed, not its target,
-    and no permission is ever changed through a link. Returns True when it is
-    gone."""
+def _owned_ident(p):
+    """(pid, time, (dev, ino)) for a throwaway folder whose ownership is proved
+    (see ``_owned_record``), or None."""
+    rec = _owned_record(p)
+    if rec is None:
+        return None
+    try:
+        return rec[0], rec[1], _ident(os.lstat(p))
+    except OSError:
+        return None
+
+
+CLEANUP_LEFT = []       # what the last cleanups had to leave, and why
+
+
+def _note_left(path, why):
+    CLEANUP_LEFT.append("%s (%s)" % (path, why))
+    del CLEANUP_LEFT[:-20]
+
+
+def _fd_mnt_id(fd):
+    """Linux: the mount id the open folder ``fd`` was reached through (a bind
+    mount on the SAME device still has its own id), or None."""
+    try:
+        with open("/proc/self/fdinfo/%d" % fd, "rb") as fh:
+            for line in fh:
+                if line.startswith(b"mnt_id:"):
+                    return line.split()[1]
+    except (OSError, IndexError):
+        return None
+    return None
+
+
+_DIR_FLAGS = (os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) |
+              getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+
+
+def _chmod_dir_nofollow(dfd, name, want, mode):
+    """Give folder ``name`` (in open folder ``dfd``) ``mode`` without ever
+    following a link, and only if it is still the folder ``want`` (dev, ino)."""
+    if IS_LINUX and hasattr(os, "O_PATH"):
+        pf = os.open(name, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dfd)
+        try:
+            st = os.fstat(pf)
+            if not stat.S_ISDIR(st.st_mode) or _ident(st) != want:
+                raise OSError(errno.ESTALE, "folder changed", name)
+            os.chmod("/proc/self/fd/%d" % pf, mode)     # the held folder itself
+        finally:
+            os.close(pf)
+    elif os.chmod in os.supports_follow_symlinks and os.chmod in os.supports_dir_fd:
+        os.chmod(name, mode, dir_fd=dfd, follow_symlinks=False)
+        st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+        if not stat.S_ISDIR(st.st_mode) or _ident(st) != want:
+            raise OSError(errno.ESTALE, "folder changed", name)
+    else:
+        raise OSError(errno.ENOTSUP, "no safe way to open the folder", name)
+
+
+def _open_child_dir(dfd, name, want):
+    try:
+        cfd = os.open(name, _DIR_FLAGS, dir_fd=dfd)
+    except PermissionError:
+        _chmod_dir_nofollow(dfd, name, want, 0o700)
+        cfd = os.open(name, _DIR_FLAGS, dir_fd=dfd)
+    if _ident(os.fstat(cfd)) != want:
+        os.close(cfd)
+        raise OSError(errno.ESTALE, "folder changed", name)
+    return cfd
+
+
+def _rm_contents_fd(dfd, where, root_dev, root_mnt):
+    """Remove everything inside the open folder ``dfd`` through descriptors only:
+    nothing is ever followed, nothing on another mount (or a bind mount on the
+    same device) is entered, and a folder that is replaced while this runs is
+    left alone. Returns True when ``dfd`` is now empty."""
+    clean = True
+    try:
+        names = os.listdir(dfd)
+    except OSError as exc:
+        _note_left(where, "can't be listed: %s" % _short(exc))
+        return False
+    for n in names:
+        p = os.path.join(where, n)
+        try:
+            st = os.stat(n, dir_fd=dfd, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            _note_left(p, _short(exc))
+            clean = False
+            continue
+        if stat.S_ISDIR(st.st_mode):
+            if st.st_dev != root_dev:
+                _note_left(p, "another file system is mounted there; not entered")
+                clean = False
+                continue
+            try:
+                cfd = _open_child_dir(dfd, n, _ident(st))
+            except OSError as exc:
+                _note_left(p, _short(exc))
+                clean = False
+                continue
+            try:
+                if IS_LINUX:
+                    m = _fd_mnt_id(cfd)
+                    if m is None or m != root_mnt:
+                        _note_left(p, "a mount is there; not entered")
+                        clean = False
+                        continue
+                if stat.S_IMODE(st.st_mode) & 0o700 != 0o700:
+                    os.fchmod(cfd, stat.S_IMODE(st.st_mode) | 0o700)
+                ok = _rm_contents_fd(cfd, p, root_dev, root_mnt)
+            except OSError as exc:
+                _note_left(p, _short(exc))
+                ok = False
+            finally:
+                os.close(cfd)
+            if not ok:
+                clean = False
+                continue
+            try:
+                os.rmdir(n, dir_fd=dfd)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                _note_left(p, _short(exc))
+                clean = False
+        else:
+            # A file, a link (removed itself, never its target) or anything else.
+            try:
+                os.unlink(n, dir_fd=dfd)
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                _note_left(p, _short(exc))
+                clean = False
+    return clean
+
+
+def _rmtree_posix(path, want):
+    parent, name = os.path.split(path)
+    try:
+        pfd = os.open(parent or ".", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) |
+                      getattr(os, "O_CLOEXEC", 0))
+    except OSError as exc:
+        _note_left(path, "its folder can't be opened: %s" % _short(exc))
+        return False
+    try:
+        try:
+            rfd = _open_child_dir(pfd, name, want)
+        except FileNotFoundError:
+            return True
+        except OSError as exc:
+            _note_left(path, "not removed: it is no longer the folder Failsafe made "
+                       "(%s)" % _short(exc))
+            return False
+        try:
+            root_mnt = _fd_mnt_id(rfd) if IS_LINUX else None
+            if IS_LINUX and root_mnt is None:
+                _note_left(path, "its mount can't be established; not removed")
+                return False
+            st = os.fstat(rfd)
+            if stat.S_IMODE(st.st_mode) & 0o700 != 0o700:
+                os.fchmod(rfd, stat.S_IMODE(st.st_mode) | 0o700)
+            clean = _rm_contents_fd(rfd, path, st.st_dev, root_mnt)
+        finally:
+            os.close(rfd)
+        if not clean:
+            return False
+        try:
+            # By name, but rmdir only ever removes an EMPTY folder: if the name
+            # now holds something else, it stays.
+            os.rmdir(name, dir_fd=pfd)
+        except FileNotFoundError:
+            return True
+        except OSError as exc:
+            _note_left(path, _short(exc))
+            return False
+        return True
+    finally:
+        os.close(pfd)
+
+
+def _win_hold_dir(path):
+    """Open folder ``path`` (never through a link at its name) so it can't be
+    renamed or replaced while held. Returns (handle, k32) or raises OSError."""
+    import ctypes
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateFileW.restype = wintypes.HANDLE
+    k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                                ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD,
+                                wintypes.HANDLE]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    # FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES; share read and
+    # write (not delete); OPEN_EXISTING; BACKUP_SEMANTICS | OPEN_REPARSE_POINT.
+    h = k32.CreateFileW(path, 0x1 | 0x20 | 0x80, 0x1 | 0x2, None, 3,
+                        0x02000000 | 0x00200000, None)
+    if h in (None, wintypes.HANDLE(-1).value):
+        raise OSError(ctypes.get_last_error(), "can't open %s" % path)
+    return h, k32
+
+
+def _rmtree_win(path, want):
+    try:
+        h, k32 = _win_hold_dir(path)
+    except FileNotFoundError:
+        return True
+    except OSError as exc:
+        if not os.path.lexists(path):
+            return True
+        _note_left(path, "can't be held: %s" % _short(exc))
+        return False
+    try:
+        try:
+            root = os.lstat(path)
+        except OSError as exc:
+            _note_left(path, _short(exc))
+            return False
+        if _ident(root) != want or link_kind(path) is not None:
+            _note_left(path, "not removed: it is no longer the folder Failsafe made")
+            return False
+        clean = True
+        # Held: the folder can't be renamed away underneath this walk. Links and
+        # junctions (mounted volumes are junctions too) are removed, never entered.
+        for root_, dirs, files in os.walk(path, topdown=False):
+            for n in files + dirs:
+                p = os.path.join(root_, n)
+                try:
+                    st = os.lstat(p)
+                    linked = link_kind(p) is not None
+                    if linked:
+                        if stat.S_ISDIR(st.st_mode) or \
+                                getattr(st, "st_file_attributes", 0) & 0x10:
+                            os.rmdir(p)
+                        else:
+                            os.unlink(p)
+                        continue
+                    if st.st_dev != root.st_dev:
+                        _note_left(p, "on another volume; not removed")
+                        clean = False
+                        continue
+                    if getattr(st, "st_file_attributes", 0) & 0x1:
+                        os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
+                    if stat.S_ISDIR(st.st_mode):
+                        os.rmdir(p)
+                    else:
+                        os.unlink(p)
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    _note_left(p, _short(exc))
+                    clean = False
+        if getattr(root, "st_file_attributes", 0) & 0x1:
+            try:
+                os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+            except OSError:
+                pass
+    finally:
+        k32.CloseHandle(h)
+    if not clean:
+        return False
+    for _ in range(3):
+        try:
+            os.rmdir(path)          # only ever removes an EMPTY folder
+            return True
+        except FileNotFoundError:
+            return True
+        except OSError:
+            time.sleep(0.2)
+    _note_left(path, "the empty folder couldn't be removed")
+    return not os.path.lexists(path)
+
+
+def rmtree_force(path, ident=None):
+    """Remove a throwaway folder completely, read-only entries included, but ONLY
+    while it is still the folder Failsafe made: ``ident`` is its (dev, ino) from
+    creation (``new_workdir`` remembers it) or from a proved ownership record. The
+    removal works through held folders, never follows a link (a link inside, or
+    ``path`` itself, is removed, not its target), never changes a permission
+    through a link, and never enters another mount (including a bind mount on the
+    same device) or a junction. Anything uncertain is left in place and noted in
+    ``CLEANUP_LEFT``. Returns True when the folder is gone."""
     if not os.path.lexists(path):
         return True
     if _is_link(path):
@@ -255,60 +549,22 @@ def rmtree_force(path):
                 os.rmdir(path)
             else:
                 os.unlink(path)
-        except OSError:
-            pass
+        except OSError as exc:
+            _note_left(path, _short(exc))
         return not os.path.lexists(path)
-    for _ in range(3):
-        # A read-only FOLDER (POSIX) blocks deleting what's in it: open every
-        # folder for its owner first (links aren't followed by os.walk).
-        for root, _dirs, _files in os.walk(path):
-            try:
-                st = os.lstat(root)
-                if stat.S_ISDIR(st.st_mode) and not _is_link(root) and \
-                        (st.st_mode & 0o700) != 0o700:
-                    os.chmod(root, stat.S_IMODE(st.st_mode) | 0o700)
-            except OSError:
-                pass
-        for root, dirs, files in os.walk(path, topdown=False):
-            for n in files + dirs:
-                p = os.path.join(root, n)
-                try:
-                    st = os.lstat(p)
-                    linked = _is_link(p)
-                    # os.chmod follows links: never call it on one (it would
-                    # change the target, which may be outside this folder).
-                    if IS_WIN and not linked and \
-                            getattr(st, "st_file_attributes", 0) & 0x1:
-                        os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
-                    if stat.S_ISDIR(st.st_mode) and not _is_link(p):
-                        if IS_WIN:
-                            os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
-                        os.rmdir(p)
-                    elif _is_link(p) and IS_WIN and stat.S_ISDIR(st.st_mode):
-                        os.rmdir(p)              # a junction/dir symlink itself
-                    else:
-                        try:
-                            os.unlink(p)
-                        except PermissionError:
-                            if linked:
-                                raise
-                            os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
-                            os.unlink(p)
-                except FileNotFoundError:
-                    pass
-                except OSError:
-                    pass
+    want = ident or _CREATED.get(path)
+    if want is None:
         try:
-            if IS_WIN:
-                os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
-            os.rmdir(path)
+            want = _ident(os.lstat(path))   # a sub-folder of one of ours
         except FileNotFoundError:
             return True
-        except OSError:
-            time.sleep(0.2)
-        if not os.path.lexists(path):
-            return True
-    return not os.path.lexists(path)
+        except OSError as exc:
+            _note_left(path, _short(exc))
+            return False
+    gone = _rmtree_win(path, want) if IS_WIN else _rmtree_posix(path, want)
+    if gone:
+        _CREATED.pop(path, None)
+    return gone
 
 
 def sweep_stale(min_age=60):
@@ -330,13 +586,15 @@ def sweep_stale(min_age=60):
         # Ownership must be established, or the folder is left alone: a name
         # alone proves nothing (AUDIT-01 closure review: an unrelated project in a
         # folder named like this was deleted when only its age was checked).
-        rec = _owned_record(p)
+        rec = _owned_ident(p)
         if rec is None:
             continue
-        pid, t = rec
+        pid, t, ident = rec
         if now - t < min_age or _pid_alive(pid):
             continue
-        if rmtree_force(p):
+        # Removed only while it is still the folder whose record was read, and
+        # never across a mount or link inside it (AUDIT-01 round 8).
+        if rmtree_force(p, ident=ident):
             removed.append(n)
     if IS_WIN:
         removed += _win_sweep_profiles()

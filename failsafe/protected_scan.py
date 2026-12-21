@@ -513,99 +513,112 @@ def scan(path, args, blender=None, version=None, timeout=300, facts=None,
     # From here on the throwaway project exists: EVERY way out of this function
     # (return, refusal, unexpected exception) goes through the ``finally`` below,
     # which removes it exactly once.
+    out = None
     try:
-        # Throwaway folders of a dead Failsafe are swept only now, after the
-        # version and the containment were accepted, and only those whose
-        # ownership is proved (protect.sweep_stale).
-        try:
-            protect.sweep_stale()
-        except Exception:
-            pass                # a leftover folder is kept, never a reason to fail
-        # Outputs written outside the containment (the manifest) may not land in
-        # or on the project: checked before anything runs, and again when
-        # written. The protected identities are taken HERE, once, right after
-        # inspection and mirroring, and kept: renaming a cache later can't make
-        # it unprotected. A folder that can't be read is a refusal, not a crash.
-        try:
-            # Every cache folder the project names is protected, including
-            # one that doesn't exist yet (AUDIT-01 closure review): the manifest
-            # may not take its name.
-            guard = protect.ExportGuard(
-                list(proj.files) + list(proj.inputs),
-                list(proj.caches) + [d for d in getattr(proj, "cache_dests", [])
-                                     if d not in proj.caches] + [proj.work])
-            for dst in (outputs or {}).values():
-                protect.check_export(dst, guard=guard)
-        except protect.Refused as exc:
-            return Outcome("refused", reason=exc.reason)
-        except OSError as exc:
-            return Outcome("refused", reason=protect.R_EXPORT % (
-                "a project folder couldn't be checked (%s)" % protect._short(exc)))
-        code = _copy_code(proj.work)
-        outdir = os.path.join(proj.work, "out")
-        tmp = os.path.join(proj.work, "tmp")
-        os.makedirs(outdir)
-        os.makedirs(tmp)
-        payload = {"code": code, "mirror_root": proj.mirror, "mirror_base": proj.base,
-                   "original_root": proj.root,
-                   "mirror_top": proj.mirror_top, "original_top": proj.top,
-                   "mirrored": proj.mirrored_rel(),
-                   "facts": facts if facts is not None else location.collect_facts(),
-                   "args": [a.replace("@OUT@", outdir) for a in args]}
-        pfile = os.path.join(proj.work, "payload.json")
-        with open(pfile, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh)
-        argv = [blender, "-b", "-Y", proj.mirror_top, "--factory-startup",
-                "--python-expr", _WORKER, "--", pfile]
-        try:
-            r = protect.run(argv, [proj.work], timeout,
-                            env=dict(os.environ, TMPDIR=tmp, TEMP=tmp, TMP=tmp),
-                            oracle=location.answer)
-        except protect.Refused as exc:
-            return Outcome("refused", reason=exc.reason)
-        stdout = r.out.decode("utf-8", "replace")
-        stderr = r.err.decode("utf-8", "replace")
-        extra = {"seconds": round(time.time() - t0, 2), "bytes": proj.bytes,
-                 "files": len(proj.files), "caches": len(proj.caches)}
-        ch = proj.changed()
-        if ch:
-            return Outcome("refused", reason=protect.R_CHANGED % ch, extra=extra)
-        if r.timed_out:
-            return Outcome("error", reason="timed out after %ss (the protected scan was "
-                           "stopped)" % timeout, extra=extra)
-        if r.rc != 0:
-            tail = (stderr or stdout).strip().splitlines()
-            return Outcome("error", reason="the protected scan exited abnormally "
-                           "(rc=%s): %s" % (r.rc, tail[-1] if tail else ""), extra=extra)
-        d = _extract(stdout)
-        if d is None:
-            tail = (stderr or stdout).strip().splitlines()
-            return Outcome("error", reason="the protected scan produced no result (%s)"
-                           % (tail[-1] if tail else "rc=%s" % r.rc), extra=extra)
-        files = []
-        for name, dst in (outputs or {}).items():
-            src = os.path.join(outdir, name)
-            if os.path.isfile(src):
-                try:
-                    where = protect.export_file(src, dst, guard=guard)
-                    files.append(where)
-                    if where != os.path.abspath(dst):
-                        # Written, complete, in the folder that was checked; but the
-                        # requested path no longer leads there. Say where it is.
-                        extra.setdefault("output_moved", {})[dst] = where
-                except (protect.Refused, OSError) as exc:
-                    reason = exc.reason if isinstance(exc, protect.Refused) else \
-                        "the output couldn't be written (%s)" % protect._short(exc)
-                    # The whole outcome: also say if the project changed.
-                    ch = proj.changed()
-                    if ch:
-                        reason += "; and " + protect.R_CHANGED % ch
-                    return Outcome("error", reason=reason, extra=extra)
-        # Belt and braces: the project (closure files and every cache folder,
-        # listing included) must still be exactly as inspected after the export.
-        ch = proj.changed() if files else None
-        if ch:
-            return Outcome("refused", reason=protect.R_CHANGED % ch, extra=extra)
-        return Outcome("scanned", exit=d["exit"], out=d["out"], files=files, extra=extra)
+        out = _scan_project(proj, blender, args, timeout, facts, outputs, t0)
+        return out
     finally:
-        proj.cleanup()
+        mark = list(protect.CLEANUP_LEFT)
+        if not proj.cleanup() and out is not None:
+            # Whatever the cleanup had to leave (a mount or a folder that is no
+            # longer the one Failsafe made is never removed) is said, not hidden.
+            left = [x for x in protect.CLEANUP_LEFT if x not in mark] or \
+                [proj.work]
+            out.extra["cleanup_left"] = left
+
+
+def _scan_project(proj, blender, args, timeout, facts, outputs, t0):
+    from . import location
+    # Throwaway folders of a dead Failsafe are swept only now, after the
+    # version and the containment were accepted, and only those whose
+    # ownership is proved (protect.sweep_stale).
+    try:
+        protect.sweep_stale()
+    except Exception:
+        pass                # a leftover folder is kept, never a reason to fail
+    # Outputs written outside the containment (the manifest) may not land in
+    # or on the project: checked before anything runs, and again when
+    # written. The protected identities are taken HERE, once, right after
+    # inspection and mirroring, and kept: renaming a cache later can't make
+    # it unprotected. A folder that can't be read is a refusal, not a crash.
+    try:
+        # Every cache folder the project names is protected, including
+        # one that doesn't exist yet (AUDIT-01 closure review): the manifest
+        # may not take its name.
+        guard = protect.ExportGuard(
+            list(proj.files) + list(proj.inputs),
+            list(proj.caches) + [d for d in getattr(proj, "cache_dests", [])
+                                 if d not in proj.caches] + [proj.work])
+        for dst in (outputs or {}).values():
+            protect.check_export(dst, guard=guard)
+    except protect.Refused as exc:
+        return Outcome("refused", reason=exc.reason)
+    except OSError as exc:
+        return Outcome("refused", reason=protect.R_EXPORT % (
+            "a project folder couldn't be checked (%s)" % protect._short(exc)))
+    code = _copy_code(proj.work)
+    outdir = os.path.join(proj.work, "out")
+    tmp = os.path.join(proj.work, "tmp")
+    os.makedirs(outdir)
+    os.makedirs(tmp)
+    payload = {"code": code, "mirror_root": proj.mirror, "mirror_base": proj.base,
+               "original_root": proj.root,
+               "mirror_top": proj.mirror_top, "original_top": proj.top,
+               "mirrored": proj.mirrored_rel(),
+               "facts": facts if facts is not None else location.collect_facts(),
+               "args": [a.replace("@OUT@", outdir) for a in args]}
+    pfile = os.path.join(proj.work, "payload.json")
+    with open(pfile, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh)
+    argv = [blender, "-b", "-Y", proj.mirror_top, "--factory-startup",
+            "--python-expr", _WORKER, "--", pfile]
+    try:
+        r = protect.run(argv, [proj.work], timeout,
+                        env=dict(os.environ, TMPDIR=tmp, TEMP=tmp, TMP=tmp),
+                        oracle=location.answer)
+    except protect.Refused as exc:
+        return Outcome("refused", reason=exc.reason)
+    stdout = r.out.decode("utf-8", "replace")
+    stderr = r.err.decode("utf-8", "replace")
+    extra = {"seconds": round(time.time() - t0, 2), "bytes": proj.bytes,
+             "files": len(proj.files), "caches": len(proj.caches)}
+    ch = proj.changed()
+    if ch:
+        return Outcome("refused", reason=protect.R_CHANGED % ch, extra=extra)
+    if r.timed_out:
+        return Outcome("error", reason="timed out after %ss (the protected scan was "
+                       "stopped)" % timeout, extra=extra)
+    if r.rc != 0:
+        tail = (stderr or stdout).strip().splitlines()
+        return Outcome("error", reason="the protected scan exited abnormally "
+                       "(rc=%s): %s" % (r.rc, tail[-1] if tail else ""), extra=extra)
+    d = _extract(stdout)
+    if d is None:
+        tail = (stderr or stdout).strip().splitlines()
+        return Outcome("error", reason="the protected scan produced no result (%s)"
+                       % (tail[-1] if tail else "rc=%s" % r.rc), extra=extra)
+    files = []
+    for name, dst in (outputs or {}).items():
+        src = os.path.join(outdir, name)
+        if os.path.isfile(src):
+            try:
+                where = protect.export_file(src, dst, guard=guard)
+                files.append(where)
+                if where != os.path.abspath(dst):
+                    # Written, complete, in the folder that was checked; but the
+                    # requested path no longer leads there. Say where it is.
+                    extra.setdefault("output_moved", {})[dst] = where
+            except (protect.Refused, OSError) as exc:
+                reason = exc.reason if isinstance(exc, protect.Refused) else \
+                    "the output couldn't be written (%s)" % protect._short(exc)
+                # The whole outcome: also say if the project changed.
+                ch = proj.changed()
+                if ch:
+                    reason += "; and " + protect.R_CHANGED % ch
+                return Outcome("error", reason=reason, extra=extra)
+    # Belt and braces: the project (closure files and every cache folder,
+    # listing included) must still be exactly as inspected after the export.
+    ch = proj.changed() if files else None
+    if ch:
+        return Outcome("refused", reason=protect.R_CHANGED % ch, extra=extra)
+    return Outcome("scanned", exit=d["exit"], out=d["out"], files=files, extra=extra)

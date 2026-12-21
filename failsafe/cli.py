@@ -533,6 +533,12 @@ def _scan_file(opts):
             return EXIT_USAGE, "Failsafe: can't write the manifest into %s\n" % d
     o = protected_scan.scan(f, worker_args(opts), timeout=opts.get("timeout", 300),
                             outputs=outputs)
+    if (o.extra or {}).get("cleanup_left"):
+        # Never hidden: a throwaway entry Failsafe could not prove was its own
+        # (a mount, a replaced folder) was left in place.
+        sys.stderr.write("Failsafe: warning: some throwaway files were left in place "
+                         "because they could not be removed safely: %s\n"
+                         % "; ".join(o.extra["cleanup_left"][:5]))
     if o.status == "refused":
         return not_scanned(opts, f, o.reason)
     if o.status != "scanned":
