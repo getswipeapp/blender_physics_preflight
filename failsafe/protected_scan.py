@@ -534,6 +534,11 @@ def _build(proj, top, blender, timeout, inspect):
         raise protect.Refused(protect.R_DRIVES)
     for p in proj.files + proj.caches + proj.inputs:
         protect.check_fs(p if os.path.isdir(p) else os.path.dirname(p), p)
+    # A named cache folder that doesn't exist yet: its nearest existing folder
+    # must be on a supported file system too (Blender would create it there).
+    for d in proj.cache_dests:
+        if not os.path.lexists(d):
+            protect.check_fs(d, d)
     protect.check_fs(proj.work, "Failsafe's throwaway folder (%s)" % proj.work)
     protect.overlap_check(proj.files + proj.caches + proj.inputs, [proj.work])
     total = 0

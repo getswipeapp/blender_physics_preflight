@@ -216,13 +216,14 @@ def _cleanup_rows(protect, ps, tmp, add):
         protect.work_base = real_base
 
 
-def _linux_ns(protect, tmp):
+def _linux_ns(protect, tmp, mode="cleanup"):
     base = tempfile.mkdtemp(prefix="r8_ns_", dir=tmp)
     me = os.path.abspath(__file__)
     if me.endswith((".pyc", ".pyo")):
         me = me[:-1]
     args = [sys.executable, "-I", me, "--ns-child",
-            os.path.dirname(os.path.dirname(os.path.abspath(protect.__file__))), base]
+            os.path.dirname(os.path.dirname(os.path.abspath(protect.__file__))), base,
+            mode]
     tried = []
     for pre in (["unshare", "-rm"], ["sudo", "-n", "unshare", "-m"]):
         try:
@@ -238,7 +239,7 @@ def _linux_ns(protect, tmp):
     return {"error": "no private mount namespace could be made: %s" % tried}
 
 
-def _ns_child(repo, base):
+def _ns_child(repo, base, mode="cleanup"):
     import ctypes
     libc = ctypes.CDLL(None, use_errno=True)
     libc.mount.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
@@ -251,6 +252,9 @@ def _ns_child(repo, base):
             e = ctypes.get_errno()
             raise OSError(e, "mount %s on %s: %s" % (src, dst, os.strerror(e)))
     protect, _ps = _load(repo)
+    if mode == "fs":
+        print(json.dumps(_ns_fs_child(protect, _ps, base)))
+        return
     C = _closure()
     wb = os.path.join(base, "wb")
     os.makedirs(wb)
@@ -352,6 +356,396 @@ def _drift_rows(protect, ps, tmp, add):
         restore()
 
 
+
+# ==================================== 3. 4. 5. cache destinations and names
+def _env(protect, ps):
+    """The round-7 scan stand-ins, with the inspection answering per file name:
+    ``by_name[basename] = {"caches": [...], "libraries": [...]}``."""
+    C = _closure()
+    state, restore = C._scan_env(protect, ps)
+    by_name = {}
+
+    def inspect(blender, f, work, n, timeout):
+        with open(f, "rb") as fh:
+            sha = hashlib.sha256(fh.read()).hexdigest()
+        e = by_name.get(os.path.basename(f), {})
+        return {"ok": True, "libraries": list(e.get("libraries", [])),
+                "caches": list(e.get("caches", [])), "inputs": [],
+                "path_props": [], "sha256": sha}
+    ps._run_inspect = inspect
+    return by_name, restore
+
+
+def _blend(path, tag):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as fh:
+        fh.write(b"BLENDER-v300 " + tag.encode())
+    return path
+
+
+def _scan_to(ps, blend, dst):
+    try:
+        o = ps.scan(blend, ["--json"], blender="blender", version=(5, 2, 3),
+                    facts={}, outputs={"manifest.json": dst})
+        return o.status, o.reason
+    except Exception as exc:
+        return "ESCAPED", "%s: %s" % (type(exc).__name__, exc)
+
+
+def _dest_rows(protect, ps, tmp, add):
+    C = _closure()
+    by_name, restore = _env(protect, ps)
+    try:
+        cases = [
+            ("an external cloth cache with disk caching off (//ext)",
+             {"shot.blend": {"caches": [{"kind": "point", "where": "Cube: Cloth",
+                                         "disk": False, "external": True,
+                                         "dir": "//ext"}]}}, "ext"),
+            ("a Geometry Nodes bake with no folder set (Blender's default "
+             "blendcache_<file>)",
+             {"shot.blend": {"caches": [{"kind": "bake", "where": "Cube: GN",
+                                         "dirs": []}]}}, "blendcache_shot"),
+            ("a linked object's disk cache, named after the file that links it "
+             "(library path off)",
+             {"top.blend": {"libraries": [{"filepath": "//lib/shot.blend",
+                                           "parent": False}]},
+              "shot.blend": {"caches": [{"kind": "point", "where": "Cube: Cloth",
+                                         "disk": True, "external": False,
+                                         "dir": ""}]}}, "blendcache_top"),
+        ]
+        for i, (what, spec, name) in enumerate(cases):
+            d = os.path.join(tmp, "ds%d" % i)
+            by_name.clear()
+            by_name.update(spec)
+            top = "top.blend" if "top.blend" in spec else "shot.blend"
+            blend = _blend(os.path.join(d, top), "ds%d" % i)
+            if top == "top.blend":
+                _blend(os.path.join(d, "lib", "shot.blend"), "lib%d" % i)
+            res = _scan_to(ps, blend, os.path.join(d, name))
+            made = os.path.lexists(os.path.join(d, name))
+            add("cache destinations: the manifest may not take the place of %s" % what,
+                res[0] == "refused" and not made,
+                {"outcome": res[0], "made": made, "reason": res[1][-110:]},
+                "refused, nothing made")
+        # Absolute folders that were skipped: refused like any absolute cache.
+        for i, (what, cache) in enumerate([
+                ("an absolute external cloth cache with disk caching off",
+                 {"kind": "point", "where": "Cube: Cloth", "disk": False,
+                  "external": True, "dir": os.path.join(tmp, "abs_target0")}),
+                ("an uncached Ocean modifier with an absolute folder",
+                 {"kind": "ocean", "where": "Cube: Ocean", "cached": False,
+                  "dir": os.path.join(tmp, "abs_target1")})]):
+            absd = cache["dir"]
+            d = os.path.join(tmp, "da%d" % i)
+            by_name.clear()
+            by_name["shot.blend"] = {"caches": [cache]}
+            blend = _blend(os.path.join(d, "shot.blend"), "da%d" % i)
+            res = _scan_to(ps, blend, absd)
+            add("cache destinations: %s is refused (absolute cache folder), the "
+                "folder isn't occupied" % what,
+                res[0] == "refused" and not os.path.lexists(absd),
+                {"outcome": res[0], "reason": res[1][-110:]}, "refused")
+        # A library linked under another name (a link to it): its cache name
+        # follows that name (library path on).
+        if not IS_WIN:
+            d = os.path.join(tmp, "dl")
+            by_name.clear()
+            by_name["top.blend"] = {"libraries": [{"filepath": "//other.blend",
+                                                   "parent": False}]}
+            by_name["other.blend"] = {"caches": [{"kind": "point",
+                                                  "where": "Cube: Cloth",
+                                                  "disk": True, "external": False,
+                                                  "dir": ""}]}
+            blend = _blend(os.path.join(d, "top.blend"), "dl")
+            _blend(os.path.join(d, "real", "shot.blend"), "dl-lib")
+            os.symlink(os.path.join(d, "real", "shot.blend"),
+                       os.path.join(d, "other.blend"))
+            res = _scan_to(ps, blend, os.path.join(d, "blendcache_other"))
+            made = os.path.lexists(os.path.join(d, "blendcache_other"))
+            add("cache destinations: a library linked through another name: the "
+                "cache name Blender uses for that name is protected",
+                res[0] == "refused" and not made,
+                {"outcome": res[0], "made": made, "reason": res[1][-110:]},
+                "refused, nothing made")
+        else:
+            add("cache destinations: a library linked through another name: the "
+                "cache name Blender uses for that name is protected", True,
+                "n/a (file symlinks)", "n/a")
+        # Control: the same projects with the manifest next to them are written.
+        d = os.path.join(tmp, "dctl")
+        by_name.clear()
+        by_name["shot.blend"] = {"caches": [
+            {"kind": "point", "where": "Cube: Cloth", "disk": False,
+             "external": True, "dir": "//ext"},
+            {"kind": "bake", "where": "Cube: GN", "dirs": []}]}
+        blend = _blend(os.path.join(d, "shot.blend"), "dctl")
+        dst = os.path.join(d, "manifest.json")
+        res = _scan_to(ps, blend, dst)
+        add("cache destinations control: an ordinary manifest next to such a "
+            "project is written", res[0] == "scanned" and os.path.isfile(dst),
+            {"outcome": res}, "scanned, written")
+
+        # ---- 4. the first missing part of a cache path reached through a link
+        d = os.path.join(tmp, "anc")
+        os.makedirs(os.path.join(d, "out"))
+        by_name.clear()
+        by_name["shot.blend"] = {"caches": [{"kind": "bake", "where": "Cube: GN",
+                                             "dirs": ["//a/c"]}]}
+        blend = _blend(os.path.join(d, "shot.blend"), "anc")
+        try:
+            C._mk_link(os.path.join(d, "a"), os.path.join(d, "out", "b"))
+            linked = True
+        except Exception:
+            linked = False
+        if linked:
+            res = _scan_to(ps, blend, os.path.join(d, "out", "b"))
+            made = os.path.lexists(os.path.join(d, "out", "b"))
+            add("missing cache folder through a link: the manifest may not take the "
+                "first missing part of the RESOLVED path (a -> out/b, cache //a/c)",
+                res[0] == "refused" and not made,
+                {"outcome": res[0], "made": made, "reason": res[1][-110:]},
+                "refused, nothing made")
+        else:
+            add("missing cache folder through a link: the manifest may not take the "
+                "first missing part of the RESOLVED path (a -> out/b, cache //a/c)",
+                False, "the link couldn't be made", "refused, nothing made")
+        for stage in ("bound", "written"):
+            d = os.path.join(tmp, "anc_" + stage)
+            os.makedirs(os.path.join(d, "out"))
+            by_name.clear()
+            by_name["shot.blend"] = {"caches": [{"kind": "bake", "where": "Cube: GN",
+                                                 "dirs": ["//a/b/c"]}]}
+            blend = _blend(os.path.join(d, "shot.blend"), "anc" + stage)
+
+            def hook(st, dst, info, _s=stage, _d=d):
+                if st == _s and not os.path.lexists(os.path.join(_d, "a")):
+                    C._mk_link(os.path.join(_d, "a"), os.path.join(_d, "out"))
+            protect._EXPORT_RACE_HOOK = hook
+            try:
+                res = _scan_to(ps, blend, os.path.join(d, "out", "b"))
+            finally:
+                protect._EXPORT_RACE_HOOK = None
+            made = os.path.lexists(os.path.join(d, "out", "b"))
+            ran = os.path.lexists(os.path.join(d, "a"))
+            add("missing cache folder: a link made above it at the '%s' moment of "
+                "the export -> refused, nothing published at the resolved name"
+                % stage, ran and res[0] != "scanned" and not made,
+                {"link made": ran, "outcome": res[0], "published": made,
+                 "reason": res[1][-110:]}, "link made, not scanned, nothing published")
+            C._rm_link(os.path.join(d, "a"))
+
+        # ---- 5. a .blend opened through a link keeps its name
+        if not IS_WIN:
+            d = os.path.join(tmp, "alias")
+            _blend(os.path.join(d, "real", "raw.blend"), "alias")
+            os.symlink(os.path.join(d, "real"), os.path.join(d, "link"))
+            os.symlink(os.path.join(d, "real", "raw.blend"),
+                       os.path.join(d, "real", "alias.blend"))
+            by_name.clear()
+            by_name["alias.blend"] = {"caches": [{"kind": "point",
+                                                  "where": "Cube: Cloth",
+                                                  "disk": True, "external": False,
+                                                  "dir": ""}]}
+            opened = os.path.join(d, "link", "alias.blend")
+            res = _scan_to(ps, opened, os.path.join(d, "link", "blendcache_alias"))
+            made = os.path.lexists(os.path.join(d, "real", "blendcache_alias"))
+            add("a .blend opened through a link: the cache name Blender uses for "
+                "that name (blendcache_alias) is protected",
+                res[0] == "refused" and not made,
+                {"outcome": res[0], "made": made, "reason": res[1][-110:]},
+                "refused, nothing made")
+            seen = {}
+            real_run = protect.run
+
+            def run_capture(argv, allow, timeout, env=None, oracle=None, **kw):
+                with open(argv[argv.index("--") + 1], encoding="utf-8") as fh:
+                    seen.update(json.load(fh))
+                return real_run(argv, allow, timeout, env=env, oracle=oracle, **kw)
+            protect.run = run_capture
+            try:
+                o = ps.scan(opened, ["--json"], blender="blender", version=(5, 2, 3),
+                            facts={})
+            finally:
+                protect.run = real_run
+            add("a .blend opened through a link is scanned under the name it was "
+                "opened by (output folders resolve where Blender resolves them)",
+                seen.get("original_top") == opened,
+                {"status": o.status, "original_top": seen.get("original_top")},
+                opened)
+        else:
+            for label in ("a .blend opened through a link: the cache name Blender "
+                          "uses for that name (blendcache_alias) is protected",
+                          "a .blend opened through a link is scanned under the name "
+                          "it was opened by (output folders resolve where Blender "
+                          "resolves them)"):
+                add(label, True, "n/a (file symlinks)", "n/a")
+    finally:
+        protect._EXPORT_RACE_HOOK = None
+        restore()
+
+
+def _climb_rows(protect, ps, tmp, add):
+    """5. A saved output path that climbs past the top of the drive: Blender
+    stops at the top; the mirror must too, and a path that can't be mapped is
+    never asked about Failsafe's own throwaway folder."""
+    from failsafe import location
+    by_name, restore = _env(protect, ps)
+    try:
+        by_name.clear()
+        d = os.path.join(tmp, "climb", "p")
+        blend = _blend(os.path.join(d, "shot.blend"), "climb")
+        proj = ps.build(blend, "blender", (5, 2, 3))
+        try:
+            depth = len([c for c in os.path.splitdrive(proj.root)[1]
+                         .replace("\\", "/").split("/") if c])
+            location.set_map(proj.mirror, proj.root, proj.mirror_top, proj.top,
+                             proj.mirrored_rel(), None, proj.base)
+            asked = []
+
+            def ask(q):
+                asked.append(q.get("path"))
+                return {"w_ok": True, "free": 1}
+            real_ask = location._ask
+            location._ask = ask
+            try:
+                top_of_drive = os.path.splitdrive(proj.root)[0] + os.sep
+                rel = os.sep.join([os.pardir] * (depth + 1) + ["out"])
+                p1 = os.path.normpath(os.path.join(proj.mirror, rel))
+                try:
+                    location.writable(p1)
+                    r1 = asked[-1] if asked else None
+                except OSError as exc:
+                    r1 = "UNKNOWN (%s)" % exc
+                want1 = os.path.join(top_of_drive, "out")
+                add("an output path climbing one level past the top of the drive is "
+                    "asked about the drive's top (where Blender stops)",
+                    r1 == want1, r1, want1)
+                # Exactly as far as the throwaway folder itself: the one place a
+                # climbing path can land outside the mirror but inside Failsafe's
+                # own folder.
+                rel = os.sep.join([os.pardir] * (depth + getattr(ps, "MIRROR_PAD", 0)
+                                                 + 1) + ["out"])
+                p2 = os.path.normpath(os.path.join(proj.mirror, rel))
+                work = os.path.normcase(os.path.realpath(proj.work))
+                before = len(asked)
+                try:
+                    location.writable(p2)
+                    location.disk_free(p2)
+                    r2 = asked[before:]
+                except OSError as exc:
+                    r2 = "UNKNOWN"
+                into_work = isinstance(r2, list) and any(
+                    os.path.normcase(os.path.realpath(a)).startswith(work)
+                    for a in r2)
+                add("an output path that climbs further than can be mapped is "
+                    "UNKNOWN, never asked about Failsafe's throwaway folder",
+                    not into_work, r2, "UNKNOWN or not the throwaway folder")
+            finally:
+                location._ask = real_ask
+                location.clear()
+        finally:
+            proj.cleanup()
+    finally:
+        restore()
+
+
+# ====================================================== 6. source file systems
+def _fs_rows(protect, ps, tmp, add):
+    labels = ["source file systems: %s -> refused" % w for w in (
+        "a cache frame that is a link to a file on an unsupported file system",
+        "a folder of an unsupported file system mounted inside a cache",
+        "the .blend itself bind-mounted from an unsupported file system",
+        "a missing cache folder whose nearest folder is on an unsupported file "
+        "system")] + [
+        "source file systems: a mount point named in a non-Latin script is "
+        "classified by its real file system",
+        "source file systems control: the same project on a supported file system "
+        "is scanned"]
+    if not IS_LINUX:
+        for label in labels:
+            add(label, True, "n/a (Linux mounts)", "n/a")
+        return
+    res = _linux_ns(protect, tmp, mode="fs")
+    for i, label in enumerate(labels):
+        r = res.get(str(i)) if isinstance(res, dict) else None
+        add(label, bool(r and r.get("ok")), r or res, "ok")
+
+
+def _ns_fs_child(protect, ps, base):
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.mount.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+                           ctypes.c_ulong, ctypes.c_void_p]
+
+    def mount(src, dst, fstype=None, flags=0):
+        if libc.mount(os.fsencode(src), os.fsencode(dst),
+                      fstype.encode() if fstype else None, flags, None) != 0:
+            e = ctypes.get_errno()
+            raise OSError(e, "mount %s on %s: %s" % (src, dst, os.strerror(e)))
+    MS_BIND = 4096
+    by_name, restore = _env(protect, ps)
+    wb = os.path.join(base, "wb")
+    os.makedirs(wb)
+    protect.work_base = lambda: wb
+    ram = os.path.join(base, "ram")
+    os.makedirs(ram)
+    mount("ramfs", ram, "ramfs")
+    with open(os.path.join(ram, "frame.bphys"), "wb") as fh:
+        fh.write(b"ram frame")
+    _blend(os.path.join(ram, "ram.blend"), "ram")
+    point = [{"kind": "point", "where": "Cube: Cloth", "disk": True,
+              "external": False, "dir": ""}]
+    out = {}
+
+    def run(i, setup, caches, want="refused"):
+        d = os.path.join(base, "p%d" % i)
+        blend = _blend(os.path.join(d, "shot.blend"), "fs%d" % i)
+        os.makedirs(os.path.join(d, "blendcache_shot"))
+        with open(os.path.join(d, "blendcache_shot", "f_000001_00.bphys"),
+                  "wb") as fh:
+            fh.write(b"frame")
+        by_name.clear()
+        by_name["shot.blend"] = {"caches": caches}
+        setup(d, blend)
+        try:
+            o = ps.scan(blend, ["--json"], blender="blender", version=(5, 2, 3),
+                        facts={})
+            got = (o.status, o.reason)
+        except Exception as exc:
+            got = ("ESCAPED", "%s: %s" % (type(exc).__name__, exc))
+        out[str(i)] = {"ok": got[0] == want, "outcome": got[0],
+                       "reason": (got[1] or "")[-120:]}
+
+    run(0, lambda d, b: os.symlink(os.path.join(ram, "frame.bphys"),
+                                   os.path.join(d, "blendcache_shot",
+                                                "f_000002_00.bphys")), point)
+
+    def nested(d, b):
+        sub = os.path.join(d, "blendcache_shot", "sub")
+        os.makedirs(sub)
+        mount("ramfs", sub, "ramfs")
+        with open(os.path.join(sub, "x.bphys"), "wb") as fh:
+            fh.write(b"x")
+    run(1, nested, point)
+    run(2, lambda d, b: mount(os.path.join(ram, "ram.blend"), b, flags=MS_BIND),
+        point)
+
+    def absent(d, b):
+        r = os.path.join(d, "r")
+        os.makedirs(r)
+        mount("ramfs", r, "ramfs")
+    run(3, absent, point + [{"kind": "fluid", "where": "Fluid",
+                             "dir": "//r/cache_fluid"}])
+    nl = os.path.join(base, "試験")
+    os.makedirs(nl)
+    mount("ramfs", nl, "ramfs")
+    k = protect.fs_kind(nl)
+    out["4"] = {"ok": k == "ramfs", "classified": k}
+    run(5, lambda d, b: None, point, want="scanned")
+    restore()
+    return out
+
+
 # ===================================================================== the rows
 def round8_rows(protect, ps, tmp):
     rows = []
@@ -359,7 +753,9 @@ def round8_rows(protect, ps, tmp):
     def add(label, ok, got, want):
         rows.append(("round8: " + label, bool(ok), got, want))
 
-    for name, fn in (("cleanup", _cleanup_rows), ("drift", _drift_rows)):
+    for name, fn in (("cleanup", _cleanup_rows), ("drift", _drift_rows),
+                     ("destinations", _dest_rows), ("climb", _climb_rows),
+                     ("file systems", _fs_rows)):
         sub = tempfile.mkdtemp(prefix="r8_%s_" % name.replace(" ", ""), dir=tmp)
         try:
             fn(protect, ps, sub, add)
@@ -369,7 +765,7 @@ def round8_rows(protect, ps, tmp):
     return rows
 
 
-EXPECTED_ROWS = 13
+EXPECTED_ROWS = 33
 
 
 def _load(repo):
@@ -388,7 +784,7 @@ def _load(repo):
 
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "--ns-child":
-        _ns_child(sys.argv[2], sys.argv[3])
+        _ns_child(sys.argv[2], sys.argv[3], *(sys.argv[4:5]))
         sys.exit(0)
     _p, _ps = _load(os.path.abspath(sys.argv[1]))
     _t = os.path.realpath(tempfile.mkdtemp(prefix="fs_a01r8_"))

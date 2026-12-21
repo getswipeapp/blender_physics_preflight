@@ -605,16 +605,18 @@ def sweep_stale(min_age=60):
 def _mount_table():
     rows = []
     if IS_LINUX:
-        with open("/proc/self/mountinfo", encoding="utf-8", errors="replace") as fh:
+        # Bytes, unescaped exactly (\040 etc.) and decoded as the OS decodes
+        # paths: a mount point named in any script is matched correctly (AUDIT-01
+        # round 8: a non-Latin name was mis-decoded and matched the wrong mount).
+        with open("/proc/self/mountinfo", "rb") as fh:
             for line in fh:
                 parts = line.split()
                 try:
-                    sep = parts.index("-")
+                    sep = parts.index(b"-")
                 except ValueError:
                     continue
-                mp = parts[4].encode("latin-1", "replace").decode("unicode_escape",
-                                                                  "replace")
-                rows.append((mp, parts[sep + 1]))
+                rows.append((_unescape_mountinfo(parts[4]),
+                             parts[sep + 1].decode("ascii", "replace")))
     elif IS_MAC:
         out = subprocess.run(["/sbin/mount"], capture_output=True, timeout=30).stdout
         for line in out.decode("utf-8", "replace").splitlines():
@@ -700,6 +702,43 @@ def _mac_fd_fs_kind(fd):
         return name if flags & 0x1000 else "network:" + name     # MNT_LOCAL
     except Exception:
         return None
+
+
+def check_fs_open(fd, path, what=None):
+    """The file or folder OPEN as ``fd`` (reached by ``path``) is on a supported
+    file system, judged from the descriptor itself where the OS allows (Linux:
+    the mount it was reached through; macOS: fstatfs), so a file or folder
+    mounted over a path on a supported drive is caught (AUDIT-01 round 8)."""
+    what = what or path
+    if IS_LINUX:
+        k = _linux_fd_fs_kind(fd)
+    elif IS_MAC:
+        k = _mac_fd_fs_kind(fd)
+    else:
+        k = fs_kind(path)
+        k = None if k.startswith("unknown") else k
+    if k is None:
+        raise Refused(R_FS % (what, "its file system can't be established"))
+    if k not in SUPPORTED_FS.get(platform_key(), ()):
+        raise Refused(R_FS % (what, k))
+    return k
+
+
+def check_fs_dir(path, what=None):
+    """``check_fs_open`` for a folder (opened, links followed, as it is copied)."""
+    if IS_WIN:
+        k = fs_kind(path)
+        if k.startswith("unknown"):
+            raise Refused(R_FS % (what or path, "its file system can't be established"))
+        if k not in SUPPORTED_FS.get(platform_key(), ()):
+            raise Refused(R_FS % (what or path, k))
+        return k
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) |
+                 getattr(os, "O_CLOEXEC", 0))
+    try:
+        return check_fs_open(fd, path, what)
+    finally:
+        os.close(fd)
 
 
 def check_fs_bound(dst, fd=None, final_path=None):
@@ -790,6 +829,10 @@ def copy_checked(src, dst, retries=1):
             s1 = os.fstat(fd)
             if not stat.S_ISREG(s1.st_mode):
                 raise Refused(R_LINK % ("not a regular file: %s" % src))
+            # The file actually opened (not only its folder's path) must be on
+            # a supported file system: a file bind-mounted or linked from an
+            # unsupported one is refused.
+            check_fs_open(fd, src)
             h = hashlib.sha256()
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             with open(dst, "wb") as out:
@@ -819,6 +862,7 @@ def mirror_tree(src, dst, _seen=None, _depth=0, notes=None):
     st = os.stat(src)
     if _ident(st) in seen:
         raise Refused(R_LINK % ("link cycle at %s" % src))
+    check_fs_dir(src)       # every folder copied, mounted or linked ones included
     seen = seen | {_ident(st)}
     os.makedirs(dst, exist_ok=True)
     sigs = {}
@@ -1066,6 +1110,14 @@ def _win_fs_kind(p):
     if not drive:
         return "unknown"
     root = drive + "\\"
+    # The volume the path is really on (a volume mounted in a folder, not the
+    # drive letter's), when Windows can say.
+    buf = ctypes.create_unicode_buffer(1024)
+    try:
+        if k32.GetVolumePathNameW(p, buf, 1024) and buf.value:
+            root = buf.value if buf.value.endswith("\\") else buf.value + "\\"
+    except Exception:
+        pass
     t = k32.GetDriveTypeW(root)
     kind = {2: "removable", 3: "fixed", 4: "network", 5: "cdrom", 6: "ramdisk"}.get(
         t, "unknown")
