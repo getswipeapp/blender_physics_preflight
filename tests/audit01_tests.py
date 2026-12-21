@@ -783,13 +783,34 @@ def audit01_scan_tests():
         shutil.copytree(simd, eqc)
         bpy.ops.wm.open_mainfile(filepath=os.path.join(eqc, "sim.blend"),
                                  load_ui=False, use_scripts=False)
-        _c, ref = cli.run(["--json"])
+        # This background session has unbaked disk caches, so the ordinary scan
+        # (round 8) won't evaluate their graph and says so; the reference is a
+        # THROWAWAY copy, so here (only) the evaluation is allowed, to compare
+        # every verdict. The unpatched behaviour is checked right after.
+        from failsafe import scene_eval as _se
+        _real_block = _se.eval_block
+        _se.eval_block = lambda *a_, **k_: None
+        try:
+            _c, ref = cli.run(["--json"])
+        finally:
+            _se.eval_block = _real_block
         a, bb = _statuses(ref), _statuses(o.out)
         diff = sorted(k for k in set(a or {}) | set(bb or {}) if (a or {}).get(k)
                       != (bb or {}).get(k))
         add("check-by-check equivalence with an ordinary scan (cache project)",
             a is not None and bb is not None and not diff,
             [(k, (a or {}).get(k), (bb or {}).get(k)) for k in diff][:6], [])
+        _c2, ref2 = cli.run(["--json"])
+        try:
+            blocked = [c for c in json.loads(ref2).get("checks", [])
+                       if "unbaked cache frames" in json.dumps(c)]
+        except ValueError:
+            blocked = []
+        add("round 8: the same ordinary scan in a background session with unbaked "
+            "disk caches doesn't evaluate them; those checks say why (UNKNOWN)",
+            bool(blocked) and all(c.get("status") == "UNKNOWN" for c in blocked),
+            [(c.get("id"), c.get("status")) for c in blocked][:6],
+            "UNKNOWN with the reason")
         bpy.ops.wm.read_homefile(use_empty=True)
         # ---- equivalence incl. #30/#35/#36 --------------------------------
         eqd = os.path.join(tmp, "eq")

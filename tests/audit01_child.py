@@ -427,8 +427,12 @@ def _emitter(sc, name="Emitter", loc=(0, 0, 2)):
     ps.settings.count = 50
     ps.settings.frame_start, ps.settings.frame_end = 1, 10
     ps.point_cache.frame_start, ps.point_cache.frame_end = 1, 10
-    ps.point_cache.use_disk_cache = True
     return em
+
+
+def _disk(em):
+    """Disk caching only takes once the file has a path (call after saving)."""
+    em.particle_systems[0].point_cache.use_disk_cache = True
 
 
 def _cube(sc, name, loc, size):
@@ -483,6 +487,7 @@ def m_insession(d):
         _emitter(sc)
         blend = os.path.join(p, "demo.blend")
         bpy.ops.wm.save_as_mainfile(filepath=blend)
+        _disk(bpy.data.objects["Emitter"])
         _play(sc)
         bpy.ops.wm.save_mainfile()
         return p, blend
@@ -527,6 +532,7 @@ def m_insession(d):
                 bpy.ops.rigidbody.object_add()
         blend = os.path.join(p, "shot.blend")
         bpy.ops.wm.save_as_mainfile(filepath=blend)
+        _disk(em)
         if bake:
             pc = em.particle_systems[0].point_cache
             with bpy.context.temp_override(scene=sim, point_cache=pc, object=em,

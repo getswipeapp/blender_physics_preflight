@@ -270,9 +270,7 @@ def answer(q):
 
 # ------------------------------------------------------- reads of the originals
 def _local(p):
-    """True when ``p`` is inside the throwaway folder (read it directly). A path
-    that escaped the padded mirror is an error, not a local read."""
-    _mappable(p)
+    """True when ``p`` is inside the throwaway folder (read it directly)."""
     n = _norm(p)
     return any(n == w or n.startswith(w.rstrip(os.sep) + os.sep) for w in _MAP["local"])
 
@@ -307,7 +305,6 @@ def islink(p):
     """Is the ORIGINAL of ``p`` a link? (the mirror has none)."""
     if _MAP is None:
         return os.path.islink(p)
-    _mappable(p)
     return _remote({"q": "islink", "path": to_original(p)}, "v", bool)
 
 
@@ -315,7 +312,6 @@ def nlink(p):
     """The ORIGINAL's link count (0 when unknown)."""
     if _MAP is None:
         return getattr(os.stat(p, follow_symlinks=False), "st_nlink", 0)
-    _mappable(p)
     return _remote({"q": "nlink", "path": to_original(p)}, "v", int)
 
 
