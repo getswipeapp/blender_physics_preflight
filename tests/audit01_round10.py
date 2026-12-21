@@ -159,7 +159,8 @@ def _cleanup_rows(protect, ps, tmp, add):
                 raised = type(exc).__name__
             finally:
                 protect._write_record_fd = real
-                signal.signal(signal.SIGINT, old_h)
+                signal.signal(signal.SIGINT, old_h if old_h is not None
+                              else signal.SIG_DFL)
             new = sorted(set(os.listdir(base)) - before)
             add("F11: an interruption while a throwaway folder is made leaves "
                 "nothing behind", raised == "KeyboardInterrupt" and not new,

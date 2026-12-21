@@ -280,7 +280,9 @@ def new_workdir(tag):
     until the folder is registered."""
     if IS_WIN:
         return _new_workdir_win(tag)
-    base = work_base()
+    # By its real name (macOS: /var is /private/var), as every other path
+    # Failsafe compares with it is.
+    base = os.path.realpath(work_base())
     bfd = os.open(base, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) |
                   getattr(os, "O_CLOEXEC", 0))
     made = []
@@ -1283,7 +1285,7 @@ def _win_checked_dirs(path, final_file=False):
     """Windows (no folder descriptors): for ``path`` inside a registered throwaway
     folder, every folder on the way from it is checked by name: no link or
     junction, and a folder Failsafe made must still be that folder; a missing one
-    is made as Failsafe's own (``make_owned_dir``). Raises Refused otherwise.
+    is made and its identity remembered. Raises Refused otherwise.
     False when ``path`` isn't inside a throwaway folder."""
     top = _top_of(path)
     if top is None:
@@ -1297,7 +1299,8 @@ def _win_checked_dirs(path, final_file=False):
         if comp is not None:
             cur = os.path.join(cur, comp)
             if not os.path.lexists(cur):
-                make_owned_dir(cur)
+                os.mkdir(cur)
+                _CREATED[cur] = _ident(os.lstat(cur))
                 continue
         try:
             st = os.lstat(cur)
