@@ -342,7 +342,9 @@ def audit01_unit_tests():
                         "a dangling link refuses", "a link cycle refuses"):
                 add(lbl + " (n/a: this account can't make links)", True, "n/a", "n/a")
         # rmtree_force: read-only files and folders
-        rt = os.path.join(tmp, "ro")
+        # Made the way Failsafe makes its own sub-folders (round 9: cleanup
+        # removes only a folder whose identity it recorded at creation).
+        rt = protect.make_owned_dir(os.path.join(tmp, "ro"))
         os.makedirs(os.path.join(rt, "sub"))
         f = os.path.join(rt, "sub", "ro.txt")
         with open(f, "w") as fh:
@@ -650,7 +652,10 @@ def audit01_runtime_tests():
             time.sleep(1)
             tl = subprocess.run(["tasklist", "/FI", "IMAGENAME eq %s" % exe_name,
                                  "/NH"], capture_output=True, timeout=60)
-            left9 = exe_name.lower() in tl.stdout.decode("utf-8", "replace").lower()
+            # Round 9 (outside review): the listing only counts when tasklist
+            # itself succeeded; otherwise absence is not established.
+            left9 = tl.returncode != 0 or \
+                exe_name.lower() in tl.stdout.decode("utf-8", "replace").lower()
             ok9 = secs9 < 30 and not left9 and (
                 res9[0] == "refused" or (res9[1] not in (0, None) and not res9[2]
                                          and "started" not in res9[3]))
@@ -1530,8 +1535,8 @@ def audit01_snapshot_tests():
         # AUDIT-01 round 9 (outside review): the automatic pre-render check and
         # the test render, with the same pending edit, in this background session.
         rc = ins.get("pending_render_check") or {}
-        add("round 9: the automatic pre-render check with an edit still pending "
-            "deletes no cache frame, and the checks that need the graph couldn't "
+        add("round 9: the automatic pre-render check (the render handler) with an "
+            "edit still pending changes no cache frame (content or time), and the checks that need the graph couldn't "
             "verify", rc.get("frames_before", 0) >= 10 and kept("pending_render_check")
             and (rc.get("result") or {}).get("unknown", 0) > 0,
             {"before": rc.get("frames_before"), "diff": rc.get("diff"),
@@ -1539,12 +1544,14 @@ def audit01_snapshot_tests():
             "10+ frames, nothing removed, couldn't-verify > 0")
         tr_ = ins.get("pending_test_render") or {}
         add("round 9: the test render with an edit still pending changes no cache "
-            "file and doesn't run", tr_.get("frames_before", 0) >= 10 and
+            "file (content or time), attempts no session copy, and doesn't run",
+            tr_.get("frames_before", 0) >= 10 and
             kept("pending_test_render") and
-            (tr_.get("result") or {}).get("status") == "not run",
+            (tr_.get("result") or {}).get("status") == "not run" and
+            (tr_.get("result") or {}).get("copies_attempted") == 0,
             {"before": tr_.get("frames_before"), "diff": tr_.get("diff"),
              "result": tr_.get("result"), "error": tr_.get("error")},
-            "10+ frames, nothing changed, not run")
+            "10+ frames, nothing changed, no copy attempted, not run")
         # Round 9: a test render whose baked-cache copy fails leaves nothing.
         from failsafe import test_render as tr2
         bd = os.path.join(tmp, "baked_tr")

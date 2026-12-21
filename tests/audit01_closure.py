@@ -207,7 +207,10 @@ def _sweep_rows(protect, tmp, add):
             fh.write(b"BLEND")
         os.chmod(f, 0o444)
         wd = os.path.join(tmp, "work_imm")
-        os.makedirs(wd)
+        if hasattr(protect, "make_owned_dir"):
+            wd = protect.make_owned_dir(wd)    # round 9: cleanup needs its identity
+        else:
+            os.makedirs(wd)
         lk3 = os.path.join(wd, "l")
         os.symlink(f, lk3)
         subprocess.run(["chflags", "-h", "uchg", lk3], check=True)
@@ -464,8 +467,10 @@ if __name__ == "__main__":
         _rows = closure_rows(_p, _ps, _t)
     finally:
         try:
-            _p.rmtree_force(_t)
+            gone = _p.rmtree_force(_t)
         except Exception:
+            gone = False
+        if not gone:
             shutil.rmtree(_t, ignore_errors=True)
     for _l, _ok, _g, _w in _rows:
         print("%s  %s\n      got:  %r\n      want: %s" % ("PASS" if _ok else "FAIL",

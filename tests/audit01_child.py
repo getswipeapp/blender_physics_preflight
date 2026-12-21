@@ -459,8 +459,11 @@ def _cache_files(d):
             if f.endswith(".bphys"):
                 p = os.path.join(dp, f)
                 with open(p, "rb") as fh:
+                    # Content AND modification time (round 9: a rewrite with
+                    # identical bytes is a change too).
                     out[os.path.relpath(p, d).replace(os.sep, "/")] = \
-                        hashlib.sha256(fh.read()).hexdigest()[:16]
+                        hashlib.sha256(fh.read()).hexdigest()[:16] + \
+                        ":%d" % os.stat(p).st_mtime_ns
     return out
 
 
@@ -505,12 +508,41 @@ def m_insession(d):
     from failsafe import handlers, test_render
 
     def render_check():
-        # The automatic "Check before render" entry point, exactly as the render
-        # handler calls it (AUDIT-01 round 9).
-        return handlers.run_render_check(bpy.context.scene)
+        # The automatic "Check before render" handler itself, called as Blender
+        # calls it at the start of a render (no graph handed over), with the
+        # preference on (AUDIT-01 round 9). What it computed is kept.
+        import types
+        got = {}
+        real_prefs, real_run = handlers.get_prefs, handlers.run_render_check
+
+        def keep(*a, **k):
+            got.update(real_run(*a, **k))
+            return got
+        handlers.get_prefs = lambda: types.SimpleNamespace(check_before_render=True,
+                                                           include_warnings=True)
+        handlers.run_render_check = keep
+        try:
+            handlers.failsafe_render_init(bpy.context.scene, None)
+        finally:
+            handlers.get_prefs, handlers.run_render_check = real_prefs, real_run
+        return got
 
     def test_render_start():
-        return test_render.run_test_render(frame=10, timeout=300)
+        # No session copy may even be attempted when it refuses.
+        calls = []
+        real_ws = se.write_snapshot
+
+        def counting(path):
+            calls.append(path)
+            return real_ws(path)
+        se.write_snapshot = counting
+        try:
+            r = test_render.run_test_render(frame=10, timeout=300)
+        finally:
+            se.write_snapshot = real_ws
+        if isinstance(r, dict):
+            r = dict(r, copies_attempted=len(calls))
+        return r
 
     for case, run in (
             ("pending_noop", lambda: None),
@@ -536,8 +568,8 @@ def m_insession(d):
                      "diff": _diff(before, after), "error": err}
         if isinstance(r, dict):
             res[case]["result"] = {k: r.get(k) for k in (
-                "unknown", "fail", "warning", "banner", "status", "message")
-                if k in r}
+                "unknown", "fail", "warning", "banner", "status", "message",
+                "copies_attempted") if k in r}
 
     # ---- B: a simulation (emitter + two overlapping rigid bodies) in a scene
     # that isn't open; the open scene is empty. C: the same, cache baked.
