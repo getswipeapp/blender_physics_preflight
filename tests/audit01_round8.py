@@ -135,8 +135,9 @@ def _cleanup_rows(protect, ps, tmp, add):
             add("integrated scan: a throwaway folder replaced during the scan; the "
                 "project at its name is untouched and the outcome reports what was "
                 "left", bool(w) and after == box.get("before") and bool(left),
-                {"project same": after == box.get("before"), "status": status,
-                 "reported": bool(left)}, "project same, reported")
+                {"worker ran": bool(w), "project same": after == box.get("before"),
+                 "status": status, "reported": bool(left)},
+                "worker ran, project same, reported")
         finally:
             restore()
 
