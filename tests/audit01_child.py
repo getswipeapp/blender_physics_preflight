@@ -488,10 +488,10 @@ def m_insession(d):
         blend = os.path.join(p, "demo.blend")
         bpy.ops.wm.save_as_mainfile(filepath=blend)
         _disk(bpy.data.objects["Emitter"])
-        bpy.ops.wm.save_mainfile()
-        # Frames written AFTER the save (a save at frame 1 would itself clear the
-        # frames past it on some builds): the file says frame 1, disk has 1-10.
+        # Frames 1-10 on disk, then saved (as the inactive-scene cases, which CI
+        # showed keep all ten after reopening; saving before playing left one).
         _play(sc)
+        bpy.ops.wm.save_mainfile()
         return p, blend
 
     for case, run in (

@@ -759,6 +759,16 @@ def evaluate(requests, timeout=TIMEOUT, runner=None, trusted=None):
         fail_all(C_CACHES % ("%d.%d" % tuple(bpy.app.version[:2]),
                              ", ".join(risky[:5])))
         return res
+    if runner is None:
+        # AUDIT-01 round 8 (CI-measured on 4.2.9, 4.5.9 and 5.0.1): with an edit
+        # still pending in a background session, writing the session copy makes
+        # Blender rewrite the current frame's unbaked disk-cache file in the
+        # project. Only the interactive app is known to have no pending edit when
+        # Failsafe runs, so elsewhere unbaked disk caches mean no copy is written.
+        blk = eval_block(getattr(bpy.context, "scene", None), active=True)
+        if blk:
+            fail_all(blk)
+            return res
     from . import protect
     try:
         tmp = protect.new_workdir("eval")
