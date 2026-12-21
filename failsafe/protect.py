@@ -224,9 +224,27 @@ class _Masked:
         return self
 
     def __exit__(self, *exc):
-        if self.old is not None:
-            import signal
+        if self.old is None:
+            return False
+        import signal
+        # An interruption that arrived meanwhile is taken off the queue and
+        # acted on HERE, before control leaves this block: left to Python's own
+        # signal check it could surface only after the caller had returned the
+        # folder, which would then be left behind (seen on CI).
+        sigs = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}
+        taken = []
+        try:
+            for s in sorted(signal.sigpending() & sigs):
+                signal.sigwait([s])          # pending, so this returns at once
+                taken.append(s)
+        finally:
             signal.pthread_sigmask(signal.SIG_SETMASK, self.old)
+        for s in taken:
+            h = signal.getsignal(s)
+            if callable(h):
+                h(s, None)                   # Ctrl+C: raises KeyboardInterrupt
+            elif h != signal.SIG_IGN:
+                os.kill(os.getpid(), s)      # the default action, as it would be
         return False
 
 
