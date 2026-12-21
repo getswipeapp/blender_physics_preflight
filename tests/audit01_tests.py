@@ -1398,7 +1398,10 @@ def audit01_snapshot_tests():
         n_bg = walk(nd)
         add("round 8: in a background session with unbaked disk caches the isolated "
             "evaluation writes no session copy and says why (nothing changed)",
-            r_bg.error is not None and "unbaked cache frames" in str(r_bg.error)
+            r_bg.error is not None and (
+                "unbaked cache frames" in str(r_bg.error) or
+                # 5.2.3 (not in SAVE_COPY_SAFE) is refused one step earlier
+                (not safe and "rewrite unbaked disk-cache files" in str(r_bg.error)))
             and n_bg == n1, (str(r_bg.error)[:160], n_bg == n1),
             "refused with the reason; nothing changed")
         _real_block = se.eval_block
