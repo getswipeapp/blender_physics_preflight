@@ -900,7 +900,17 @@ def evaluate(requests, timeout=TIMEOUT, runner=None, trusted=None):
                         res.unknown.setdefault(s, {})[n] = R_MISSING
         return res
     finally:
-        if not protect.rmtree_force(tmp) and \
+        try:
+            protect.verify_held(tmp)
+            moved = False
+        except protect.Refused:
+            moved = True
+        if moved:
+            # Something else is at its name now: never touched, never silent.
+            protect._note_left(tmp, "a copy of your session; the folder was "
+                               "replaced or moved while in use, so nothing at its "
+                               "name was touched")
+        elif not protect.rmtree_force(tmp) and \
                 not any(x.startswith(tmp) for x in protect.CLEANUP_LEFT):
             # Never silent (AUDIT-01 round 10): it holds a copy of the session.
             protect._note_left(tmp, "a copy of your session; couldn't be removed")

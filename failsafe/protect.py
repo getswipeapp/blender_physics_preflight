@@ -342,7 +342,8 @@ def _new_workdir_win(tag):
         _CREATED[d] = (dev, ino)
         rec = "%s %d %d %d %d\n" % (OWNER_MAGIC, os.getpid(), int(time.time()),
                                      dev, ino)
-        with open(os.path.join(d, OWNER_FILE), "x", encoding="ascii") as fh:
+        with open(os.path.join(d, OWNER_FILE), "x", encoding="ascii",
+                  newline="\n") as fh:
             fh.write(rec)
             fh.flush()
         _RECORDS[d] = rec.encode("ascii")
@@ -403,7 +404,8 @@ def make_owned_dir(path):
         os.mkdir(path, 0o700)
         ident = _bind_new_dir(path)
         _CREATED[path] = ident
-        with open(os.path.join(top, DIRS_FILE), "a", encoding="utf-8") as fh:
+        with open(os.path.join(top, DIRS_FILE), "a", encoding="utf-8",
+                  newline="\n") as fh:
             fh.write("%s %d %d\n" % (rel.replace(os.sep, "/"), ident[0], ident[1]))
         return path
     parent = os.path.dirname(path)
@@ -1277,9 +1279,45 @@ def _held_walk(path, final_file=False):
         raise
 
 
+def _win_checked_dirs(path, final_file=False):
+    """Windows (no folder descriptors): for ``path`` inside a registered throwaway
+    folder, every folder on the way from it is checked by name: no link or
+    junction, and a folder Failsafe made must still be that folder; a missing one
+    is made as Failsafe's own (``make_owned_dir``). Raises Refused otherwise.
+    False when ``path`` isn't inside a throwaway folder."""
+    top = _top_of(path)
+    if top is None:
+        return False
+    parts = [x for x in os.path.relpath(path, top).split(os.sep)
+             if x not in ("", ".")]
+    if not parts or ".." in parts:
+        raise OSError(errno.EINVAL, "not inside the throwaway folder", path)
+    cur = top
+    for comp in [None] + (parts[:-1] if final_file else parts):
+        if comp is not None:
+            cur = os.path.join(cur, comp)
+            if not os.path.lexists(cur):
+                make_owned_dir(cur)
+                continue
+        try:
+            st = os.lstat(cur)
+            bad = link_kind(cur) is not None or not stat.S_ISDIR(st.st_mode) or \
+                (cur in _CREATED and _ident(st) != _CREATED[cur])
+        except OSError:
+            bad = True
+        if bad:
+            raise Refused(R_WORKDIR % ("the throwaway folder %s was replaced or "
+                                       "moved while in use" % cur))
+    return True
+
+
 def held_makedirs(path):
     """``os.makedirs(path, exist_ok=True)``, through the held throwaway folder when
     ``path`` is inside one (see ``_held_walk``)."""
+    if IS_WIN:
+        if not _win_checked_dirs(path):
+            os.makedirs(path, exist_ok=True)
+        return
     fd = _held_walk(path)
     if fd is None:
         os.makedirs(path, exist_ok=True)
@@ -1290,6 +1328,11 @@ def held_makedirs(path):
 def held_write(path, data):
     """Write the new file ``path`` (bytes), never over anything and, inside a
     throwaway folder, through the folder held since creation."""
+    if IS_WIN:
+        _win_checked_dirs(path, final_file=True)
+        with open(path, "xb") as fh:
+            fh.write(data)
+        return
     fd = _held_walk(path, final_file=True)
     if fd is None:
         with open(path, "xb") as fh:

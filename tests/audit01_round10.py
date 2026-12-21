@@ -148,6 +148,8 @@ def _cleanup_rows(protect, ps, tmp, add):
                 os.kill(os.getpid(), signal.SIGINT)
                 return real(fd, text)
             protect._write_record_fd = interrupted
+            # Python's own Ctrl+C handling (Blender may install another).
+            old_h = signal.signal(signal.SIGINT, signal.default_int_handler)
             raised = None
             try:
                 protect.new_workdir("r10_int")
@@ -157,6 +159,7 @@ def _cleanup_rows(protect, ps, tmp, add):
                 raised = type(exc).__name__
             finally:
                 protect._write_record_fd = real
+                signal.signal(signal.SIGINT, old_h)
             new = sorted(set(os.listdir(base)) - before)
             add("F11: an interruption while a throwaway folder is made leaves "
                 "nothing behind", raised == "KeyboardInterrupt" and not new,
@@ -198,12 +201,12 @@ def _held_rows(protect, ps, tmp, add):
         # F3: a sub-folder replaced by a link: the write goes through the held
         # folders, never into the project.
         protect.held_makedirs(os.path.join(work, "out"))
-        os.rename(os.path.join(work, "out"), os.path.join(work, "out_aside"))
         linked = True
         try:
+            os.rename(os.path.join(work, "out"), os.path.join(work, "out_aside"))
             os.symlink(project, os.path.join(work, "out"))
         except (OSError, NotImplementedError):
-            linked = False
+            linked = False          # Windows may keep it from being moved
         err = None
         try:
             protect.held_write(os.path.join(work, "out", "payload.json"), b"{}")

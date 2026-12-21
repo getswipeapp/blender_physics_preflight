@@ -328,6 +328,9 @@ def place_of(folder):
                 tgt = os.readlink(cur)
             except OSError as exc:
                 return {"kind": "unknown", "why": "%s: %s" % (cur, exc)}
+            if os.name == "nt" and tgt.startswith("\\\\?\\") and \
+                    not tgt.startswith("\\\\?\\UNC\\"):
+                tgt = tgt[4:]          # Windows' long-path prefix, not a place
             cur = os.path.normpath(os.path.join(os.path.dirname(cur), tgt))
             continue
         if not _st.S_ISDIR(st.st_mode):
