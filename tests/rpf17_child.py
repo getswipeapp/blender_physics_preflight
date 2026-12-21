@@ -205,17 +205,30 @@ def guarded(out_json):
     """The test render in a session whose project has an UNBAKED disk cache."""
     import json
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    from failsafe import test_render as tr
+    from failsafe import test_render as tr, scene_eval as se
     bpy.ops.wm.open_mainfile(filepath=os.path.join(P, "shot.blend"))
     bpy.context.evaluated_depsgraph_get()
-    before = snapshot()
-    r = tr.run_test_render(frame=10)
+    # AUDIT-01 round 9: in a background session with unbaked disk caches the test
+    # render refuses before any copy (an edit could be pending). First that
+    # refusal; then, since this session was just brought up to date above, the
+    # render itself is exercised with that one rule lifted, as before.
+    b0 = snapshot()
+    r_bg = tr.run_test_render(frame=10)
+    b1 = snapshot()
+    real = se.eval_block
+    se.eval_block = lambda *a, **k: None
+    try:
+        r = tr.run_test_render(frame=10)
+    finally:
+        se.eval_block = real
     after = snapshot()
     with open(out_json, "w", encoding="utf-8") as fh:
         json.dump({"status": r.get("status"), "message": r.get("message"),
-                   "unchanged": before == after,
-                   "diff": sorted(k for k in set(before) | set(after)
-                                  if before.get(k) != after.get(k))[:6]}, fh)
+                   "unchanged": b0 == b1 == after,
+                   "background": {"status": r_bg.get("status"),
+                                  "message": (r_bg.get("message") or "")[:200]},
+                   "diff": sorted(k for k in set(b0) | set(after)
+                                  if b0.get(k) != after.get(k))[:6]}, fh)
 
 
 def plain(out_json):

@@ -1471,13 +1471,25 @@ def audit01_snapshot_tests():
         bpy.ops.wm.open_mainfile(filepath=os.path.join(nd, "top.blend"),
                                  load_ui=False, use_scripts=False)
         t0 = walk(nd)
-        res = tr.run_test_render(frame=5, timeout=600)
+        # Round 9: in this background session with unbaked disk caches the test
+        # render refuses first (an edit could be pending); the file was just
+        # opened, nothing is pending, so the contained render is then exercised
+        # with that one rule lifted.
+        res_bg = tr.run_test_render(frame=5, timeout=600)
+        real_eb = se.eval_block
+        se.eval_block = lambda *a, **k: None
+        try:
+            res = tr.run_test_render(frame=5, timeout=600)
+        finally:
+            se.eval_block = real_eb
         t1 = walk(nd)
         if safe:
-            add("the test render runs contained (passes, or names missing add-ons)",
-                res.get("status") in ("passed", "unverified"), (res.get("status"),
-                                                               res.get("message")),
-                "passed/unverified")
+            add("the test render refuses in a background session with unbaked "
+                "caches, then (rule lifted) runs contained (passes, or names missing "
+                "add-ons)", res_bg.get("status") == "not run" and
+                res.get("status") in ("passed", "unverified"),
+                (res_bg.get("status"), res.get("status"), res.get("message")),
+                "not run, then passed/unverified")
         else:
             add("the test render doesn't copy a session with unbaked caches on this "
                 "Blender", res.get("status") == "not run" and "rewrite" in
@@ -1617,13 +1629,17 @@ def audit01_snapshot_tests():
             {"setup": {k: sl.get(k) for k in ("ok", "slots", "active", "inactive",
                                               "error")}, "dests": dests},
             "2 slots, ext_missing listed")
-        o9 = _scan(os.path.join(sd9, "slots.blend"), outputs={"manifest.json": ext})
+        o9 = _scan(os.path.join(sd9, "slots.blend"),
+                   args=["--json", "--manifest", "@OUT@/manifest.json"],
+                   outputs={"manifest.json": ext})
         add("round 9: a manifest can't take the name of an inactive cache slot's "
             "missing folder", o9.status == "refused" and not os.path.lexists(ext),
             (o9.status, o9.reason[-140:], os.path.lexists(ext)),
             "refused, nothing at the name")
         okm = os.path.join(sd9, "manifest_ok.json")
-        o9b = _scan(os.path.join(sd9, "slots.blend"), outputs={"manifest.json": okm})
+        o9b = _scan(os.path.join(sd9, "slots.blend"),
+                    args=["--json", "--manifest", "@OUT@/manifest.json"],
+                    outputs={"manifest.json": okm})
         add("round 9 control: the same project's manifest elsewhere is written",
             o9b.status == "scanned" and os.path.isfile(okm),
             (o9b.status, o9b.reason[-140:]), "scanned, written")

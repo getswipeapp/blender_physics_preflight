@@ -11830,10 +11830,17 @@ def test_render_tests():
         except Exception:
             g = {}
         want = "passed" if safe_copy else "not run"
-        add("an unbaked disk cache: %s on Blender %d.%d, and the project stays "
-            "byte-identical" % (want, bpy.app.version[0], bpy.app.version[1]),
+        # AUDIT-01 round 9: in this background child the test render first
+        # refuses (an edit could be pending); the child then lifts that one rule
+        # (its session was just brought up to date) to exercise the render.
+        bg = g.get("background") or {}
+        add("an unbaked disk cache: not run in a background session, then (rule "
+            "lifted) %s on Blender %d.%d, and the project stays byte-identical"
+            % (want, bpy.app.version[0], bpy.app.version[1]),
+            bg.get("status") == "not run" and
             g.get("status") == want and g.get("unchanged") is True and
-            (safe_copy or "Disk Cache" in (g.get("message") or "")), g, want)
+            (safe_copy or "Disk Cache" in (g.get("message") or "")), g,
+            "not run, then " + want)
         # The original GPU-compositor fixture (crashed on GPU-less Windows): a plain
         # render and the test render must agree, so a crash is the scene's, not the
         # copy's.

@@ -296,6 +296,14 @@ def _ns_child(repo, base, mode):
         # Without the power to ignore folder permissions (as an ordinary user
         # has): only then does a 0111 folder refuse to be listed, which is when
         # cleanup used to change its permissions.
+        # The folders above the project (made by the test runner, 0700) must
+        # stay passable once that power is gone: test folders under the temp
+        # folder only.
+        tmproot = os.path.realpath(tempfile.gettempdir())
+        q = os.path.dirname(proj)
+        while q.startswith(tmproot + os.sep):
+            os.chmod(q, stat.S_IMODE(os.stat(q).st_mode) | 0o711)
+            q = os.path.dirname(q)
         dropped = _drop_dac(libc)
         protect.rmtree_force(act)
         mode_after = stat.S_IMODE(os.stat(proj).st_mode)
