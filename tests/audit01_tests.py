@@ -1481,7 +1481,9 @@ def audit01_snapshot_tests():
                 r.get("frames_after") == r.get("frames_before")
         add("in-session: an edit still pending when Failsafe evaluates another scene "
             "deletes no cache frame", kept("pending_evaluate"),
-            (ins.get("pending_evaluate") or {}).get("diff"), "nothing removed")
+            {"diff": (ins.get("pending_evaluate") or {}).get("diff"),
+             "same steps without Failsafe": (ins.get("pending_noop") or {}).get(
+                 "diff")}, "nothing removed")
         add("in-session: an ordinary scan with an edit still pending deletes no cache "
             "frame", kept("pending_scan"),
             (ins.get("pending_scan") or {}).get("diff"), "nothing removed")

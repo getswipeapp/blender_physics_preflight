@@ -72,7 +72,8 @@ def _cleanup_rows(protect, ps, tmp, add):
 
         def reader_then_swap(p):
             res = real_reader(p)
-            if res is not None and p == stale and not swapped:
+            if res is not None and os.path.basename(p) == os.path.basename(stale) \
+                    and not swapped:
                 os.rename(stale, parked)
                 C._project(stale)
                 swapped["before"] = C._snapshot(stale)

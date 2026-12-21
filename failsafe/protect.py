@@ -460,6 +460,46 @@ def _win_hold_dir(path):
     return h, k32
 
 
+def _win_rm_contents(d, dev):
+    clean = True
+    try:
+        names = os.listdir(d)
+    except OSError as exc:
+        _note_left(d, "can't be listed: %s" % _short(exc))
+        return False
+    for n in names:
+        p = os.path.join(d, n)
+        try:
+            st = os.lstat(p)
+            attrs = getattr(st, "st_file_attributes", 0)
+            if link_kind(p) is not None or attrs & 0x400:
+                # A link, junction or any reparse point: remove it, never enter.
+                if stat.S_ISDIR(st.st_mode) or attrs & 0x10:
+                    os.rmdir(p)
+                else:
+                    os.unlink(p)
+                continue
+            if st.st_dev != dev:
+                _note_left(p, "on another volume; not removed")
+                clean = False
+                continue
+            if attrs & 0x1:
+                os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
+            if stat.S_ISDIR(st.st_mode):
+                if not _win_rm_contents(p, dev):
+                    clean = False
+                    continue
+                os.rmdir(p)
+            else:
+                os.unlink(p)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            _note_left(p, _short(exc))
+            clean = False
+    return clean
+
+
 def _rmtree_win(path, want):
     try:
         h, k32 = _win_hold_dir(path)
@@ -479,37 +519,10 @@ def _rmtree_win(path, want):
         if _ident(root) != want or link_kind(path) is not None:
             _note_left(path, "not removed: it is no longer the folder Failsafe made")
             return False
-        clean = True
         # Held: the folder can't be renamed away underneath this walk. Links and
-        # junctions (mounted volumes are junctions too) are removed, never entered.
-        for root_, dirs, files in os.walk(path, topdown=False):
-            for n in files + dirs:
-                p = os.path.join(root_, n)
-                try:
-                    st = os.lstat(p)
-                    linked = link_kind(p) is not None
-                    if linked:
-                        if stat.S_ISDIR(st.st_mode) or \
-                                getattr(st, "st_file_attributes", 0) & 0x10:
-                            os.rmdir(p)
-                        else:
-                            os.unlink(p)
-                        continue
-                    if st.st_dev != root.st_dev:
-                        _note_left(p, "on another volume; not removed")
-                        clean = False
-                        continue
-                    if getattr(st, "st_file_attributes", 0) & 0x1:
-                        os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
-                    if stat.S_ISDIR(st.st_mode):
-                        os.rmdir(p)
-                    else:
-                        os.unlink(p)
-                except FileNotFoundError:
-                    pass
-                except OSError as exc:
-                    _note_left(p, _short(exc))
-                    clean = False
+        # junctions (mounted volumes are junctions too) are removed, never entered:
+        # the walk is Failsafe's own (os.walk enters junctions on Windows).
+        clean = _win_rm_contents(path, root.st_dev)
         if getattr(root, "st_file_attributes", 0) & 0x1:
             try:
                 os.chmod(path, stat.S_IWRITE | stat.S_IREAD)

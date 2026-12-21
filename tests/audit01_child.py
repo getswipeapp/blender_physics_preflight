@@ -488,21 +488,24 @@ def m_insession(d):
         blend = os.path.join(p, "demo.blend")
         bpy.ops.wm.save_as_mainfile(filepath=blend)
         _disk(bpy.data.objects["Emitter"])
-        _play(sc)
         bpy.ops.wm.save_mainfile()
+        # Frames written AFTER the save (a save at frame 1 would itself clear the
+        # frames past it on some builds): the file says frame 1, disk has 1-10.
+        _play(sc)
         return p, blend
 
     for case, run in (
+            ("pending_noop", lambda: None),
             ("pending_evaluate", lambda: se.evaluate(
                 {"Other": [bpy.data.objects["Emitter"]]})),
             ("pending_scan", lambda: engine.run_all(bpy.context))):
         p, blend = build_a(case)
         bpy.ops.wm.open_mainfile(filepath=blend, load_ui=False, use_scripts=False)
-        before = _cache_files(p)          # before Failsafe's first evaluation
-        bpy.data.objects["Emitter"].location.x += 1.0      # pending, not flushed
-        if case == "pending_evaluate":
+        if case != "pending_scan":
             other = bpy.data.scenes.new("Other")
             other.collection.objects.link(bpy.data.objects["Emitter"])
+        before = _cache_files(p)          # before Failsafe's first evaluation
+        bpy.data.objects["Emitter"].location.x += 1.0      # pending, not flushed
         err = None
         try:
             r = run()
