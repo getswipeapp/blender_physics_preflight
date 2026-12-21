@@ -1622,37 +1622,45 @@ def audit01_snapshot_tests():
             reg10 = True
         except Exception:
             pass                       # already registered
-        reported = []
-        # Blender gives operators report() through its own data layer, not as a
-        # Python class attribute: shadow it for this one call, then remove it.
-        had_report = "report" in vars(ops10.FAILSAFE_OT_test_render)
-        real_report = vars(ops10.FAILSAFE_OT_test_render).get("report")
         real_rm = protect.rmtree_force
+        reported = []
+
+        class _Recorder:
+            """Stands in for the operator instance so the operator's own
+            execute() runs unchanged and what it reports is recorded (Blender
+            gives report() through its own data layer; it can't be replaced)."""
+            _show = staticmethod(ops10.FAILSAFE_OT_test_render._show)
+
+            def report(self, lv, msg):
+                reported.append((sorted(lv), msg))
         calls.clear()
         tr2.shutil.copy2 = failing_copy
         protect.rmtree_force = lambda *a, **k: False
-        ops10.FAILSAFE_OT_test_render.report = \
-            lambda self, lv, msg: reported.append((sorted(lv), msg))
         try:
             try:
                 r10 = list(bpy.ops.failsafe.test_render('EXEC_DEFAULT'))
             except Exception as exc:
                 r10 = ["ESCAPED %s: %s" % (type(exc).__name__, exc)]
+            panel_op = getattr(wm, "failsafe_test_render_message", "")
+            calls.clear()
+            try:
+                r10b = sorted(ops10.FAILSAFE_OT_test_render.execute(
+                    _Recorder(), bpy.context))
+            except Exception as exc:
+                r10b = ["ESCAPED %s: %s" % (type(exc).__name__, exc)]
         finally:
             tr2.shutil.copy2 = real_copy2
             protect.rmtree_force = real_rm
-            if had_report:
-                ops10.FAILSAFE_OT_test_render.report = real_report
-            else:
-                try:
-                    del ops10.FAILSAFE_OT_test_render.report
-                except Exception:
-                    pass
         left10 = leftovers()
         panel = getattr(wm, "failsafe_test_render_message", "")
-        named = bool(left10) and all(n in panel for n in left10)
-        shown_a = ("CANCELLED" in r10 and "left in place" in panel and named and
-                   len(reported) == 1 and reported[0][1] == panel and
+        # The real button: its panel text names its own leftover folder. The
+        # operator's execute (second refusal): status-bar text == panel text.
+        named = len(left10) == 2 and \
+            sum(n in panel_op for n in left10) == 1 and \
+            sum(n in panel for n in left10) == 1
+        shown_a = ("CANCELLED" in r10 and "left in place" in panel_op and named and
+                   r10b == ["CANCELLED"] and len(reported) == 1 and
+                   reported[0][1] == panel and "left in place" in panel and
                    reported[0][0] == ["WARNING"])
         for n in left10:                # the real cleanup now; it made them
             fp = os.path.join(protect.work_base(), n)
@@ -1661,8 +1669,9 @@ def audit01_snapshot_tests():
         add("round 10: the test-render button, refused with a throwaway folder it "
             "couldn't remove, shows the leftover and where it is in the panel and "
             "the status bar", shown_a and leftovers() == [],
-            {"op": r10, "left": left10, "panel": panel[-220:],
-             "reported": reported[:1]}, "warning with the folder, both places")
+            {"op": r10, "exec": r10b, "left": left10, "panel": panel_op[-200:],
+             "reported": [(lv, m[-200:]) for lv, m in reported[:1]]},
+            "warning with the folder, both places")
         # (b) A finished job, here really cancelled, whose folder can't be
         # removed; then the operator's own display of passed / failed / crashed /
         # timed-out results carrying a leftover, and a control without one.
