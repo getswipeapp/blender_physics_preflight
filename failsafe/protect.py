@@ -2044,11 +2044,22 @@ class ExportGuard:
         # protected path.
         self.absent = []
         self.files = []      # (folder identity, folded name, path)
+        # Absent folder -> where its path leads now (links above it resolved): the
+        # first missing part of the RESOLVED path is protected too, by the
+        # identity of the folder it would be made in, and the whole chain is
+        # judged again before publication (AUDIT-01 round 8: a link above a
+        # missing cache folder let the manifest take the resolved name).
+        self.chains = {}
         for d in dirs:
             try:
                 st = os.stat(d)
-            except FileNotFoundError:
+            except (FileNotFoundError, NotADirectoryError):
                 self.absent.append(self._absent_entry(d))
+                key = self._chain(d)
+                self.chains[d] = key
+                if key[0] != _norm_path(os.path.abspath(d)) or \
+                        key[1:3] != self.absent[-1][3:5]:
+                    self.absent.append((d, key[0], key[3], key[1], key[2]))
                 continue
             except OSError as exc:
                 raise Refused(R_EXPORT % ("%s can't be checked (%s)" % (d, _short(exc))))
@@ -2092,8 +2103,26 @@ class ExportGuard:
                                           % (d, _short(exc))))
         return (d, _norm_path(d), up, _ident(st), _fold(first))
 
+    @classmethod
+    def _chain(cls, d):
+        """(resolved path, identity of its nearest existing folder, folded first
+        missing part below it, that folder) for absent folder ``d``, every link
+        above it followed."""
+        r = os.path.realpath(d)
+        e = cls._absent_entry(r)
+        return (_norm_path(r), e[3], e[4], e[2])
+
     def revalidate(self):
-        """Every protected folder must still be where, and what, it was."""
+        """Every protected folder must still be where, and what, it was; every
+        absent one still absent, with the same folders (and links) above it."""
+        for d, key in self.chains.items():
+            try:
+                now = self._chain(d)
+            except Refused:
+                now = None
+            if now is None or now[:3] != key[:3]:
+                raise Refused(R_EXPORT % ("the folders above %s changed since the "
+                                          "project was inspected" % d))
         for ident, d in self.dirs.items():
             try:
                 now = _ident(os.stat(d))
@@ -2177,6 +2206,14 @@ class ExportGuard:
         folder's nearest existing parent, judged by the identity it had at
         inspection AND by what its path is now."""
         n = _fold(name)
+        for d, key in self.chains.items():
+            try:
+                now = self._chain(d)
+            except Refused:
+                now = None
+            if now is None or now[:3] != key[:3]:
+                raise Refused(R_EXPORT % ("the folders above %s changed since the "
+                                          "project was inspected" % d))
         for d, _nd, up, up_ident, first in self.absent:
             if n != first:
                 continue

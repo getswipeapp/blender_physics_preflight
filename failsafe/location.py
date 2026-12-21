@@ -95,6 +95,25 @@ def _rel(p):
     return None
 
 
+def _escaped(p):
+    """True for a path inside the throwaway folder but OUTSIDE the padded mirror:
+    a ``//..`` path that climbed further than the padding. It has no original
+    location Failsafe can name, so every question about it is unanswerable
+    (UNKNOWN), never answered about the throwaway folder (AUDIT-01 round 8)."""
+    if _MAP is None or not p:
+        return False
+    n = _norm(p)
+    inside_work = any(n == w or n.startswith(w.rstrip(os.sep) + os.sep)
+                      for w in _MAP["local"])
+    return inside_work and _rel(p) is None
+
+
+def _mappable(p):
+    if _escaped(p):
+        raise OSError("%s can't be mapped to a location outside the protected scan"
+                      % p)
+
+
 def _is_mirrored(rel):
     if rel == os.pardir or rel.startswith(os.pardir + os.sep):
         return False
@@ -193,6 +212,7 @@ def writable(path):
     """``os.access(path, W_OK)`` for the original location."""
     if _MAP is None:
         return os.access(path, os.W_OK)
+    _mappable(path)
     a = _ask({"q": "w_ok", "path": to_original(path)})
     if not isinstance(a.get("w_ok"), bool):
         raise OSError("no answer about %s" % to_original(path))
@@ -203,6 +223,7 @@ def disk_free(path):
     """``shutil.disk_usage(path).free`` for the original location."""
     if _MAP is None:
         return shutil.disk_usage(path).free
+    _mappable(path)
     a = _ask({"q": "free", "path": to_original(path)})
     if not isinstance(a.get("free"), int):
         raise OSError("no answer about %s" % to_original(path))
@@ -249,7 +270,9 @@ def answer(q):
 
 # ------------------------------------------------------- reads of the originals
 def _local(p):
-    """True when ``p`` is inside the throwaway folder (read it directly)."""
+    """True when ``p`` is inside the throwaway folder (read it directly). A path
+    that escaped the padded mirror is an error, not a local read."""
+    _mappable(p)
     n = _norm(p)
     return any(n == w or n.startswith(w.rstrip(os.sep) + os.sep) for w in _MAP["local"])
 
@@ -284,6 +307,7 @@ def islink(p):
     """Is the ORIGINAL of ``p`` a link? (the mirror has none)."""
     if _MAP is None:
         return os.path.islink(p)
+    _mappable(p)
     return _remote({"q": "islink", "path": to_original(p)}, "v", bool)
 
 
@@ -291,6 +315,7 @@ def nlink(p):
     """The ORIGINAL's link count (0 when unknown)."""
     if _MAP is None:
         return getattr(os.stat(p, follow_symlinks=False), "st_nlink", 0)
+    _mappable(p)
     return _remote({"q": "nlink", "path": to_original(p)}, "v", int)
 
 
@@ -313,7 +338,11 @@ def read(p, limit=1 << 20):
 
 def sha256(p):
     """(hex, size) of a file read whole, or None when it can't be read."""
-    if _MAP is None or _local(p):
+    try:
+        local = _MAP is None or _local(p)
+    except OSError:
+        return None
+    if local:
         from .manifest import sha256_file
         return sha256_file(p)
     try:

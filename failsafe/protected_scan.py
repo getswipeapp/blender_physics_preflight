@@ -363,7 +363,12 @@ def build(top, blender, version, timeout=INSPECT_TIMEOUT, inspect=None):
     """Walk the library closure of ``top`` and build its mirror. Returns a
     Project, or raises protect.Refused (the throwaway folder is removed then)."""
     protect.require(blender, version)
-    top = os.path.realpath(top)
+    # The path AS GIVEN (links in it kept), not its real path: Blender resolves
+    # every ``//`` path, default cache name and output folder against the name it
+    # opened, so the mirror keeps those names (AUDIT-01 round 8: a .blend opened
+    # through a link uses the link's folder and name). Identity checks still use
+    # the real files.
+    top = os.path.normpath(os.path.abspath(top))
     work = protect.new_workdir("scan")
     proj = Project(work, top)
     try:
@@ -386,6 +391,9 @@ def _cache_dir(holder, raw, where, needs_relative=True):
     return p
 
 
+MIRROR_PAD = 8
+
+
 def _note(proj, d):
     d = os.path.normpath(d)
     if d not in proj.dir_states:
@@ -394,7 +402,7 @@ def _note(proj, d):
 
 def _build(proj, top, blender, timeout, inspect):
     queue = [top]
-    ids = set()
+    ids = {}                # identity -> the name it was reached by
     caches, inputs = set(), set()
     dests = set()           # every named cache folder, existing or not
     n = 0
@@ -405,8 +413,14 @@ def _build(proj, top, blender, timeout, inspect):
         except OSError as exc:
             raise protect.Refused(protect.R_MISSING_LIB % ("%s: %s" % (f, exc)))
         if protect._ident(st) in ids:
+            if os.path.normcase(ids[protect._ident(st)]) != os.path.normcase(f):
+                # One .blend reached by two names: Blender would treat them as
+                # two libraries with different cache names. Ambiguous: refuse.
+                raise protect.Refused(protect.R_LINK % (
+                    "the same file is reached by two names (%s and %s)"
+                    % (ids[protect._ident(st)], f)))
             continue
-        ids.add(protect._ident(st))
+        ids[protect._ident(st)] = f
         if len(proj.files) >= protect.MAX_CLOSURE_FILES:
             raise protect.Refused(protect.R_TOO_MANY % protect.MAX_CLOSURE_FILES)
         proj.files.append(f)
@@ -434,17 +448,31 @@ def _build(proj, top, blender, timeout, inspect):
                 raise protect.Refused(protect.R_ABS_LIB % raw)
             if not os.path.isfile(p):
                 raise protect.Refused(protect.R_MISSING_LIB % p)
-            queue.append(os.path.realpath(p))
+            queue.append(p)          # by the name the holder uses
         stem = os.path.splitext(os.path.basename(f))[0]
+        top_stem = os.path.splitext(os.path.basename(top))[0]
         for c in res.get("caches") or []:
             kind, where = c.get("kind"), c.get("where", "")
             if kind == "point":
-                if not c.get("disk"):
-                    continue
                 if c.get("external"):
+                    # An external cache is read from its folder whether or not
+                    # the disk-cache option is on: always protected (and held to
+                    # the relative-path rule).
                     d = _cache_dir(f, c.get("dir") or "", where)
+                elif not c.get("disk"):
+                    continue
                 else:
                     d = os.path.join(os.path.dirname(f), "blendcache_" + stem)
+                    if f != top:
+                        # A linked object's disk cache is named after the file
+                        # that links it (library path off), or after the name
+                        # the library is linked by (on): protect both.
+                        for alt in (os.path.join(os.path.dirname(top),
+                                                 "blendcache_" + top_stem),):
+                            _note(proj, alt)
+                            dests.add(os.path.normpath(alt))
+                            if os.path.isdir(alt):
+                                caches.add(os.path.normpath(alt))
             elif kind == "fluid":
                 d = _cache_dir(f, c.get("dir") or "", where)
             elif kind == "bake":
@@ -455,10 +483,16 @@ def _build(proj, top, blender, timeout, inspect):
                     if os.path.isdir(d):
                         caches.add(os.path.normpath(d))
                 if not c.get("dirs"):
-                    dd = os.path.normpath(os.path.join(os.path.dirname(f),
-                                                       stem + "_bake"))
-                    _note(proj, dd)
-                    dests.add(dd)
+                    # No folder set: Blender bakes into
+                    # //blendcache_<file>/<object>_<modifier> (and older builds
+                    # used <file>_bake): protect both, copy what exists.
+                    for dd in (os.path.join(os.path.dirname(f), stem + "_bake"),
+                               os.path.join(os.path.dirname(f), "blendcache_" + stem)):
+                        dd = os.path.normpath(dd)
+                        _note(proj, dd)
+                        dests.add(dd)
+                        if os.path.isdir(dd) and dd.endswith("blendcache_" + stem):
+                            caches.add(dd)
                 # A bake with no folder set uses one Blender names after the file
                 # next to it; copy every candidate.
                 for d in glob.glob(os.path.join(glob.escape(os.path.dirname(f)),
@@ -469,8 +503,9 @@ def _build(proj, top, blender, timeout, inspect):
             elif kind == "ocean":
                 if not c.get("cached") and not c.get("dir"):
                     continue
-                d = _cache_dir(f, c.get("dir") or "", where) if c.get("cached") else \
-                    protect.rel_resolve(f, c.get("dir") or "")
+                # A named Ocean folder is held to the relative-path rule whether
+                # or not caching is on (an absolute one is refused).
+                d = _cache_dir(f, c.get("dir") or "", where)
                 if d is None:
                     continue
             else:
@@ -521,7 +556,11 @@ def _build(proj, top, blender, timeout, inspect):
     # folder, where location.py maps it back to the original.
     depth = len([c for c in os.path.splitdrive(proj.root)[1].replace("\\", "/")
                  .split("/") if c])
-    proj.mirror = os.path.join(proj.base, *(["d"] * depth)) if depth else proj.base
+    # Padded further than the root's own depth (MIRROR_PAD more levels), so a
+    # path that climbs past the top of the drive (where Blender stops) still
+    # lands inside the mirror and maps back to the drive's top; anything that
+    # climbs further can't be mapped and is UNKNOWN (location._escaped).
+    proj.mirror = os.path.join(proj.base, *(["d"] * (depth + MIRROR_PAD)))
     for f in proj.files + proj.inputs:
         sig, h = protect.copy_checked(f, os.path.join(proj.mirror,
                                                       os.path.relpath(f, proj.root)))
