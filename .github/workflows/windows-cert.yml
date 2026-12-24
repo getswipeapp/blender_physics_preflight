@@ -11,6 +11,7 @@ name: Windows Certification
 # again from the feature branch, temporarily re-add:
 #   push: { branches: [failsafe-expanded-hardening] }
 on:
+  push: { branches: [win-ci-a01-b02] }
   workflow_dispatch:
 
 permissions:
