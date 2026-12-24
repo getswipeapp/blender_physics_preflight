@@ -9493,7 +9493,7 @@ def guard02r_tests():
     # 7: snapshot refused -> no process at all, cause named
     calls = []
     real_ws = se.write_snapshot
-    se.write_snapshot = lambda path: (_ for _ in ()).throw(RuntimeError("disk full"))
+    se.write_snapshot = lambda path, data: (_ for _ in ()).throw(RuntimeError("disk full"))
     try:
         r = se.evaluate(req, runner=lambda argv, t: calls.append(1) or "")
     finally:
@@ -11748,9 +11748,10 @@ def test_render_tests():
             "every file, incl. the baked cache)", r.get("unchanged") is True,
             r.get("diff"), [])
         w = m.get("written") or []
-        add("it wrote its frame and the File Output into the throwaway folder",
-            "frame_.png" in w and any(x.startswith("file_output") for x in w), w,
-            "frame + File Output")
+        add("it writes one PNG frame and disables compositor File Output in the copy",
+            w == ["frame_.png"] and any(x.startswith("File Output") and "disabled" in x
+                                        for x in m.get("redirected", [])), (w, m.get("redirected")),
+            "frame only, explicit File Output exclusion")
         plain_clean = os.path.join(d, "plain_clean")
         shutil.copytree(clean, plain_clean)
         pj2 = os.path.join(d, "plain_clean.json")

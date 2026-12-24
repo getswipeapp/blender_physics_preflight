@@ -150,11 +150,12 @@ def audit01_unit_tests():
             and protect.rel_resolve(h, "") is None,
             protect.rel_resolve(h, "//../lib/x.blend"), "resolved / None")
         # copy_checked
+        copy_root = protect.new_workdir("copycontrol")
         src = os.path.join(tmp, "src.bin")
         with open(src, "wb") as fh:
             fh.write(os.urandom(3 << 20))
-        sig, sha = protect.copy_checked(src, os.path.join(tmp, "c", "dst.bin"))
-        with open(os.path.join(tmp, "c", "dst.bin"), "rb") as fh:
+        sig, sha = protect.copy_checked(src, os.path.join(copy_root, "c", "dst.bin"))
+        with open(os.path.join(copy_root, "c", "dst.bin"), "rb") as fh:
             same = hashlib.sha256(fh.read()).hexdigest() == sha
         with open(src, "rb") as fh:
             same = same and hashlib.sha256(fh.read()).hexdigest() == sha
@@ -173,10 +174,10 @@ def audit01_unit_tests():
             # a nanosecond mtime couldn't be restored exactly (CI, 5.0.1 macOS).
             # Anyone rewriting a file can pick such a time just as easily.
             os.utime(f, ns=(1700000000 * 10**9, 1700000000 * 10**9))
-        proj = ps.Project(os.path.join(tmp, "pjw"), bf)
-        proj.sigs[bf] = protect.copy_checked(bf, os.path.join(tmp, "pjw", "a.blend"))[0]
+        proj = ps.Project(os.path.join(copy_root, "pjw"), bf)
+        proj.sigs[bf] = protect.copy_checked(bf, os.path.join(copy_root, "pjw", "a.blend"))[0]
         proj.tree_sigs[os.path.join(pj, "cache")] = protect.mirror_tree(
-            os.path.join(pj, "cache"), os.path.join(tmp, "pjw", "cache"))
+            os.path.join(pj, "cache"), os.path.join(copy_root, "pjw", "cache"))
         clean = proj.changed()
 
         meta_diag = []
@@ -308,7 +309,7 @@ def audit01_unit_tests():
             return real_read(fd, k)
         os.read = racing_read
         try:
-            protect.copy_checked(src, os.path.join(tmp, "c", "race.bin"), retries=0)
+            protect.copy_checked(src, os.path.join(copy_root, "c", "race.bin"), retries=0)
             race = "copied"
         except protect.Refused as exc:
             race = exc.reason
@@ -328,15 +329,15 @@ def audit01_unit_tests():
         except (OSError, NotImplementedError):
             can_link = False
         if can_link:
-            sigs = protect.mirror_tree(t, os.path.join(tmp, "m1"))
-            ok = os.path.isfile(os.path.join(tmp, "m1", "lnk", "f")) and \
-                not os.path.islink(os.path.join(tmp, "m1", "lnk")) and \
+            sigs = protect.mirror_tree(t, os.path.join(copy_root, "m1"))
+            ok = os.path.isfile(os.path.join(copy_root, "m1", "lnk", "f")) and \
+                not os.path.islink(os.path.join(copy_root, "m1", "lnk")) and \
                 os.path.join("lnk", "f") in sigs
             add("mirror_tree copies a linked folder as real files", ok,
                 sorted(sigs), "lnk/f a real file")
             os.symlink(os.path.join(t, "nowhere"), os.path.join(t, "dangling"))
             try:
-                protect.mirror_tree(t, os.path.join(tmp, "m2"))
+                protect.mirror_tree(t, os.path.join(copy_root, "m2"))
                 r = "copied"
             except protect.Refused as exc:
                 r = exc.reason
@@ -344,7 +345,7 @@ def audit01_unit_tests():
             os.remove(os.path.join(t, "dangling"))
             os.symlink(t, os.path.join(t, "real", "loop"), target_is_directory=True)
             try:
-                protect.mirror_tree(t, os.path.join(tmp, "m3"))
+                protect.mirror_tree(t, os.path.join(copy_root, "m3"))
                 r = "copied"
             except protect.Refused as exc:
                 r = exc.reason
@@ -353,6 +354,7 @@ def audit01_unit_tests():
             for lbl in ("mirror_tree copies a linked folder as real files",
                         "a dangling link refuses", "a link cycle refuses"):
                 add(lbl + " (n/a: this account can't make links)", True, "n/a", "n/a")
+        protect.rmtree_force(copy_root)
         # rmtree_force: read-only files and folders
         # Made the way Failsafe makes its own sub-folders (round 9: cleanup
         # removes only a folder whose identity it recorded at creation).
@@ -1466,12 +1468,12 @@ def audit01_snapshot_tests():
         real_ws = se.write_snapshot
         swapped = []
 
-        def swap_then_save(path):
+        def swap_then_save(path, data):
             wd = os.path.dirname(path)
             os.rename(wd, wd + "_aside")
             os.symlink(decoy, wd)
             swapped.append(wd)
-            return real_ws(path)
+            return real_ws(path, data)
         mark = list(protect.CLEANUP_LEFT)
         if os.name == "nt":
             # Making links needs a privilege the Windows runners don't give;

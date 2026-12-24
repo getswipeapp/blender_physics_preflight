@@ -38,18 +38,9 @@ from . import protect
 
 INSPECT_TIMEOUT = 300
 
-# Runs in a contained Blender on a COPY of one .blend. Plain Python + bpy; its
-# only input is a JSON file named after "--".
-_INSPECT = r'''
-import json, os, sys, traceback
-import bpy
-P = json.load(open(sys.argv[sys.argv.index("--") + 1], encoding="utf-8"))
-res = {"ok": False}
-try:
-    r = bpy.ops.wm.open_mainfile(filepath=P["copy"], load_ui=False, use_scripts=False)
-    if "FINISHED" not in r:
-        raise RuntimeError("could not open (result: %s)" % ", ".join(sorted(r)))
-    res["open"] = sorted(r)
+def describe(bpy):
+    """The same declarative dependency inventory for saved and live files."""
+    res = {}
     res["libraries"] = [{"filepath": l.filepath,
                          "parent": bool(getattr(l, "parent", None))}
                         for l in bpy.data.libraries]
@@ -99,9 +90,31 @@ try:
                                "cached": bool(getattr(md, "is_cached", False))})
             if md.type == "MESH_CACHE" and md.filepath:
                 inputs.append(md.filepath)
+            if md.type == "MULTIRES" and getattr(md, "filepath", ""):
+                inputs.append(md.filepath)
+    for scene in bpy.data.scenes:
+        if scene.library is not None:
+            continue
+        pc = getattr(getattr(scene, "rigidbody_world", None), "point_cache", None)
+        if pc is not None:
+            for sl in list(getattr(pc, "point_caches", None) or []) or [pc]:
+                caches.append({"kind": "point", "where": scene.name,
+                               "disk": bool(sl.use_disk_cache),
+                               "external": bool(getattr(sl, "use_external", False)),
+                               "dir": sl.filepath})
     for cf in bpy.data.cache_files:
         if cf.library is None and cf.filepath:
             inputs.append(cf.filepath)
+            inputs.extend(layer.filepath for layer in getattr(cf, "layers", ())
+                          if getattr(layer, "filepath", ""))
+    assets = []
+    for attr in ("images", "movieclips", "sounds", "fonts", "volumes", "texts"):
+        for item in getattr(bpy.data, attr, ()):
+            raw = getattr(item, "filepath", "")
+            if item.library is None and raw and not getattr(item, "packed_file", None) and (
+                    raw.startswith("//") or os.path.isabs(raw)):
+                assets.append(raw)
+    res["assets"] = assets
     res["caches"] = caches
     res["inputs"] = inputs
     rows = set()
@@ -119,12 +132,27 @@ try:
         except Exception:
             pass
     res["path_props"] = sorted(rows)
+    return res
+
+
+# Runs in a contained Blender on a COPY of one .blend. Plain Python + bpy; its
+# only input is a JSON file named after "--".
+_INSPECT = r'''
+import json, os, sys, traceback
+import bpy
+P = json.load(open(sys.argv[sys.argv.index("--") + 1], encoding="utf-8"))
+res = {"ok": False}
+try:
+    r = bpy.ops.wm.open_mainfile(filepath=P["copy"], load_ui=False, use_scripts=False)
+    if "FINISHED" not in r:
+        raise RuntimeError("could not open (result: %s)" % ", ".join(sorted(r)))
+    res["open"] = sorted(r)
+    res.update(describe(bpy))
     res["ok"] = True
 except Exception as exc:
     res["error"] = "%s: %s" % (type(exc).__name__, exc)
     res["trace"] = traceback.format_exc()[-1500:]
-with open(P["out"], "w", encoding="utf-8") as fh:
-    json.dump(res, fh)
+print("\n<<FAILSAFE_INSPECT>>" + json.dumps(res) + "<<END_INSPECT>>", flush=True)
 '''
 
 # Runs in a contained Blender that has the MIRROR's top file open. It imports the
@@ -135,7 +163,8 @@ import json, sys
 P = json.load(open(sys.argv[sys.argv.index("--") + 1], encoding="utf-8"))
 sys.path.insert(0, P["code"])
 import bpy
-from failsafe import location as _l, cli as _c
+from failsafe import location as _l, cli as _c, manifest as _m
+_m._CAPTURE = []
 _l.set_map(P["mirror_root"], P["original_root"], P["mirror_top"], P["original_top"],
            P["mirrored"], P["facts"], P["mirror_base"])
 try:
@@ -143,7 +172,8 @@ try:
     _out = _l.display(_out)
 except Exception as _exc:
     _code, _out = 3, "Failsafe internal error: %s" % _exc
-print("\n<<FAILSAFE_PROTECTED_START>>" + json.dumps({"exit": _code, "out": _out}) +
+print("\n<<FAILSAFE_PROTECTED_START>>" + json.dumps({"exit": _code, "out": _out,
+        "manifest": _m._CAPTURE[0] if len(_m._CAPTURE) == 1 else None}) +
       "<<FAILSAFE_PROTECTED_END>>")
 sys.stdout.flush()
 '''
@@ -236,6 +266,7 @@ class Project:
         self.base = os.path.join(work, "m")
         self.mirror = None     # the root's copy: base padded by the root's depth
         self.mirror_top = None
+        self.assets = set()
         self.sigs = {}         # original path -> content signature at copy time
         self.inspected = {}    # original .blend -> SHA-256 of the copy inspected
         self.tree_sigs = {}    # original cache folder -> {rel: signature}
@@ -376,18 +407,25 @@ def _run_inspect(blender, original, work, n, timeout):
         cp = os.path.join(d, "copy.blend")
         _sig, sha = protect.copy_checked(original, cp)
         payload = os.path.join(d, "payload.json")
-        out = os.path.join(d, "result.json")
-        protect.held_write(payload, json.dumps({"copy": cp, "out": out}).encode(
+        import inspect
+        program = inspect.getsource(describe) + "\n" + _INSPECT
+        protect.held_write(payload, json.dumps({"copy": cp}).encode(
             "utf-8"))
         tmp = os.path.join(d, "tmp")
         protect.verify_held(d)
         protect.verify_held(work)
         r = protect.run([blender, "-b", "--factory-startup", "-Y", "--python-expr",
-                         _INSPECT, "--", payload], [d], timeout,
+                         program, "--", payload], [d], timeout,
                         env=dict(os.environ, TMPDIR=tmp, TEMP=tmp, TMP=tmp))
         try:
-            with open(out, encoding="utf-8") as fh:
-                res = json.load(fh)
+            protect.verify_tree(d)
+            if r.rc != 0 or r.timed_out:
+                raise ValueError("inspection failed")
+            text = r.out.decode("utf-8", "replace")
+            start, marker, raw = text.rpartition("<<FAILSAFE_INSPECT>>")
+            if not marker or "<<END_INSPECT>>" not in raw:
+                raise ValueError("incomplete inspection")
+            res = json.loads(raw.partition("<<END_INSPECT>>")[0])
         except (OSError, ValueError):
             res = {"ok": False, "error": "no result (exit %s%s)" % (
                 r.rc, ", timed out" if r.timed_out else "")}
@@ -448,8 +486,7 @@ def _note(proj, d):
 def _build(proj, top, blender, timeout, inspect):
     queue = [top]
     ids = {}                # identity -> the name it was reached by
-    caches, inputs = set(), set()
-    dests = set()           # every named cache folder, existing or not
+    answers = {}
     n = 0
     while queue:
         f = queue.pop(0)
@@ -494,8 +531,81 @@ def _build(proj, top, blender, timeout, inspect):
             if not os.path.isfile(p):
                 raise protect.Refused(protect.R_MISSING_LIB % p)
             queue.append(p)          # by the name the holder uses
+        answers[f] = res
+    # No inventory depends on the traversal order. All holders are known.
+    _declarations(proj, top, answers)
+    for asset in proj.assets:
+        protect.check_fs(os.path.dirname(asset), asset)
+        proj.sigs[asset] = protect.content_sig(asset)
+    allp = [os.path.dirname(f) for f in proj.files] + proj.caches + \
+        [os.path.dirname(i) for i in proj.inputs]
+    try:
+        proj.root = os.path.commonpath(allp)
+    except ValueError:
+        raise protect.Refused(protect.R_DRIVES)
+    for p in proj.files + proj.caches + proj.inputs:
+        protect.check_fs(p if os.path.isdir(p) else os.path.dirname(p), p)
+    # A named cache folder that doesn't exist yet: its nearest existing folder
+    # must be on a supported file system too (Blender would create it there).
+    # A link at the name that leads nowhere (yet) counts as missing: what is
+    # checked is the nearest existing folder of where it LEADS (AUDIT-01 round 9:
+    # a dangling link to a ramfs folder was accepted).
+    for d in proj.cache_dests:
+        if not os.path.exists(d):
+            protect.check_fs(d, d)
+    protect.check_fs(proj.work, "Failsafe's throwaway folder (%s)" % proj.work)
+    protect.overlap_check(proj.files + proj.caches + proj.inputs, [proj.work])
+    total = 0
+    for f in proj.files + proj.inputs:
+        total += os.path.getsize(f)
+    for c in proj.caches:
+        seen = set()
+        for dp, _dns, fns in os.walk(c, followlinks=True):
+            key = protect._ident(os.stat(dp))
+            if key in seen:
+                _dns[:] = []
+                continue
+            seen.add(key)
+            for fn in fns:
+                try:
+                    total += os.path.getsize(os.path.join(dp, fn))
+                except OSError:
+                    pass
+            if total > protect.MAX_CLOSURE_BYTES:
+                break
+    if total > protect.MAX_CLOSURE_BYTES:
+        raise protect.Refused(protect.R_TOO_BIG % (protect.MAX_CLOSURE_BYTES // 1024 ** 3))
+    proj.bytes = total
+    # Pad the mirror root as deep as the original root, so a relative path that
+    # climbs above the project (``//../../x``) still resolves inside the throwaway
+    # folder, where location.py maps it back to the original.
+    depth = len([c for c in os.path.splitdrive(proj.root)[1].replace("\\", "/")
+                 .split("/") if c])
+    # Padded further than the root's own depth (MIRROR_PAD more levels), so a
+    # path that climbs past the top of the drive (where Blender stops) still
+    # lands inside the mirror and maps back to the drive's top; anything that
+    # climbs further can't be mapped and is UNKNOWN (location._escaped).
+    proj.mirror = os.path.join(proj.base, *(["d"] * (depth + MIRROR_PAD)))
+    for f in proj.files + proj.inputs:
+        sig, h = protect.copy_checked(f, os.path.join(proj.mirror,
+                                                      os.path.relpath(f, proj.root)))
+        # Bind what was inspected to what is scanned: the .blend copied into the
+        # mirror must be byte-for-byte the one whose libraries and caches were
+        # listed (no hash recorded = not inspected = refuse).
+        if f in proj.files and proj.inspected.get(f) != h:
+            raise protect.Refused(protect.R_CHANGED % f)
+        proj.sigs[f] = sig
+    for c in proj.caches:
+        proj.tree_dirs[c] = sub_dirs(c)
+        proj.tree_sigs[c] = protect.mirror_tree(
+            c, os.path.join(proj.mirror, os.path.relpath(c, proj.root)), notes=proj.links)
+    proj.mirror_top = os.path.join(proj.mirror, os.path.relpath(top, proj.root))
+
+
+def _declarations(proj, top, answers):
+    caches, inputs, dests = set(), set(), set()
+    for f, res in answers.items():
         stem = os.path.splitext(os.path.basename(f))[0]
-        top_stem = os.path.splitext(os.path.basename(top))[0]
         for c in res.get("caches") or []:
             kind, where = c.get("kind"), c.get("where", "")
             if kind == "point":
@@ -515,10 +625,9 @@ def _build(proj, top, blender, timeout, inspect):
                         # Every .blend on the way counts: a library linked
                         # through another library (top -> mid -> child) names
                         # it after the one in between (AUDIT-01 round 10).
-                        for alt in [os.path.join(
-                                os.path.dirname(g), "blendcache_" +
-                                os.path.splitext(os.path.basename(g))[0])
-                                for g in proj.files if g != f]:
+                        for alt in {os.path.join(os.path.dirname(g), "blendcache_" + name)
+                                    for g in proj.files
+                                    for name in (stem, os.path.splitext(os.path.basename(g))[0])}:
                             _note(proj, alt)
                             dests.add(os.path.normpath(alt))
                             if os.path.isdir(alt):
@@ -559,16 +668,31 @@ def _build(proj, top, blender, timeout, inspect):
                 if d is None:
                     continue
             else:
-                continue
+                raise protect.Refused(protect.R_INSPECT % ("unknown simulation: %s" % kind))
             if d:
                 _note(proj, d)
                 dests.add(os.path.normpath(d))
             if d and os.path.isdir(d):
                 caches.add(os.path.normpath(d))
+        for raw in res.get("assets") or []:
+            p = protect.rel_resolve(f, raw)
+            if p is None:
+                p = os.path.normpath(raw) if os.path.isabs(raw) else None
+            if not p:
+                raise protect.Refused(protect.R_INSPECT % ("ambiguous asset: " + raw))
+            if os.path.isfile(p):
+                proj.assets.add(p)
+            else:
+                dests.add(p)
         for raw in res.get("inputs") or []:
             p = protect.rel_resolve(f, raw)
             if p is None:
-                continue
+                if not os.path.isabs(raw):
+                    raise protect.Refused(protect.R_INSPECT % ("ambiguous input: " + raw))
+                p = os.path.normpath(raw)
+                if os.path.isfile(p):
+                    proj.assets.add(p)
+                    continue
             if os.path.isfile(p):
                 inputs.add(os.path.normpath(p))
             else:
@@ -585,63 +709,44 @@ def _build(proj, top, blender, timeout, inspect):
         c != o and c.startswith(o.rstrip(os.sep) + os.sep) for o in cl)]
     proj.inputs = sorted(i for i in inputs if not any(
         i.startswith(c.rstrip(os.sep) + os.sep) for c in proj.caches))
-    allp = [os.path.dirname(f) for f in proj.files] + proj.caches + \
-        [os.path.dirname(i) for i in proj.inputs]
-    try:
-        proj.root = os.path.commonpath(allp)
-    except ValueError:
-        raise protect.Refused(protect.R_DRIVES)
-    for p in proj.files + proj.caches + proj.inputs:
-        protect.check_fs(p if os.path.isdir(p) else os.path.dirname(p), p)
-    # A named cache folder that doesn't exist yet: its nearest existing folder
-    # must be on a supported file system too (Blender would create it there).
-    # A link at the name that leads nowhere (yet) counts as missing: what is
-    # checked is the nearest existing folder of where it LEADS (AUDIT-01 round 9:
-    # a dangling link to a ramfs folder was accepted).
-    for d in proj.cache_dests:
-        if not os.path.exists(d):
-            protect.check_fs(d, d)
-    protect.check_fs(proj.work, "Failsafe's throwaway folder (%s)" % proj.work)
-    protect.overlap_check(proj.files + proj.caches + proj.inputs, [proj.work])
-    total = 0
-    for f in proj.files + proj.inputs:
-        total += os.path.getsize(f)
-    for c in proj.caches:
-        for dp, _dns, fns in os.walk(c, followlinks=True):
-            for fn in fns:
-                try:
-                    total += os.path.getsize(os.path.join(dp, fn))
-                except OSError:
-                    pass
-            if total > protect.MAX_CLOSURE_BYTES:
-                break
-    if total > protect.MAX_CLOSURE_BYTES:
-        raise protect.Refused(protect.R_TOO_BIG % (protect.MAX_CLOSURE_BYTES // 1024 ** 3))
-    proj.bytes = total
-    # Pad the mirror root as deep as the original root, so a relative path that
-    # climbs above the project (``//../../x``) still resolves inside the throwaway
-    # folder, where location.py maps it back to the original.
-    depth = len([c for c in os.path.splitdrive(proj.root)[1].replace("\\", "/")
-                 .split("/") if c])
-    # Padded further than the root's own depth (MIRROR_PAD more levels), so a
-    # path that climbs past the top of the drive (where Blender stops) still
-    # lands inside the mirror and maps back to the drive's top; anything that
-    # climbs further can't be mapped and is UNKNOWN (location._escaped).
-    proj.mirror = os.path.join(proj.base, *(["d"] * (depth + MIRROR_PAD)))
-    for f in proj.files + proj.inputs:
-        sig, h = protect.copy_checked(f, os.path.join(proj.mirror,
-                                                      os.path.relpath(f, proj.root)))
-        # Bind what was inspected to what is scanned: the .blend copied into the
-        # mirror must be byte-for-byte the one whose libraries and caches were
-        # listed (no hash recorded = not inspected = refuse).
-        if f in proj.files and proj.inspected.get(f) != h:
-            raise protect.Refused(protect.R_CHANGED % f)
-        proj.sigs[f] = sig
-    for c in proj.caches:
-        proj.tree_dirs[c] = sub_dirs(c)
-        proj.tree_sigs[c] = protect.mirror_tree(
-            c, os.path.join(proj.mirror, os.path.relpath(c, proj.root)), notes=proj.links)
-    proj.mirror_top = os.path.join(proj.mirror, os.path.relpath(top, proj.root))
+
+
+def session_guard():
+    """Supplement the manifest upload list with every declared location.
+    Indirect libraries can be only partially loaded in the live session.
+    Inspect their saved closure separately or decline this export."""
+    import bpy
+    top = bpy.data.filepath
+    if not top:
+        raise protect.Refused("save the project before exporting its dependencies")
+    top = os.path.abspath(top)
+    live = describe(bpy)
+    unknown = unclassified(live["path_props"])
+    if unknown:
+        raise protect.Refused(protect.R_PATHPROPS % ", ".join(unknown[:6]))
+    proj = Project("", top)
+    proj.files.append(top)
+    files, dirs = set(), set()
+    if live["libraries"]:
+        saved = build(top, bpy.app.binary_path, tuple(bpy.app.version))
+        try:
+            for lib in live["libraries"]:
+                if not lib["parent"] and protect.rel_resolve(top, lib["filepath"]) not in saved.files:
+                    raise protect.Refused("the linked file list has unsaved changes")
+            if saved.changed():
+                raise protect.Refused("the linked files changed during export")
+            files.update(saved.files + saved.inputs)
+            files.update(saved.assets)
+            dirs.update(saved.cache_dests)
+            proj.files = list(saved.files)
+        finally:
+            if not saved.cleanup():
+                raise protect.Refused("couldn't remove the inspection copy at " + saved.work)
+    _declarations(proj, top, {top: live})
+    files.update(proj.files + proj.inputs)
+    files.update(proj.assets)
+    dirs.update(proj.cache_dests)
+    return files, dirs
 
 
 def _copy_code(work):
@@ -755,7 +860,7 @@ def _scan_project(proj, blender, args, timeout, facts, outputs, t0):
         # one that doesn't exist yet (AUDIT-01 closure review): the manifest
         # may not take its name.
         guard = protect.ExportGuard(
-            list(proj.files) + list(proj.inputs),
+            list(proj.files) + list(proj.inputs) + list(proj.assets),
             list(proj.caches) + [d for d in getattr(proj, "cache_dests", [])
                                  if d not in proj.caches] + [proj.work])
         for dst in (outputs or {}).values():
@@ -784,7 +889,7 @@ def _scan_project(proj, blender, args, timeout, facts, outputs, t0):
         # The contained Blender reaches the throwaway folder by NAME: it must
         # still be the folder made (no link or other folder put there), right
         # before, and right after (AUDIT-01 round 10).
-        protect.verify_held(proj.work)
+        protect.verify_tree(proj.work)
         r = protect.run(argv, [proj.work], timeout,
                         env=dict(os.environ, TMPDIR=tmp, TEMP=tmp, TMP=tmp),
                         oracle=location.answer)
@@ -796,7 +901,7 @@ def _scan_project(proj, blender, args, timeout, facts, outputs, t0):
              "files": len(proj.files), "caches": len(proj.caches)}
     ch = proj.changed()
     try:
-        protect.verify_held(proj.work)
+        protect.verify_tree(proj.work)
     except protect.Refused as exc:
         return Outcome("refused", reason=exc.reason + ((
             "; and " + protect.R_CHANGED % ch) if ch else ""), extra=extra)
@@ -816,8 +921,9 @@ def _scan_project(proj, blender, args, timeout, facts, outputs, t0):
                        % (tail[-1] if tail else "rc=%s" % r.rc), extra=extra)
     files = []
     for name, dst in (outputs or {}).items():
-        src = os.path.join(outdir, name)
-        if os.path.isfile(src):
+        data = d.get("manifest")
+        if name == "manifest.json" and isinstance(data, str):
+            src = data.encode("ascii")
             try:
                 where = protect.export_file(src, dst, guard=guard)
                 files.append(where)
@@ -833,6 +939,8 @@ def _scan_project(proj, blender, args, timeout, facts, outputs, t0):
                 if ch:
                     reason += "; and " + protect.R_CHANGED % ch
                 return Outcome("error", reason=reason, extra=extra)
+        else:
+            return Outcome("error", reason="the worker returned no complete manifest", extra=extra)
     # Belt and braces: the project (closure files and every cache folder,
     # listing included) must still be exactly as inspected after the export.
     ch = proj.changed() if files else None

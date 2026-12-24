@@ -289,9 +289,10 @@ def failsafe_stop_test_renders(*_a):
     throwaway folders removed (AUDIT-01 round 10)."""
     try:
         from . import test_render
-        test_render.stop_all()
-    except Exception:
-        pass
+        test_render._at_exit()
+    except Exception as exc:
+        import sys
+        print("Failsafe could not stop a test render:", exc, file=sys.stderr)
 
 
 def register():

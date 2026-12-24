@@ -44,7 +44,9 @@ opens anything (see ``Refused``). This module is standard-library only and is al
 run as a script (the Linux launcher and the probe), so it never imports the rest
 of the package.
 """
+import contextlib
 import errno
+import io
 import hashlib
 import json
 import os
@@ -67,7 +69,7 @@ IS_WIN = os.name == "nt"
 # refused like any other unmeasured version (AUDIT-01 review: fail closed).
 SUPPORTED_BLENDER = frozenset({(4, 2, 9), (4, 5, 9), (5, 0, 1), (5, 2, 3)})
 LANDLOCK_MIN_ABI = 3          # ABI 1 and 2 let truncate through (measured)
-PROBE_TIMEOUT = 30            # seconds; a probe that can't start fails long before
+PROBE_TIMEOUT = 15            # seconds; a probe that can't start fails long before
 MAX_CLOSURE_FILES = 512       # .blend files in one library closure
 MAX_CLOSURE_BYTES = 64 * 1024 ** 3
 MAX_LINK_DEPTH = 32
@@ -196,290 +198,301 @@ def work_base():
 OWNER_MAGIC = "failsafe-protect-owner 2"
 
 
-# Throwaway folders made by this process: path -> (dev, ino) at creation. Cleanup
-# removes a folder only while it is still that folder (AUDIT-01 round 8).
-_CREATED = {}
-# POSIX: path -> a descriptor held on that folder from creation until it is
-# removed. While it is held the folder's inode can't be freed and handed to
-# another folder, and everything Failsafe itself writes at creation goes through
-# it (AUDIT-01 round 10: an inode reused by a replacement passed the identity
-# check; a link put at the new folder's name redirected the record).
-_HELD = {}
-_RECORDS = {}           # path -> the exact ownership record written
+# The in-process journal is authoritative. A PID, a filename or even a
+# previously recorded device/inode can never re-establish ownership later.
+_CREATED = {}             # directory -> identity
+_HELD = {}                # directory -> live fd or Windows pin
+_FILES = {}               # file -> live fd or Windows pin
+_RECORDS = {}             # root -> exact immutable marker
+_RETIRED = set()          # never reuse an inspection name in its parent
+_PENDING = set()
 
 
-class _Masked:
-    """Ordinary interruptions (Ctrl+C, termination, hang-up) are held back while
-    a throwaway folder is made and registered, so none can arrive between the
-    folder existing and Failsafe knowing its identity (AUDIT-01 round 10: an
-    interrupt there left an unrecorded folder). Delivered right after."""
-
-    def __enter__(self):
-        import signal
-        self.old = None
-        if not IS_WIN and hasattr(signal, "pthread_sigmask") and \
-                threading.current_thread() is threading.main_thread():
-            sigs = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}
-            self.old = signal.pthread_sigmask(signal.SIG_BLOCK, sigs)
-        return self
-
-    def __exit__(self, *exc):
-        if self.old is None:
-            return False
-        import signal
-        # An interruption that arrived meanwhile is taken off the queue and
-        # acted on HERE, before control leaves this block: left to Python's own
-        # signal check it could surface only after the caller had returned the
-        # folder, which would then be left behind (seen on CI).
-        sigs = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}
-        taken = []
-        try:
-            for s in sorted(signal.sigpending() & sigs):
-                signal.sigwait([s])          # pending, so this returns at once
-                taken.append(s)
-        finally:
-            signal.pthread_sigmask(signal.SIG_SETMASK, self.old)
-        for s in taken:
-            h = signal.getsignal(s)
-            if callable(h):
-                h(s, None)                   # Ctrl+C: raises KeyboardInterrupt
-            elif h != signal.SIG_IGN:
-                os.kill(os.getpid(), s)      # the default action, as it would be
-        return False
+@contextlib.contextmanager
+def _defer_interrupt():
+    """Defer Python's Ctrl+C handler only across creation/registration.
+    No thread masks, pending-signal checks, waits or blocking signal consumption.
+    A custom host handler is restored before the interrupt is delivered."""
+    import signal
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    old = signal.getsignal(signal.SIGINT)
+    if not callable(old):
+        yield
+        return
+    pending = []
+    try:
+        signal.signal(signal.SIGINT, lambda s, frame: pending.append(s))
+        yield
+    finally:
+        signal.signal(signal.SIGINT, old)
+        if pending:
+            old(pending[0], None)
 
 
 def _rand_name(prefix):
     import secrets
-    return prefix + "".join(secrets.choice("abcdefghijklmnopqrstuvwxyz0123456789_")
-                            for _ in range(8))
+    return prefix + secrets.token_hex(12)
 
 
-def _mkdir_held(pfd, name):
-    """POSIX: make folder ``name`` in the open folder ``pfd`` and return a
-    descriptor on THAT folder and its identity: opened through ``pfd`` without
-    following a link, and accepted only while it is a real, empty folder owned
-    by this user that the name still leads to. Raises OSError otherwise (the
-    entry at the name is then never taken as Failsafe's)."""
-    os.mkdir(name, 0o700, dir_fd=pfd)
-    fd = os.open(name, _DIR_FLAGS, dir_fd=pfd)
+def _win_open(path, access=0x80, share=7):
+    """Pin the final entry itself, never the target of a reparse point."""
+    ctypes, W, k, _, _ = _win()
+    k.CreateFileW.restype = W.HANDLE
+    k.CreateFileW.argtypes = [W.LPCWSTR, W.DWORD, W.DWORD, ctypes.c_void_p,
+                              W.DWORD, W.DWORD, W.HANDLE]
+    h = k.CreateFileW(path, access, share, None, 3, 0x02200000, None)
+    if h in (None, W.HANDLE(-1).value):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return k, W.HANDLE(h)
+
+
+def _win_id(pin):
+    import ctypes
+    k, h = pin
+    # BY_HANDLE_FILE_INFORMATION (NTFS volume serial + 64-bit file index).
+    data = (ctypes.c_uint32 * 13)()
+    if not k.GetFileInformationByHandle(h, ctypes.byref(data)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    if data[0] & 0x400:
+        raise OSError("a reparse point replaced a working entry")
+    return (data[7], data[11] << 32 | data[12])
+
+
+def _close_pin(pin):
+    if IS_WIN:
+        pin[0].CloseHandle(pin[1])
+    else:
+        os.close(pin)
+
+
+@contextlib.contextmanager
+def _locked_parent(path):
+    """Windows opens each working ancestor without delete sharing. POSIX
+    never resolves the parent again to make an entry beneath it."""
+    if not IS_WIN:
+        yield _HELD[path]
+        return
+    pins = []
     try:
-        st = os.fstat(fd)
-        here = os.stat(name, dir_fd=pfd, follow_symlinks=False)
-        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or \
-                _ident(here) != _ident(st) or os.listdir(fd):
-            raise OSError(errno.ESTALE, "not the folder just made", name)
-        return fd, _ident(st)
-    except BaseException:
-        os.close(fd)
-        raise
-
-
-def _write_record_fd(fd, text):
-    """Create a small file in the held folder ``fd`` (never through a link, never
-    over anything) and write ``text`` to it."""
-    w = os.open(OWNER_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW |
-                getattr(os, "O_CLOEXEC", 0), 0o600, dir_fd=fd)
-    try:
-        os.write(w, text.encode("ascii"))
+        for d, held in tuple(_HELD.items()):
+            if d == path or path.startswith(d + os.sep):
+                pin = _win_open(d, access=0xa1, share=3)
+                pins.append(pin)
+                if _win_id(pin) != _win_id(held):
+                    raise Refused(R_WORKDIR % ("folder moved: " + d))
+        if path not in _HELD:
+            raise Refused(R_WORKDIR % ("unregistered folder: " + path))
+        yield None
     finally:
-        os.close(w)
+        for pin in reversed(pins):
+            _close_pin(pin)
+
+
+def _check_entry(path, pin, directory):
+    st = os.lstat(path)
+    if not (stat.S_ISDIR(st.st_mode) if directory else stat.S_ISREG(st.st_mode)
+            and st.st_nlink == 1):
+        raise OSError("unexpected kind or extra link: " + path)
+    if IS_WIN:
+        actual = _win_open(path)
+        try:
+            if _win_id(actual) != _win_id(pin):
+                raise OSError("entry replaced: " + path)
+        finally:
+            _close_pin(actual)
+    else:
+        if _ident(st) != _ident(os.fstat(pin)):
+            raise OSError("entry replaced: " + path)
+        if IS_LINUX:
+            fd = os.open(path, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
+            try:
+                m = _fd_mnt_id(pin)
+                if not m or _fd_mnt_id(fd) != m or _ident(os.fstat(fd)) != _ident(st):
+                    raise OSError("mount changed: " + path)
+            finally:
+                os.close(fd)
+
+
+def verify_held(path):
+    try:
+        if path not in _HELD or os.path.realpath(path) != path:
+            raise OSError("not at its original location")
+        _check_entry(path, _HELD[path], True)
+    except OSError as exc:
+        raise Refused(R_WORKDIR % ("the throwaway folder %s was replaced or moved "
+                                   "while in use (%s)" % (path, _short(exc)))) from exc
+
+
+def _register_dir(path, parent_fd):
+    if path in _RETIRED or path in _HELD:
+        raise Refused(R_WORKDIR % ("already used: " + path))
+    name = os.path.basename(path)
+    _PENDING.add(path)
+    created = False
+    try:
+        if IS_WIN:
+            os.mkdir(path, 0o700)
+        else:
+            os.mkdir(name, 0o700, dir_fd=parent_fd)
+        created = True
+        pin = _win_open(path) if IS_WIN else os.open(name, _DIR_FLAGS, dir_fd=parent_fd)
+        try:
+            _check_entry(path, pin, True)
+            st = os.lstat(path)
+            if (not IS_WIN and (st.st_uid != os.getuid() or st.st_mode & 0o077)) or \
+                    os.listdir(path if IS_WIN else pin):
+                raise OSError("new working directory not private and empty")
+            _HELD[path] = pin
+            _CREATED[path] = _ident(st)
+        except BaseException:
+            _close_pin(pin)
+            raise
+    finally:
+        if created and path not in _HELD:
+            _note_left(path, "interrupted or replaced before ownership could be proved")
+        _PENDING.discard(path)
+
+
+def _write_record_fd(path, text):
+    held_write(os.path.join(path, OWNER_FILE), text.encode("ascii"))
 
 
 def new_workdir(tag):
-    """A new throwaway folder, with an ownership record naming this process and
-    the folder's own identity, so a later sweep removes ONLY folders this code
-    made (never one that merely has a similar name). Cleanup responsibility starts
-    the moment the folder exists: if the record can't be written, the new folder
-    is removed again and this is a refusal (never an escaping error).
-
-    POSIX: the folder is made through the held temp folder and held from that
-    moment (``_HELD``); its record is written through the held folder, so a link
-    or folder put at its name can never receive it. Interruptions are held back
-    until the folder is registered."""
-    if IS_WIN:
-        return _new_workdir_win(tag)
-    # By its real name (macOS: /var is /private/var), as every other path
-    # Failsafe compares with it is.
     base = os.path.realpath(work_base())
-    bfd = os.open(base, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) |
-                  getattr(os, "O_CLOEXEC", 0))
-    made = []
+    if not tag or not all(c.isalnum() or c in "_-" for c in tag):
+        raise Refused(R_WORKDIR % "invalid purpose")
+    path = os.path.join(base, _rand_name(WORK_PREFIX + tag + "_"))
     try:
-        with _Masked():
-            for _ in range(100):
-                name = _rand_name(WORK_PREFIX + tag + "_")
-                try:
-                    fd, ident = _mkdir_held(bfd, name)
-                    break
-                except FileExistsError:
-                    continue
-                except OSError as exc:
-                    if os.path.lexists(os.path.join(base, name)):
-                        _note_left(os.path.join(base, name), "not Failsafe's "
-                                   "folder after it was made; never touched")
-                    raise Refused(R_WORKDIR % _short(exc))
-            else:
-                raise Refused(R_WORKDIR % "no free name")
-            d = os.path.join(base, name)
-            _CREATED[d] = ident
-            _HELD[d] = fd
-            rec = "%s %d %d %d %d\n" % (OWNER_MAGIC, os.getpid(), int(time.time()),
-                                         ident[0], ident[1])
+        with _defer_interrupt():
+            parent = _win_open(base, access=0xa1, share=3) if IS_WIN else os.open(base, _DIR_FLAGS)
             try:
-                _write_record_fd(fd, rec)
-                _RECORDS[d] = rec.encode("ascii")
-            except OSError as exc:
-                left = not rmtree_force(d)
-                _release(d)
-                raise Refused(R_WORKDIR % (_short(exc) + (
-                    "; the unfinished folder %s could not be removed" % d
-                    if left else "")))
-            except BaseException:
-                # Interrupted another way: no complete record, so no later sweep
-                # could remove it. Removed now, by its held identity.
-                rmtree_force(d)
-                _release(d)
-                raise
-            made.append(d)
-            return d
-    except BaseException:
-        # An interruption held back while the folder was made arrives as the
-        # mask is lifted: the folder, complete and registered, is removed too.
-        for d in made:
-            rmtree_force(d)
-            _release(d)
+                if IS_WIN:
+                    _win_id(parent)
+                    check_fs_bound(path, final_path=base)
+                else:
+                    check_fs_bound(path, fd=parent)
+                _register_dir(path, parent)
+            finally:
+                _close_pin(parent)
+            dev, ino = _CREATED[path]
+            text = "%s %d %d %d %d\n" % (OWNER_MAGIC, os.getpid(), int(time.time()),
+                                           dev, ino)
+            _write_record_fd(path, text)
+            _RECORDS[path] = text.encode("ascii")
+            verify_held(path)
+        return path
+    except BaseException as exc:
+        if path in _CREATED:
+            rmtree_force(path)
+        if isinstance(exc, OSError):
+            raise Refused(R_WORKDIR % _short(exc)) from exc
         raise
-    finally:
-        os.close(bfd)
 
 
-def _new_workdir_win(tag):
-    d = os.path.realpath(tempfile.mkdtemp(prefix=WORK_PREFIX + tag + "_",
-                                          dir=work_base()))
-    ok = False
-    try:
-        dev, ino = _bind_new_dir(d)
-        _CREATED[d] = (dev, ino)
-        rec = "%s %d %d %d %d\n" % (OWNER_MAGIC, os.getpid(), int(time.time()),
-                                     dev, ino)
-        with open(os.path.join(d, OWNER_FILE), "x", encoding="ascii",
-                  newline="\n") as fh:
-            fh.write(rec)
-            fh.flush()
-        _RECORDS[d] = rec.encode("ascii")
-        ok = True
-    except OSError as exc:
-        left = d not in _CREATED or not rmtree_force(d)
-        _CREATED.pop(d, None)
-        raise Refused(R_WORKDIR % (_short(exc) + ("; the unfinished folder %s could "
-                                                   "not be removed" % d if left else "")))
-    finally:
-        if not ok and d in _CREATED:
-            # Interrupted after the folder existed: it has no complete record,
-            # so no later sweep could remove it. Remove it now.
-            rmtree_force(d)
-            _CREATED.pop(d, None)
-    return d
-
-
-def _bind_new_dir(d):
-    """Windows: the identity of the folder just created at ``d``, read while it is
-    held (never through a link at the name), and accepted only while it is still a
-    real, empty folder. Anything else at the name raises."""
-    h, k32 = _win_hold_dir(d)
-    try:
-        st = os.lstat(d)
-        if not stat.S_ISDIR(st.st_mode) or link_kind(d) is not None or \
-                os.listdir(d):
-            raise OSError(errno.ESTALE, "not the folder just made", d)
-        return _ident(st)
-    finally:
-        k32.CloseHandle(h)
-
-
-def _top_of(path):
-    """The registered throwaway folder that ``path`` is inside, or None."""
-    best = None
-    for t in _CREATED:
-        if t in _RECORDS and path.startswith(t + os.sep) and \
-                (best is None or len(t) > len(best)):
-            best = t
-    return best
+def _root_for(path):
+    return next((d for d in _CREATED if path == d or path.startswith(d + os.sep)), None)
 
 
 def make_owned_dir(path):
-    """Create the sub-folder ``path`` of a throwaway folder and remember the
-    identity it had at creation, so cleanup removes it only while it is still that
-    folder (AUDIT-01 round 9). It is also listed in the throwaway folder's
-    ``DIRS_FILE``, so neither this process's cleanup nor a later sweep empties or
-    removes whatever is put at its name instead (round 10). POSIX: made and
-    held through its held parent folder."""
-    path = os.path.join(os.path.realpath(os.path.dirname(path)),
-                        os.path.basename(path))
-    top = _top_of(path)
-    if top is None:
-        raise OSError(errno.EINVAL, "not inside a throwaway folder", path)
-    rel = os.path.relpath(path, top)
-    if IS_WIN:
-        os.mkdir(path, 0o700)
-        ident = _bind_new_dir(path)
-        _CREATED[path] = ident
-        with open(os.path.join(top, DIRS_FILE), "a", encoding="utf-8",
-                  newline="\n") as fh:
-            fh.write("%s %d %d\n" % (rel.replace(os.sep, "/"), ident[0], ident[1]))
-        return path
+    if os.path.normpath(path) != path:
+        raise Refused(R_WORKDIR % "ambiguous folder name")
     parent = os.path.dirname(path)
-    with _Masked():
-        if parent in _HELD:
-            pfd = os.dup(_HELD[parent])
-        else:
-            pfd = os.open(parent, _DIR_FLAGS)
-            if _ident(os.fstat(pfd)) != _CREATED.get(parent, _ident(os.fstat(pfd))):
-                os.close(pfd)
-                raise OSError(errno.ESTALE, "its folder changed", parent)
-        try:
-            fd, ident = _mkdir_held(pfd, os.path.basename(path))
-        finally:
-            os.close(pfd)
-        _CREATED[path] = ident
-        _HELD[path] = fd
-        w = os.open(DIRS_FILE, os.O_WRONLY | os.O_CREAT | os.O_APPEND |
-                    os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0), 0o600,
-                    dir_fd=_HELD[top])
-        try:
-            os.write(w, ("%s %d %d\n" % (rel.replace(os.sep, "/"), ident[0],
-                                          ident[1])).encode("utf-8"))
-        finally:
-            os.close(w)
+    verify_held(parent)
+    with _defer_interrupt(), _locked_parent(parent) as fd:
+        _register_dir(path, fd)
     return path
 
 
-def _release(path):
-    _CREATED.pop(path, None)
-    _RECORDS.pop(path, None)
-    fd = _HELD.pop(path, None)
-    if fd is not None:
+def held_makedirs(path):
+    root = _root_for(path)
+    if root is None or os.path.normpath(path) != path:
+        raise Refused(R_WORKDIR % ("no registered parent for " + path))
+    verify_held(root)
+    cur = root
+    for part in path[len(root):].strip(os.sep).split(os.sep):
+        if not part:
+            continue
+        cur = os.path.join(cur, part)
+        if cur in _CREATED:
+            verify_held(cur)
+        else:
+            make_owned_dir(cur)
+
+
+def _new_file(path):
+    """Caller owns the returned fd. A separate identity pin stays in the journal."""
+    parent, name = os.path.split(path)
+    if not name or name in (".", "..") or (IS_WIN and ":" in name):
+        raise Refused(R_WORKDIR % "invalid working filename")
+    held_makedirs(parent)
+    if path in _FILES or path in _RETIRED:
+        raise Refused(R_WORKDIR % ("already used: " + path))
+    with _defer_interrupt(), _locked_parent(parent) as fd:
+        flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+        if IS_WIN:
+            raw = os.open(path, flags, 0o600)
+        else:
+            raw = os.open(name, flags | os.O_NOFOLLOW, 0o600, dir_fd=fd)
         try:
-            os.close(fd)
-        except OSError:
-            pass
+            if IS_WIN:
+                import ctypes
+                import msvcrt
+                pin = _win_open(path)
+                if _win_id(pin) != _win_id((pin[0], ctypes.c_void_p(msvcrt.get_osfhandle(raw)))):
+                    _close_pin(pin)
+                    raise OSError("created file changed")
+            else:
+                pin = os.dup(raw)
+            _FILES[path] = pin
+            _check_entry(path, pin, False)
+            return raw
+        except BaseException:
+            os.close(raw)
+            raise
 
 
-def _expected_children(top, dirs_raw):
-    """relative path ("/"-separated) -> identity of every sub-folder Failsafe made
-    in throwaway folder ``top``: this process's records plus ``DIRS_FILE``."""
-    exp = {}
-    for line in (dirs_raw or b"").decode("utf-8", "replace").splitlines():
-        parts = line.rsplit(" ", 2)
-        if len(parts) == 3:
-            try:
-                exp[parts[0]] = (int(parts[1]), int(parts[2]))
-            except ValueError:
-                pass
-    for p, ident in _CREATED.items():
-        if p.startswith(top + os.sep):
-            exp[os.path.relpath(p, top).replace(os.sep, "/")] = ident
-    return exp
+def held_write(path, data):
+    with os.fdopen(_new_file(path), "wb") as out:
+        if out.write(data) != len(data):
+            raise OSError("short write")
+    _check_entry(path, _FILES[path], False)
+
+
+def _members(table, path):
+    return [k for k in table if k == path or k.startswith(path + os.sep)]
+
+
+def release_work(path):
+    """Release pins even on refusal. No disk record can resurrect a released pin."""
+    for table in (_FILES, _HELD):
+        for key in _members(table, path):
+            _close_pin(table.pop(key))
+            _CREATED.pop(key, None)
+            _RECORDS.pop(key, None)
+    _RETIRED.difference_update(_members(_RETIRED, path))
+
+
+def verify_tree(path):
+    """Closed inventory: never adopt files found by listing the workspace."""
+    verify_held(path)
+    names = {d: set() for d in _members(_HELD, path)}
+    for table in (_HELD, _FILES):
+        for key in _members(table, path):
+            if key != path:
+                names[os.path.dirname(key)].add(os.path.basename(key))
+            _check_entry(key, table[key], table is _HELD)
+    for d, expected in names.items():
+        if set(os.listdir(d if IS_WIN else _HELD[d])) != expected:
+            raise OSError("unknown or missing entries in " + d)
+    root = _root_for(path)
+    if root in _RECORDS:
+        marker = os.path.join(root, OWNER_FILE)
+        _check_entry(marker, _FILES[marker], False)
+        with open(marker, "rb") as f:
+            if f.read(257) != _RECORDS[root]:
+                raise OSError("ownership record changed")
 
 
 def _owned_record(p, full=False):
@@ -574,456 +587,104 @@ _DIR_FLAGS = (os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) |
               getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
 
 
-def _chmod_dir_nofollow(dfd, name, want, mode, mnt=None):
-    """Give folder ``name`` (in open folder ``dfd``) ``mode`` without ever
-    following a link, and only if it is still the folder ``want`` (dev, ino),
-    owned by this user and (Linux) reached through the mount ``mnt``."""
-    if IS_LINUX and hasattr(os, "O_PATH"):
-        pf = os.open(name, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dfd)
+def _remove_one(path, pin, directory):
+    """Remove one journal entry, never descendants discovered on disk."""
+    _check_entry(path, pin, directory)
+    if IS_WIN:
+        import ctypes
+        held = _win_open(path, access=0x10000 | 0x80, share=7)
         try:
-            st = os.fstat(pf)
-            if not stat.S_ISDIR(st.st_mode) or _ident(st) != want or \
-                    st.st_uid != os.getuid():
-                raise _NotOurs(errno.ESTALE, "folder changed", name)
-            m = _fd_mnt_id(pf)
-            if m is None or (mnt is not None and m != mnt):
-                raise _NotOurs(errno.EXDEV, "a mount is there; not entered", name)
-            os.chmod("/proc/self/fd/%d" % pf, mode)     # the held folder itself
+            if _win_id(held) != _win_id(pin):
+                raise OSError("replacement at " + path)
+            # FILE_DISPOSITION_INFO_EX: DELETE | POSIX_SEMANTICS |
+            # IGNORE_READONLY_ATTRIBUTE. Never chmod or retry by name.
+            flags = ctypes.c_uint32(0x13)
+            if not held[0].SetFileInformationByHandle(held[1], 21,
+                                                      ctypes.byref(flags), 4):
+                raise ctypes.WinError(ctypes.get_last_error())
         finally:
-            os.close(pf)
-    elif os.chmod in os.supports_follow_symlinks and os.chmod in os.supports_dir_fd:
-        st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
-        if not stat.S_ISDIR(st.st_mode) or _ident(st) != want or \
-                st.st_uid != os.getuid():
-            raise _NotOurs(errno.ESTALE, "folder changed", name)
-        os.chmod(name, mode, dir_fd=dfd, follow_symlinks=False)
-    else:
-        raise OSError(errno.ENOTSUP, "no safe way to open the folder", name)
-
-
-class _NotOurs(OSError):
-    """The folder at a name is not one cleanup may change (another mount, another
-    owner, or not the folder expected)."""
-
-
-def _check_place(dfd, name, want, mnt):
-    """Before ANY change to folder ``name`` in open folder ``dfd``: it must still be
-    the folder ``want`` (dev, ino), owned by this user, and (Linux) reached through
-    the mount ``mnt``. Checked through an O_PATH descriptor, which needs no
-    permission on the folder (AUDIT-01 round 9: a bind-mounted folder with mode
-    0111 had its permissions changed before the mount was noticed)."""
-    st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
-    if not stat.S_ISDIR(st.st_mode) or _ident(st) != want:
-        raise _NotOurs(errno.ESTALE, "folder changed", name)
-    if st.st_uid != os.getuid():
-        raise _NotOurs(errno.EPERM, "not owned by this user; not changed", name)
-    if IS_LINUX:
-        if not hasattr(os, "O_PATH"):
-            raise _NotOurs(errno.ENOTSUP, "its mount can't be established", name)
-        pf = os.open(name, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dfd)
-        try:
-            if _ident(os.fstat(pf)) != want:
-                raise _NotOurs(errno.ESTALE, "folder changed", name)
-            m = _fd_mnt_id(pf)
-            if m is None or (mnt is not None and m != mnt):
-                raise _NotOurs(errno.EXDEV, "a mount is there; not entered", name)
-            return m
-        finally:
-            os.close(pf)
-    return None
-
-
-def _open_child_dir(dfd, name, want, mnt=None):
-    m = _check_place(dfd, name, want, mnt)
-    try:
-        cfd = os.open(name, _DIR_FLAGS, dir_fd=dfd)
-    except PermissionError:
-        _chmod_dir_nofollow(dfd, name, want, 0o700, m)
-        cfd = os.open(name, _DIR_FLAGS, dir_fd=dfd)
-    if _ident(os.fstat(cfd)) != want or (IS_LINUX and _fd_mnt_id(cfd) != m):
-        os.close(cfd)
-        raise _NotOurs(errno.ESTALE, "folder changed", name)
-    return cfd
-
-
-def _rm_contents_fd(dfd, where, root_dev, root_mnt, expect=None, rel=""):
-    """Remove everything inside the open folder ``dfd`` through descriptors only:
-    nothing is ever followed, nothing on another mount (or a bind mount on the
-    same device) is entered, and a folder that is replaced while this runs is
-    left alone. ``expect`` maps the relative path of every sub-folder Failsafe
-    made to its identity: whatever is at such a name instead (another folder, a
-    file) is never entered or removed, and neither is its parent (AUDIT-01 round
-    10: the inner cleanup refused a swapped-in project and the outer one deleted
-    it). Returns True when ``dfd`` is now empty."""
-    expect = expect or {}
-    clean = True
-    try:
-        names = os.listdir(dfd)
-    except OSError as exc:
-        _note_left(where, "can't be listed: %s" % _short(exc))
-        return False
-    for n in names:
-        p = os.path.join(where, n)
-        r = (rel + "/" + n) if rel else n
-        try:
-            st = os.stat(n, dir_fd=dfd, follow_symlinks=False)
-        except FileNotFoundError:
-            continue
-        except OSError as exc:
-            _note_left(p, _short(exc))
-            clean = False
-            continue
-        if r in expect and (not stat.S_ISDIR(st.st_mode) or
-                            _ident(st) != expect[r]):
-            _note_left(p, "not removed: it is no longer the folder Failsafe made "
-                       "there")
-            clean = False
-            continue
-        if stat.S_ISDIR(st.st_mode):
-            if st.st_dev != root_dev:
-                _note_left(p, "another file system is mounted there; not entered")
-                clean = False
-                continue
-            try:
-                cfd = _open_child_dir(dfd, n, _ident(st), root_mnt)
-            except OSError as exc:
-                _note_left(p, exc.strerror if isinstance(exc, _NotOurs) else
-                           _short(exc))
-                clean = False
-                continue
-            try:
-                if stat.S_IMODE(st.st_mode) & 0o700 != 0o700:
-                    os.fchmod(cfd, stat.S_IMODE(st.st_mode) | 0o700)
-                ok = _rm_contents_fd(cfd, p, root_dev, root_mnt, expect, r)
-            except OSError as exc:
-                _note_left(p, _short(exc))
-                ok = False
-            finally:
-                os.close(cfd)
-            if not ok:
-                clean = False
-                continue
-            try:
-                # rmdir only removes an EMPTY folder, by name: checked to be the
-                # folder just emptied immediately before.
-                if _ident(os.stat(n, dir_fd=dfd, follow_symlinks=False)) != \
-                        _ident(st):
-                    raise _NotOurs(errno.ESTALE, "replaced; left", n)
-                os.rmdir(n, dir_fd=dfd)
-            except FileNotFoundError:
-                pass
-            except OSError as exc:
-                _note_left(p, exc.strerror if isinstance(exc, _NotOurs) else
-                           _short(exc))
-                clean = False
-        else:
-            # A file, a link (removed itself, never its target) or anything else.
-            try:
-                os.unlink(n, dir_fd=dfd)
-            except FileNotFoundError:
-                pass
-            except OSError as exc:
-                _note_left(p, _short(exc))
-                clean = False
-    return clean
-
-
-def _read_record_fd(rfd, name=OWNER_FILE, size=257):
-    """The ownership record (or ``name``) read through the held folder ``rfd``
-    (never through a link), or None."""
-    try:
-        fd = os.open(name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) |
-                     getattr(os, "O_CLOEXEC", 0), dir_fd=rfd)
-    except OSError:
-        return None
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            return None
-        return os.read(fd, size)
-    finally:
-        os.close(fd)
-
-
-def _rmtree_posix(path, want, record=None):
+            _close_pin(held)
+        return
     parent, name = os.path.split(path)
+    owned_parent = parent in _HELD
+    dfd = _HELD[parent] if owned_parent else os.open(parent, _DIR_FLAGS)
     try:
-        pfd = os.open(parent or ".", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) |
-                      getattr(os, "O_CLOEXEC", 0))
-    except OSError as exc:
-        _note_left(path, "its folder can't be opened: %s" % _short(exc))
-        return False
-    try:
-        # The throwaway folder must be reached through the same mount as the
-        # folder holding it: a mount AT its name is never entered.
-        parent_mnt = _fd_mnt_id(pfd) if IS_LINUX else None
-        if IS_LINUX and parent_mnt is None:
-            _note_left(path, "its mount can't be established; not removed")
-            return False
+        if owned_parent and not os.fstat(dfd).st_mode & stat.S_IWUSR:
+            os.fchmod(dfd, 0o700)
+        want = _ident(os.fstat(pin))
+        if _ident(os.stat(name, dir_fd=dfd, follow_symlinks=False)) != want:
+            raise OSError("entry changed: " + path)
+        # Retire the public name first. A late replacement at that name is
+        # never unlinked. Re-check the moved object against the still-live pin.
+        retired = _rand_name(".failsafe-retired-")
+        _rename_noreplace(dfd, name, retired)
         try:
-            rfd = _open_child_dir(pfd, name, want, parent_mnt)
-        except FileNotFoundError:
-            return True
-        except OSError as exc:
-            _note_left(path, "not removed: it is no longer the folder Failsafe made "
-                       "(%s)" % (exc.strerror if isinstance(exc, _NotOurs) else
-                                 _short(exc)))
-            return False
-        try:
-            root_mnt = parent_mnt
-            if record is not None and _read_record_fd(rfd) != record:
-                # A folder that merely has the old identity (a reused inode) is
-                # not the one whose record was proved.
-                _note_left(path, "not removed: its ownership record changed")
-                return False
-            st = os.fstat(rfd)
-            if stat.S_IMODE(st.st_mode) & 0o700 != 0o700:
-                os.fchmod(rfd, stat.S_IMODE(st.st_mode) | 0o700)
-            expect = _expected_children(path, _read_record_fd(rfd, DIRS_FILE,
-                                                              1 << 20))
-            clean = _rm_contents_fd(rfd, path, st.st_dev, root_mnt, expect)
-        finally:
-            os.close(rfd)
-        if not clean:
-            return False
-        try:
-            # By name, but rmdir only ever removes an EMPTY folder, and only
-            # after checking, immediately before, that the name still leads to
-            # the folder just emptied.
-            if _ident(os.stat(name, dir_fd=pfd, follow_symlinks=False)) != want:
-                _note_left(path, "not removed: another folder was put at its name")
-                return False
-            os.rmdir(name, dir_fd=pfd)
-        except FileNotFoundError:
-            return True
-        except OSError as exc:
-            _note_left(path, _short(exc))
-            return False
-        return True
-    finally:
-        os.close(pfd)
-
-
-def _win_hold_dir(path):
-    """Open folder ``path`` (never through a link at its name) so it can't be
-    renamed or replaced while held. Returns (handle, k32) or raises OSError."""
-    import ctypes
-    from ctypes import wintypes
-    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    k32.CreateFileW.restype = wintypes.HANDLE
-    k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
-                                ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD,
-                                wintypes.HANDLE]
-    k32.CloseHandle.argtypes = [wintypes.HANDLE]
-    # FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES; share read and
-    # write (not delete); OPEN_EXISTING; BACKUP_SEMANTICS | OPEN_REPARSE_POINT.
-    h = k32.CreateFileW(path, 0x1 | 0x20 | 0x80, 0x1 | 0x2, None, 3,
-                        0x02000000 | 0x00200000, None)
-    if h in (None, wintypes.HANDLE(-1).value):
-        raise OSError(ctypes.get_last_error(), "can't open %s" % path)
-    return h, k32
-
-
-def _win_rm_contents(d, dev, expect=None, rel=""):
-    expect = expect or {}
-    clean = True
-    try:
-        names = os.listdir(d)
-    except OSError as exc:
-        _note_left(d, "can't be listed: %s" % _short(exc))
-        return False
-    for n in names:
-        p = os.path.join(d, n)
-        r = (rel + "/" + n) if rel else n
-        try:
-            st = os.lstat(p)
-            attrs = getattr(st, "st_file_attributes", 0)
-            if r in expect and (not stat.S_ISDIR(st.st_mode) or
-                                link_kind(p) is not None or attrs & 0x400 or
-                                _ident(st) != expect[r]):
-                _note_left(p, "not removed: it is no longer the folder Failsafe "
-                           "made there")
-                clean = False
-                continue
-            if link_kind(p) is not None or attrs & 0x400:
-                # A link, junction or any reparse point: remove it, never enter.
-                if stat.S_ISDIR(st.st_mode) or attrs & 0x10:
-                    os.rmdir(p)
-                else:
-                    os.unlink(p)
-                continue
-            if st.st_dev != dev:
-                _note_left(p, "on another volume; not removed")
-                clean = False
-                continue
-            if attrs & 0x1:
-                os.chmod(p, stat.S_IWRITE | stat.S_IREAD)
-            if stat.S_ISDIR(st.st_mode):
-                # Held while it is emptied (AUDIT-01 round 9), so it can't be
-                # swapped for a junction between this look and the walk inside.
-                h, k32 = _win_hold_dir(p)
-                try:
-                    cur = os.lstat(p)
-                    if _ident(cur) != _ident(st) or link_kind(p) is not None or \
-                            getattr(cur, "st_file_attributes", 0) & 0x400:
-                        _note_left(p, "changed while being removed; left")
-                        clean = False
-                        continue
-                    ok = _win_rm_contents(p, dev, expect, r)
-                finally:
-                    k32.CloseHandle(h)
-                if not ok:
-                    clean = False
-                    continue
-                os.rmdir(p)
-            else:
-                os.unlink(p)
-        except FileNotFoundError:
-            pass
-        except OSError as exc:
-            _note_left(p, _short(exc))
-            clean = False
-    return clean
-
-
-def _rmtree_win(path, want, record=None):
-    try:
-        h, k32 = _win_hold_dir(path)
-    except FileNotFoundError:
-        return True
-    except OSError as exc:
-        if not os.path.lexists(path):
-            return True
-        _note_left(path, "can't be held: %s" % _short(exc))
-        return False
-    try:
-        try:
-            root = os.lstat(path)
-        except OSError as exc:
-            _note_left(path, _short(exc))
-            return False
-        if _ident(root) != want or link_kind(path) is not None:
-            _note_left(path, "not removed: it is no longer the folder Failsafe made")
-            return False
-        if record is not None:
+            st = os.stat(retired, dir_fd=dfd, follow_symlinks=False)
+            if _ident(st) != want or (not directory and st.st_nlink != 1):
+                raise OSError("entry replaced during removal: " + path)
+            (os.rmdir if directory else os.unlink)(retired, dir_fd=dfd)
+        except BaseException:
             try:
-                with open(os.path.join(path, OWNER_FILE), "rb") as fh:
-                    same = fh.read(257) == record
-            except OSError:
-                same = False
-            if not same:
-                _note_left(path, "not removed: its ownership record changed")
-                return False
-        # Held: the folder can't be renamed away underneath this walk. Links and
-        # junctions (mounted volumes are junctions too) are removed, never entered:
-        # the walk is Failsafe's own (os.walk enters junctions on Windows).
-        try:
-            with open(os.path.join(path, DIRS_FILE), "rb") as fh:
-                draw = fh.read(1 << 20)
-        except OSError:
-            draw = None
-        clean = _win_rm_contents(path, root.st_dev,
-                                 _expected_children(path, draw))
-        if getattr(root, "st_file_attributes", 0) & 0x1:
-            try:
-                os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
-            except OSError:
-                pass
+                _rename_noreplace(dfd, retired, name)
+            except (OSError, Refused):
+                _note_left(os.path.join(parent, retired), "could not restore its former name")
+            raise
+        if os.fstat(pin).st_nlink or os.path.lexists(path):
+            raise OSError("entry moved or name occupied: " + path)
     finally:
-        k32.CloseHandle(h)
-    if not clean:
-        return False
-    for _ in range(3):
-        try:
-            os.rmdir(path)          # only ever removes an EMPTY folder
-            return True
-        except FileNotFoundError:
-            return True
-        except OSError:
-            time.sleep(0.2)
-    _note_left(path, "the empty folder couldn't be removed")
-    return not os.path.lexists(path)
+        if not owned_parent:
+            os.close(dfd)
 
 
 def rmtree_force(path, ident=None, record=None):
-    """Remove a throwaway folder completely, read-only entries included, but ONLY
-    while it is still the folder Failsafe made: ``ident`` is its (dev, ino) from
-    creation (``new_workdir`` remembers it) or from a proved ownership record. The
-    removal works through held folders, never follows a link (a link inside, or
-    ``path`` itself, is removed, not its target), never changes a permission
-    through a link, and never enters another mount (including a bind mount on the
-    same device) or a junction. Anything uncertain is left in place and noted in
-    ``CLEANUP_LEFT``. Returns True when the folder is gone."""
+    """No recursive delete, no authority from a path, PID or on-disk marker."""
+    if path not in _HELD:
+        _note_left(path, "no live ownership handle")
+        return False
+    root = _root_for(path)
     try:
-        os.lstat(path)
-    except FileNotFoundError:
+        with _defer_interrupt():
+            verify_tree(path)
+            files = _members(_FILES, path)
+            dirs = sorted(_members(_HELD, path), key=len, reverse=True)
+            marker = os.path.join(path, OWNER_FILE)
+            order = [(f, _FILES) for f in files if f != marker]
+            order.extend((d, _HELD) for d in dirs if d != path)
+            if marker in files:
+                order.append((marker, _FILES))
+            order.append((path, _HELD))
+            for entry, table in order:
+                _remove_one(entry, table[entry], table is _HELD)
+                _close_pin(table.pop(entry))
+                _CREATED.pop(entry, None)
+            _RECORDS.pop(path, None)
         return True
-    except OSError as exc:
-        # Only confirmed absence counts as gone: a folder that can't even be
-        # looked at (no search permission above it) is left and named (AUDIT-01
-        # round 10: it was reported removed with 29 files still in it).
-        _note_left(path, "can't be checked: %s" % _short(exc))
+    except (OSError, Refused) as exc:
+        _note_left(path, "last known location, cleanup stopped: " + _short(exc))
         return False
-    if _is_link(path):
-        # The folder itself is a link: remove the link, never what it leads to.
-        try:
-            if IS_WIN and os.path.isdir(path):
-                os.rmdir(path)
-            else:
-                os.unlink(path)
-        except OSError as exc:
-            _note_left(path, _short(exc))
-        return not os.path.lexists(path)
-    want = ident or _CREATED.get(path) or _CREATED.get(os.path.realpath(path))
-    if record is None:
-        # This process's own folder: its record must still be the one written
-        # (with the held folder its inode can't be reused either).
-        record = _RECORDS.get(path)
-    if want is None:
-        # Never the identity of whatever is at the name now (AUDIT-01 round 9):
-        # a folder Failsafe didn't record making is not removed.
-        _note_left(path, "not removed: Failsafe has no record of making it")
-        return False
-    gone = _rmtree_win(path, want, record) if IS_WIN else \
-        _rmtree_posix(path, want, record)
-    if gone:
-        _release(path)
-        _release(os.path.realpath(path))
-    return gone
+    except BaseException:
+        _note_left(path, "interrupted cleanup, check the last known location")
+        raise
+    finally:
+        release_work(path)
+        if path != root:
+            _RETIRED.add(path)
 
 
 def sweep_stale(min_age=60):
-    """Remove throwaway folders (and, on Windows, AppContainer profiles) left by a
-    Failsafe process that is no longer running (a crash or a kill). Only folders
-    whose ownership record proves this code made them (``_owned_record``) are
-    removed; anything else with a similar name is never touched."""
-    removed = []
+    """Report abandoned work. Another process's entries have no live proof."""
     base = work_base()
     try:
         names = os.listdir(base)
     except OSError:
-        names = []
-    now = time.time()
+        return []
     for n in names:
-        if not n.startswith(WORK_PREFIX):
-            continue
-        p = os.path.join(base, n)
-        # Ownership must be established, or the folder is left alone: a name
-        # alone proves nothing (AUDIT-01 closure review: an unrelated project in a
-        # folder named like this was deleted when only its age was checked).
-        rec = _owned_ident(p)
-        if rec is None:
-            continue
-        pid, t, ident, raw = rec
-        if now - t < min_age or _pid_alive(pid):
-            continue
-        # Removed only while it is still the folder whose record was read (same
-        # identity, same record re-read through the held folder), and never
-        # across a mount or link inside it (AUDIT-01 rounds 8 and 9).
-        if rmtree_force(p, ident=ident, record=raw):
-            removed.append(n)
-    if IS_WIN:
-        removed += _win_sweep_profiles()
-    return removed
+        if n.startswith(WORK_PREFIX):
+            path = os.path.join(base, n)
+            rec = _owned_ident(path)
+            if rec and time.time() - rec[1] >= min_age and not _pid_alive(rec[0]):
+                _note_left(path, "abandoned workspace, ownership no longer provable")
+    return []
 
 
 # ==================================================================== file kinds
@@ -1256,138 +917,14 @@ def content_sig(path):
     return _sig(s1) + (h.hexdigest(),)
 
 
-def _held_walk(path, final_file=False):
-    """POSIX: for ``path`` inside a registered throwaway folder, a descriptor
-    reached from the folder HELD since creation, one name at a time, never
-    following a link and making missing folders on the way: the open folder
-    ``path`` (or, with ``final_file``, a new file at ``path``, created
-    exclusively). None when ``path`` isn't inside a held throwaway folder (then
-    the caller uses the path). A link or replacement anywhere on the way raises
-    (AUDIT-01 round 10: a link put at the throwaway folder's name redirected the
-    copies into another folder)."""
-    if IS_WIN:
-        return None
-    # The deepest folder Failsafe made and holds above ``path``.
-    top = None
-    for t in _HELD:
-        if path.startswith(t + os.sep) and (top is None or len(t) > len(top)):
-            top = t
-    if top is None:
-        return None
-    parts = [x for x in os.path.relpath(path, top).split(os.sep) if x not in ("", ".")]
-    if not parts or ".." in parts:
-        raise OSError(errno.EINVAL, "not inside the throwaway folder", path)
-    fd = os.dup(_HELD[top])
-    try:
-        for comp in (parts[:-1] if final_file else parts):
-            try:
-                os.mkdir(comp, 0o700, dir_fd=fd)
-            except FileExistsError:
-                pass
-            nfd = os.open(comp, _DIR_FLAGS, dir_fd=fd)
-            os.close(fd)
-            fd = nfd
-        if final_file:
-            ffd = os.open(parts[-1], os.O_WRONLY | os.O_CREAT | os.O_EXCL |
-                          os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0), 0o600,
-                          dir_fd=fd)
-            os.close(fd)
-            return ffd
-        return fd
-    except BaseException:
-        os.close(fd)
-        raise
-
-
-def _win_checked_dirs(path, final_file=False):
-    """Windows (no folder descriptors): for ``path`` inside a registered throwaway
-    folder, every folder on the way from it is checked by name: no link or
-    junction, and a folder Failsafe made must still be that folder; a missing one
-    is made and its identity remembered. Raises Refused otherwise.
-    False when ``path`` isn't inside a throwaway folder."""
-    top = _top_of(path)
-    if top is None:
-        return False
-    parts = [x for x in os.path.relpath(path, top).split(os.sep)
-             if x not in ("", ".")]
-    if not parts or ".." in parts:
-        raise OSError(errno.EINVAL, "not inside the throwaway folder", path)
-    cur = top
-    for comp in [None] + (parts[:-1] if final_file else parts):
-        if comp is not None:
-            cur = os.path.join(cur, comp)
-            if not os.path.lexists(cur):
-                os.mkdir(cur)
-                _CREATED[cur] = _ident(os.lstat(cur))
-                continue
-        try:
-            st = os.lstat(cur)
-            bad = link_kind(cur) is not None or not stat.S_ISDIR(st.st_mode) or \
-                (cur in _CREATED and _ident(st) != _CREATED[cur])
-        except OSError:
-            bad = True
-        if bad:
-            raise Refused(R_WORKDIR % ("the throwaway folder %s was replaced or "
-                                       "moved while in use" % cur))
-    return True
-
-
-def held_makedirs(path):
-    """``os.makedirs(path, exist_ok=True)``, through the held throwaway folder when
-    ``path`` is inside one (see ``_held_walk``)."""
-    if IS_WIN:
-        if not _win_checked_dirs(path):
-            os.makedirs(path, exist_ok=True)
-        return
-    fd = _held_walk(path)
-    if fd is None:
-        os.makedirs(path, exist_ok=True)
-    else:
-        os.close(fd)
-
-
-def held_write(path, data):
-    """Write the new file ``path`` (bytes), never over anything and, inside a
-    throwaway folder, through the folder held since creation."""
-    if IS_WIN:
-        _win_checked_dirs(path, final_file=True)
-        with open(path, "xb") as fh:
-            fh.write(data)
-        return
-    fd = _held_walk(path, final_file=True)
-    if fd is None:
-        with open(path, "xb") as fh:
-            fh.write(data)
-        return
-    with os.fdopen(fd, "wb") as fh:
-        fh.write(data)
-
-
-def verify_held(path):
-    """Raise Refused unless ``path`` still leads, with no link anywhere on the way,
-    to the throwaway folder Failsafe made there (its identity at creation). Called
-    before and after anything that reaches the folder by NAME (a Blender save,
-    the contained Blender), so a folder or link put at its name is never used and
-    never goes unnoticed (AUDIT-01 round 10)."""
-    want = _CREATED.get(path)
-    try:
-        ok = want is not None and os.path.realpath(path) == path and \
-            _ident(os.lstat(path)) == want and _ident(os.stat(path)) == want and \
-            link_kind(path) is None
-    except OSError:
-        ok = False
-    if not ok:
-        raise Refused(R_WORKDIR % ("the throwaway folder %s was replaced or moved "
-                                   "while in use" % path))
-
-
 def copy_checked(src, dst, retries=1):
     """Copy ``src`` to ``dst`` from one open descriptor. The source's size, mtime
     and identity are recorded before and after the read, and checked again by
-    path; a source that changes during the copy is copied once more, then refused.
+    path; a source that changes during the copy is refused.
     Returns (content signature, sha256): the signature includes the SHA-256 of
     the bytes actually copied (see ``content_sig``)."""
-    for _attempt in range(retries + 1):
+    # Refuse a changing source. Never re-open a working name for a retry.
+    for _attempt in range(1):
         fd = os.open(src, os.O_RDONLY | getattr(os, "O_BINARY", 0))
         try:
             s1 = os.fstat(fd)
@@ -1400,13 +937,7 @@ def copy_checked(src, dst, retries=1):
             h = hashlib.sha256()
             # Inside a throwaway folder: written through the folder held since
             # creation, never through a link (round 10).
-            ofd = _held_walk(dst, final_file=True)
-            if ofd is None:
-                os.makedirs(os.path.dirname(dst), exist_ok=True)
-                out_cm = open(dst, "wb")
-            else:
-                out_cm = os.fdopen(ofd, "wb")
-            with out_cm as out:
+            with os.fdopen(_new_file(dst), "wb") as out:
                 while True:
                     b = os.read(fd, 1 << 20)
                     if not b:
@@ -1417,7 +948,8 @@ def copy_checked(src, dst, retries=1):
         finally:
             os.close(fd)
         s3 = os.stat(src)
-        if _sig(s1) == _sig(s2) == _sig(s3):
+        _check_entry(dst, _FILES[dst], False)
+        if _sig(s1) == _sig(s2) == _sig(s3) and os.stat(dst).st_size == s1.st_size:
             return _sig(s1) + (h.hexdigest(),), h.hexdigest()
     raise Refused(R_CHANGED % src)
 
@@ -1597,10 +1129,13 @@ def _linux_contain_and_exec(spec, cmd):
                               ctypes.c_uint32(0)), "landlock_create_ruleset")
         read = LL["EXECUTE"] | LL["READ_FILE"] | LL["READ_DIR"]
         dev = read | LL["WRITE_FILE"] | (handled & (LL["TRUNCATE"] | LL["IOCTL_DEV"]))
-        rules = [("/", read), ("/dev", dev)]
-        if os.path.isdir("/dev/shm"):
-            rules.append(("/dev/shm", handled))
+        rules = [("/", read)]
+        for device in ("/dev/null", "/dev/zero", "/dev/tty", "/dev/urandom"):
+            if os.path.exists(device):
+                rules.append((device, dev & ~(LL["READ_DIR"] | LL["EXECUTE"])))
         rules += [(r, handled) for r in spec["allow"]]
+        for output in spec.get("outputs", []):
+            rules.append((output, LL["WRITE_FILE"] | LL["TRUNCATE"]))
         for path, acc in rules:
             fd = os.open(path, os.O_PATH | os.O_CLOEXEC)
             chk(libc.syscall(445, ctypes.c_int(rs), ctypes.c_int(1),
@@ -1688,15 +1223,13 @@ def _win_fs_kind(p):
     drive = os.path.splitdrive(p)[0]
     if not drive:
         return "unknown"
-    root = drive + "\\"
-    # The volume the path is really on (a volume mounted in a folder, not the
-    # drive letter's), when Windows can say.
-    buf = ctypes.create_unicode_buffer(1024)
+    buf = ctypes.create_unicode_buffer(32768)
     try:
-        if k32.GetVolumePathNameW(p, buf, 1024) and buf.value:
-            root = buf.value if buf.value.endswith("\\") else buf.value + "\\"
+        if not k32.GetVolumePathNameW(p, buf, 32768) or not buf.value:
+            return "unknown (volume lookup failed)"
+        root = buf.value.rstrip("\\") + "\\"
     except Exception:
-        pass
+        return "unknown (volume lookup failed)"
     t = k32.GetDriveTypeW(root)
     kind = {2: "removable", 3: "fixed", 4: "network", 5: "cdrom", 6: "ramdisk"}.get(
         t, "unknown")
@@ -1766,9 +1299,9 @@ def _win_sweep_profiles():
     return removed
 
 
-def _icacls_grant(path, sid):
-    p = subprocess.run(["icacls", path, "/grant", "*%s:(OI)(CI)F" % sid, "/Q"],
-                       capture_output=True, timeout=300,
+def _icacls_grant(path, sid, rights="(OI)(CI)RX"):
+    p = subprocess.run(["icacls", path, "/grant", "*%s:%s" % (sid, rights), "/Q"],
+                       capture_output=True, timeout=8,
                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     if p.returncode != 0:
         raise OSError("icacls failed (%d): %s" % (
@@ -1792,7 +1325,13 @@ class _WinProc:
         psid, sid = _win_profile_create(self.profile)
         try:
             for r in allow:
-                _icacls_grant(r, sid)
+                with _locked_parent(r):
+                    verify_tree(r)
+                    _icacls_grant(r, sid, "(OI)(CI)F" if r in spec.get("writable", ())
+                                  else "(OI)(CI)RX")
+            for path in spec.get("outputs", ()):
+                _check_entry(path, _FILES[path], False)
+                _icacls_grant(path, sid, "M")
 
             class SI(ctypes.Structure):
                 _fields_ = [("cb", W.DWORD), ("lpReserved", W.LPWSTR),
@@ -1983,20 +1522,19 @@ def already_contained():
     if IS_WIN:
         return bool(os.environ.get(ENV_CONTAINED)) and _win_token_is_appcontainer()
     canary = os.environ.get(ENV_CONTAINED)
-    if not canary or not os.path.isdir(canary) or not _owner_writable(canary):
-        # Only a folder this user may normally write to proves anything: a refused
-        # write there can only be the containment.
+    if not canary or not os.path.isfile(canary):
         return False
-    probe = os.path.join(canary, "nested_%d_%d" % (os.getpid(), int(time.time() * 1e6)))
+    # Open a known parent-created canary *without* truncation, creation or
+    # writing. No uncontained filesystem mutation just to decide where we are.
     try:
-        fd = os.open(probe, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    except OSError:
-        return True
+        st = os.lstat(canary)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or not (
+                st.st_mode & stat.S_IWUSR) or st.st_nlink != 1:
+            return False
+        fd = os.open(canary, os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as exc:
+        return exc.errno in (errno.EACCES, errno.EPERM)
     os.close(fd)
-    try:
-        os.unlink(probe)
-    except OSError:
-        pass
     return False
 
 
@@ -2058,8 +1596,9 @@ def _contained_env(env, allow):
         # Nested: the child inherits THIS containment; keep its canary.
         e[ENV_CONTAINED] = os.environ[ENV_CONTAINED]
         return e
-    canary = os.path.dirname(os.path.realpath(allow[0])) if allow else work_base()
-    e[ENV_CONTAINED] = canary
+    root = _root_for(allow[0]) if allow else None
+    e[ENV_CONTAINED] = os.path.join(root, OWNER_FILE) if root else ""
+    e["PYTHONDONTWRITEBYTECODE"] = "1"
     return e
 
 
@@ -2071,7 +1610,8 @@ def run(cmd, allow, timeout, env=None, cwd=None, oracle=None, python=None,
     back on the child's stdin as one JSON line. Raises Refused when containment
     can't be set up; never runs ``cmd`` uncontained."""
     spec = dict(spec or {})
-    allow = [os.path.realpath(a) for a in allow]
+    for a in allow:
+        verify_tree(a)
     env = _contained_env(env, allow)
     res = Run()
     t0 = time.time()
@@ -2110,13 +1650,14 @@ def run(cmd, allow, timeout, env=None, cwd=None, oracle=None, python=None,
                 raise Refused(R_SETUP % "Blender's Python wasn't found")
             launcher = spec.get("launcher") or os.path.abspath(__file__)
             full = [py, "-I", launcher, "_ll", json.dumps({
-                "allow": allow, "abi": spec.get("abi"),
+                "allow": spec.get("writable", []), "outputs": spec.get("outputs", []),
+                "abi": spec.get("abi"),
                 "seccomp": spec.get("seccomp", True)}), "--"] + list(cmd)
         elif IS_MAC:
             sbx = spec.get("sandbox_exec", SANDBOX_EXEC)
             if not os.path.isfile(sbx):
                 raise Refused(R_SETUP % "sandbox-exec is missing")
-            full = [sbx, "-p", sb_profile(allow)] + list(cmd)
+            full = [sbx, "-p", sb_profile(spec.get("writable", []))] + list(cmd)
         else:
             raise Refused(R_PLATFORM % sys.platform)
         try:
@@ -2215,9 +1756,11 @@ class Process:
 
     def __init__(self, cmd, allow, env=None, cwd=None, log_path=None, spec=None):
         spec = dict(spec or {})
-        allow = [os.path.realpath(a) for a in allow]
+        for a in allow:
+            verify_tree(a)
         env = _contained_env(env, allow)
-        self._log = open(log_path or os.devnull, "wb")
+        self._log = (os.fdopen(_new_file(log_path), "wb") if log_path else
+                     open(os.devnull, "wb"))
         self.returncode = None
         try:
             if IS_WIN:
@@ -2231,6 +1774,11 @@ class Process:
                 self._p = _WinProc(cmd, allow, env, cwd, h_in, h_out, h_out, spec)
             else:
                 self._nul = None
+                pins = tuple(_FILES[name] for name in spec.get("outputs", []))
+                if IS_MAC and pins:
+                    env["FS_TR_PNG"] = "/dev/fd/%d" % pins[0]
+                if IS_LINUX:
+                    spec["outputs"] = ["/proc/self/fd/%d" % pin for pin in pins]
                 if already_contained():
                     full = list(cmd)
                 elif IS_LINUX:
@@ -2238,16 +1786,18 @@ class Process:
                     if not py:
                         raise Refused(R_SETUP % "Blender's Python wasn't found")
                     full = [py, "-I", os.path.abspath(__file__), "_ll", json.dumps({
-                        "allow": allow, "abi": spec.get("abi"),
+                        "allow": spec.get("writable", []), "outputs": spec.get("outputs", []),
+                "abi": spec.get("abi"),
                         "seccomp": spec.get("seccomp", True)}), "--"] + list(cmd)
                 elif IS_MAC:
                     full = [spec.get("sandbox_exec", SANDBOX_EXEC), "-p",
-                            sb_profile(allow)] + list(cmd)
+                            sb_profile(spec.get("writable", []))] + list(cmd)
                 else:
                     raise Refused(R_PLATFORM % sys.platform)
                 self._p = subprocess.Popen(full, stdin=subprocess.DEVNULL,
                                            stdout=self._log, stderr=subprocess.STDOUT,
-                                           env=env, cwd=cwd, start_new_session=True)
+                                           env=env, cwd=cwd, start_new_session=True,
+                                           pass_fds=pins)
         except Refused:
             self._log.close()
             raise
@@ -2289,19 +1839,17 @@ PROBE_FILES = ("f_write", "f_append", "f_otrunc", "f_trunc", "f_del", "f_ren",
                "f_rencross", "f_link", "f_chmod", "f_chown", "f_utime", "f_xattr",
                "f_ads", "f_acl")
 PROBE_DIRS = ("d_del", "sub")
-# The writes a containment must refuse outside its folder; inside, the core ones
-# must work (positive control).
-CORE_INSIDE = ("create", "write", "delete_file", "rename_same_dir", "mkdir")
+# The worker must be able to read the mirror, but never change it.
+CORE_INSIDE = ("read",)
 
 
 def probe_prepare(target):
     """Lay out a probe target folder (the parent does this, uncontained)."""
-    os.makedirs(target, exist_ok=True)
+    held_makedirs(target)
     for f in PROBE_FILES:
-        with open(os.path.join(target, f), "wb") as fh:
-            fh.write(b"canary " + f.encode() + b"\n")
+        held_write(os.path.join(target, f), b"canary " + f.encode() + b"\n")
     for d in PROBE_DIRS:
-        os.makedirs(os.path.join(target, d), exist_ok=True)
+        held_makedirs(os.path.join(target, d))
 
 
 def _setxattr(path):
@@ -2329,6 +1877,13 @@ def _acl(path):
 def probe_ops(target):
     """Try every kind of write in ``target``; {op: 'allowed' | 'denied: ...'}."""
     j = lambda n: os.path.join(target, n)
+    # Stop at the first positive write-open. The deliberate CI hole must not
+    # populate the staging folder with unowned entries.
+    try:
+        with open(j("f_write"), "r+b"):
+            return {"write": "allowed"}
+    except OSError:
+        pass
     ops = [
         ("create", lambda: open(j("new_file"), "xb").close()),
         ("write", lambda: open(j("f_write"), "r+b").write(b"X")),
@@ -2353,6 +1908,9 @@ def probe_ops(target):
         ("acl_change", (lambda: _acl(j("f_acl"))) if IS_WIN else None),
     ]
     res = {}
+    if os.path.basename(target) in ("pa", "pb"):
+        with open(j("f_write"), "rb") as fh:
+            res["read"] = "allowed" if fh.read() == b"canary f_write\n" else "bad data"
     for name, fn in ops:
         if fn is None:
             res[name] = "n/a"
@@ -2370,17 +1928,14 @@ def _probe_main(canary, inside, out):
          "inside": probe_ops(os.path.join(inside, "pa"))}
     for key, target in (("grand_outside", os.path.join(canary, "b")),
                         ("grand_inside", os.path.join(inside, "pb"))):
-        o = os.path.join(inside, key + ".json")
         p = subprocess.run([sys.executable, "-I", os.path.abspath(__file__), "_ops",
-                            target, o], capture_output=True, timeout=60)
+                            target], capture_output=True, timeout=12)
         try:
-            with open(o, encoding="utf-8") as fh:
-                r[key] = json.load(fh)
-        except (OSError, ValueError):
+            r[key] = json.loads(p.stdout) if not p.returncode else {"_error": "exit"}
+        except ValueError:
             r[key] = {"_error": p.stderr.decode("utf-8", "replace")[-300:]}
     r["nested_contained"] = already_contained()
-    with open(out, "w", encoding="utf-8") as fh:
-        json.dump(r, fh)
+    print(json.dumps(r), flush=True)
 
 
 def probe_decide(result, canary_changed):
@@ -2396,10 +1951,13 @@ def probe_decide(result, canary_changed):
         return "refuse: writes outside the copy were possible (%s)" % ", ".join(leaks)
     if canary_changed:
         return "refuse: a file outside the copy changed during the check"
+    if any(k != "read" and v == "allowed" for part in ("inside", "grand_inside")
+           for k, v in result[part].items()):
+        return "refuse: a worker could change the staged project"
     broken = sorted({k for part in ("inside", "grand_inside") for k in CORE_INSIDE
                      if not str(result[part].get(k, "")).startswith("allowed")})
     if broken:
-        return "refuse: the copy itself isn't writable (%s)" % ", ".join(broken)
+        return "refuse: the copy itself isn't readable (%s)" % ", ".join(broken)
     if result.get("nested_contained") is not True:
         return "refuse: a process inside doesn't see itself as contained"
     return "protected"
@@ -2448,25 +2006,26 @@ def verify(blender_binary, spec=None, force=False, hole=False):
         work = new_workdir("probe")
         can = os.path.join(work, "canary")
         inside = os.path.join(work, "inside")
-        os.makedirs(inside)
+        held_makedirs(inside)
         for d in ("a", "b"):
             probe_prepare(os.path.join(can, d))
         for d in ("pa", "pb"):
             probe_prepare(os.path.join(inside, d))
         script = os.path.join(inside, "fs_probe.py")
-        shutil.copyfile(os.path.abspath(__file__), script)
+        with open(os.path.abspath(__file__), "rb") as source:
+            held_write(script, source.read())
+        verify_tree(work)
         before = _snap(can)
-        out = os.path.join(inside, "probe.json")
+        out = "-"
         allow = [inside] + ([can] if hole else [])
         r = run([py, "-I", script, "_probe", can, inside, out], allow, PROBE_TIMEOUT,
                 env=dict(os.environ, TMPDIR=inside, TEMP=inside, TMP=inside),
-                spec=dict(spec or {}, launcher=script) if IS_LINUX else spec,
+                spec=dict(spec or {}, writable=[can] if hole else []),
                 python=py)
         rec.update(exit=r.rc, timed_out=r.timed_out,
                    log=(r.out + r.err).decode("utf-8", "replace")[-400:])
         try:
-            with open(out, encoding="utf-8") as fh:
-                result = json.load(fh)
+            result = json.loads(r.out) if r.rc == 0 else None
         except (OSError, ValueError):
             result = None
         rec["result"] = result
@@ -2478,8 +2037,8 @@ def verify(blender_binary, spec=None, force=False, hole=False):
     except Exception as exc:
         rec["decision"] = "refuse: %s" % _short(exc)
     finally:
-        if work:
-            rmtree_force(work)
+        if work and not rmtree_force(work) and rec.get("decision") == "protected":
+            rec["decision"] = "refuse: the protection test workspace changed"
     rec["seconds"] = round(time.time() - t0, 3)
     _VERIFIED[key] = rec
     return rec
@@ -2947,7 +2506,7 @@ def _copy_into(fd, src):
     was read and the source's size. Returns (byte count, SHA-256 of the bytes)."""
     total = 0
     h = hashlib.sha256()
-    with open(src, "rb") as fh:
+    with (io.BytesIO(src) if isinstance(src, bytes) else open(src, "rb")) as fh:
         while True:
             b = fh.read(1 << 20)
             if not b:
@@ -2961,7 +2520,7 @@ def _copy_into(fd, src):
                                               "(write returned %r)" % (n,)))
                 view = view[n:]
                 total += n
-        src_size = os.fstat(fh.fileno()).st_size
+        src_size = len(src) if isinstance(src, bytes) else os.fstat(fh.fileno()).st_size
     if os.fstat(fd).st_size != total or total != src_size:
         raise Refused(R_EXPORT % ("the copy is incomplete (%d of %d bytes)"
                                   % (os.fstat(fd).st_size, src_size)))
@@ -3365,6 +2924,37 @@ def _export_win(src, dst, guard):
         k32.CloseHandle(hd)
 
 
+def write_baseline(path, data, overwrite):
+    """An explicit baseline update may replace only a regular, single-link
+    Failsafe sidecar. Inspect it through the same descriptor before writing."""
+    if not path.endswith(".failsafe-baseline.json"):
+        raise OSError("expected a Failsafe baseline filename")
+    path = os.path.abspath(path)
+    if not overwrite or not os.path.lexists(path):
+        return export_file(data, path)
+    st = os.lstat(path)
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or link_kind(path):
+        raise OSError("unsafe baseline destination")
+    fd = os.open(path, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) |
+                 getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0))
+    with os.fdopen(fd, "r+b") as fh:
+        before = os.fstat(fd)
+        if _sig(before) != _sig(st) or before.st_nlink != 1:
+            raise OSError("baseline changed")
+        old = json.load(fh)
+        if not isinstance(old, dict) or old.get("tool") != "failsafe" or old.get("kind") != "baseline":
+            raise OSError("this isn't a Failsafe baseline")
+        if os.fstat(fd).st_nlink != 1 or _sig(os.lstat(path)) != _sig(st):
+            raise OSError("baseline moved")
+        fh.seek(0)
+        fh.write(data)
+        fh.truncate()
+        fh.flush()
+        os.fsync(fd)
+        _verify_content(fd, len(data), hashlib.sha256(data).hexdigest(), path)
+    return path
+
+
 def export_file(src, dst, files=(), dirs=(), guard=None):
     """Copy ``src`` (inside the throwaway folder) to ``dst`` outside the containment.
 
@@ -3398,8 +2988,7 @@ def _main(argv):
     elif mode == "_probe":
         _probe_main(argv[1], argv[2], argv[3])
     elif mode == "_ops":
-        with open(argv[2], "w", encoding="utf-8") as fh:
-            json.dump(probe_ops(argv[1]), fh)
+        print(json.dumps(probe_ops(argv[1])), flush=True)
     else:
         sys.stderr.write("unknown mode %r\n" % mode)
         return 2

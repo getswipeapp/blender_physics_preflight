@@ -285,46 +285,34 @@ def dumps(manifest):
                       indent=1, sort_keys=True, ensure_ascii=True)
 
 
-def write(manifest, path):
-    """Write the manifest, never over anything (AUDIT-01).
+_CAPTURE = None
 
-    Inside a protected scan ``path`` is in the scan's own fresh output folder:
-    created exclusively, never through a link. Anywhere else it goes through the
-    same guarded export as the protected scan's manifest: written completely in
-    a throwaway folder of Failsafe's own, then published at ``path`` only if
-    nothing exists there and it isn't a project file or inside a cache folder the
-    manifest names (an earlier version followed a link at ``path + ".tmp"`` and
-    could overwrite a .blend). Raises OSError (incl. a refusal) if not written.
-    Returns where the complete manifest is."""
-    from . import location
+
+def write(manifest, path):
+    """Deliver bytes on the worker pipe or use the parent's guarded publisher."""
+    from . import location, protect
     data = dumps(manifest) + "\n"
     if location.mapped():
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL |
-                     getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0), 0o644)
-        with os.fdopen(fd, "w", encoding="ascii", newline="\n") as fh:
-            fh.write(data)
+        if _CAPTURE is None or _CAPTURE:
+            raise OSError("no protected manifest channel")
+        _CAPTURE.append(data)
         return path
-    from . import protect
-    gf, gd = manifest.get("_guard") or ([], [])
-    work = protect.new_workdir("manifest")
+    files, dirs = manifest.get("_guard") or ([], [])
     try:
-        src = os.path.join(work, "manifest.json")
-        with open(src, "x", encoding="ascii", newline="\n") as fh:
-            fh.write(data)
-        try:
-            return protect.export_file(src, path, files=gf, dirs=gd)
-        except protect.Refused as exc:
-            raise OSError("not written: %s" % exc.reason)
-    finally:
-        mark = list(protect.CLEANUP_LEFT)
-        if not protect.rmtree_force(work):
-            left = [x for x in protect.CLEANUP_LEFT if x not in mark] or [work]
-            sys.stderr.write("Failsafe: warning: throwaway files were left in place "
-                             "because they could not be removed safely: %s\n"
-                             % "; ".join(left[:5]))
+        files, dirs = set(files), set(dirs)
+        if manifest.get("format") == FORMAT:
+            from . import protected_scan
+            extra_files, extra_dirs = protected_scan.session_guard()
+            files.update(extra_files)
+            dirs.update(extra_dirs)
+        for f in list(files):
+            if not os.path.isfile(f):
+                files.discard(f)
+                dirs.add(f)
+        return protect.export_file(data.encode("ascii"), path, files=files, dirs=dirs)
+    except protect.Refused as exc:
+        raise OSError("not written: %s" % exc.reason) from exc
 
-
-# -------------------------------------------------------------- verifying --
 
 def load(path):
     with open(path, "r", encoding="utf-8") as fh:

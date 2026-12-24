@@ -294,55 +294,99 @@ def disk_free(path):
     return a["free"]
 
 
-def place_of(folder):
-    """Everything checks #30 and #36 need about an output FOLDER, answered in one
-    go from the filesystem where it is called (AUDIT-01 round 10: existence, type,
-    links, permission and volume were answered piecemeal, partly from the
-    mirror, and gave PASS for a cache file in the way, a dangling link onto a
-    read-only folder on another volume, and a folder without search permission).
+def _destination(folder):
+    """Expand one link at a time. In particular a relative link target starts
+    at its real parent and '..' is applied only AFTER prior links are followed."""
+    import stat
+    from collections import deque
+    if not os.path.isabs(folder):
+        raise OSError("the output path is not absolute")
+    if os.name == "nt":
+        folder = folder.replace("/", "\\")
+    drive, tail = os.path.splitdrive(folder)
+    cur, parts = drive + os.sep, deque(tail.split(os.sep))
+    links = 0
+    while parts:
+        name = parts.popleft()
+        if name in ("", "."):
+            continue
+        if name == "..":
+            cur = os.path.dirname(cur)
+            continue
+        p = os.path.join(cur, name)
+        try:
+            st = os.lstat(p)
+        except FileNotFoundError:
+            missing = [name] + [x for x in parts if x not in ("", ".")]
+            if ".." in missing:
+                raise OSError("parent traversal through a missing folder")
+            return "dir", cur, missing
+        if stat.S_ISLNK(st.st_mode) or getattr(st, "st_file_attributes", 0) & 0x400:
+            links += 1
+            if links > 40:
+                raise OSError("too many links")
+            target = os.readlink(p)
+            if os.name == "nt" and target.startswith("\\\\?\\"):
+                if target.startswith("\\\\?\\UNC\\"):
+                    raise OSError("network output link")
+                target = target[4:]
+            vol, rest = os.path.splitdrive(target)
+            if os.path.isabs(target):
+                cur = (vol or os.path.splitdrive(cur)[0]) + os.sep
+            elif vol:
+                raise OSError("drive-relative link")
+            parts.extendleft(reversed(rest.split(os.sep)))
+        elif not stat.S_ISDIR(st.st_mode):
+            return "file", p, list(parts)
+        else:
+            cur = p
+    return "dir", cur, []
 
-    Walks up from ``folder``; a link on the way is followed to where it leads,
-    dangling or not. Returns a dict: ``kind`` "dir" (``anc`` the existing folder
-    the frames would go in or be made under, ``missing`` the names Blender would
-    create, ``w_ok`` whether this user can create entries there: write AND
-    search, ``free`` bytes free on ITS volume), "file" (``anc`` an entry in the
-    way that isn't a folder), "none" (nothing exists up to the top) or "unknown"
-    (``why``)."""
-    cur = os.path.normpath(folder)
-    missing = []
-    for _ in range(256):
-        try:
-            st = os.lstat(cur)
-        except (FileNotFoundError, NotADirectoryError):
-            parent = os.path.dirname(cur)
-            if parent == cur:
-                return {"kind": "none"}
-            missing.insert(0, os.path.basename(cur))
-            cur = parent
-            continue
-        except OSError as exc:
-            return {"kind": "unknown", "why": "%s: %s" % (cur, exc)}
-        import stat as _st
-        if _st.S_ISLNK(st.st_mode):
+
+def place_of(folder):
+    """One answer about the real output folder, or its real existing parent."""
+    try:
+        kind, cur, missing = _destination(folder)
+        if kind != "dir":
+            return {"kind": kind, "anc": cur, "missing": missing}
+        st = os.stat(cur)
+        if os.name == "nt":
+            from . import protect
+            # FILE_ADD_FILE or FILE_ADD_SUBDIRECTORY plus traversal. os.access
+            # on Windows only checks the read-only attribute, not the ACL.
             try:
-                tgt = os.readlink(cur)
-            except OSError as exc:
-                return {"kind": "unknown", "why": "%s: %s" % (cur, exc)}
-            if os.name == "nt" and tgt.startswith("\\\\?\\") and \
-                    not tgt.startswith("\\\\?\\UNC\\"):
-                tgt = tgt[4:]          # Windows' long-path prefix, not a place
-            cur = os.path.normpath(os.path.join(os.path.dirname(cur), tgt))
-            continue
-        if not _st.S_ISDIR(st.st_mode):
-            return {"kind": "file", "anc": cur, "missing": missing}
-        try:
-            w_ok = bool(os.access(cur, os.W_OK | os.X_OK))
-            free = int(shutil.disk_usage(cur).free)
-        except OSError as exc:
-            return {"kind": "unknown", "why": "%s: %s" % (cur, exc)}
-        return {"kind": "dir", "anc": cur, "missing": missing, "w_ok": w_ok,
-                "free": free}
-    return {"kind": "unknown", "why": "too many links from %s" % folder}
+                pin = protect._win_open(cur, access=0x20 | (4 if missing else 2), share=3)
+            except PermissionError:
+                w_ok = False
+                free = shutil.disk_usage(cur).free
+            else:
+                try:
+                    w_ok = True
+                    free = shutil.disk_usage(cur).free
+                finally:
+                    protect._close_pin(pin)
+        else:
+            flags = getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | os.O_NOFOLLOW
+            try:
+                fd = os.open(cur, flags)
+            except PermissionError:
+                # A searchable write-only directory need not allow listing.
+                w_ok = os.access(cur, os.W_OK | os.X_OK)
+                free = shutil.disk_usage(cur).free
+            else:
+                try:
+                    if not os.path.samestat(st, os.fstat(fd)):
+                        raise OSError("destination changed")
+                    w_ok = os.access(".", os.W_OK | os.X_OK, dir_fd=fd)
+                    volume = os.fstatvfs(fd)
+                    free = volume.f_bavail * volume.f_frsize
+                finally:
+                    os.close(fd)
+        if (kind, cur, missing) != _destination(folder) or not os.path.samestat(st, os.stat(cur)):
+            raise OSError("destination changed during the check")
+        return {"kind": "dir", "anc": cur, "missing": missing, "w_ok": w_ok, "free": free}
+    except (OSError, ValueError, NotImplementedError) as exc:
+        return {"kind": "unknown", "why": str(exc)}
 
 
 def output_place(folder):

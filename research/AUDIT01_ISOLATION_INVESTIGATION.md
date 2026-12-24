@@ -1209,3 +1209,37 @@ Regressions: `tests/audit01_round10.py` (23 plain-Python rows in the unit group)
 Found while running CI (builder-reported): Windows wrote the ownership record in text mode (CR LF), so cleanup refused every folder as "record changed"; the record is now written byte-exact. On macOS the held throwaway folder was registered under `/var/...` while other paths use `/private/var/...`; it is registered by its real name. Folders made inside a throwaway folder on Windows are made plainly (as before) with their identity remembered; making them through the sub-folder record broke the contained child's access. Runs: `7334507` and `f925dd2` failed on those; `47ee110` passed all 12 configurations 1800/1800. The next run (on the research-note commit `0184176`) failed one Linux row once: an interrupt held back while a throwaway folder was made was acted on by Python only after the folder had been returned, so the folder stayed. Held-back interrupts are now taken off the queue and acted on inside the guarded block (`_Masked.__exit__`: `sigpending`, `sigwait`, then the Python handler), before control leaves it. The CI runs on the final candidate are listed in its review handoff.
 
 Stated limits: Blender saves the session copy by name; a same-user process that swaps the throwaway folder in the instant between the identity check and the save is caught right after (refused, reported, nothing at the name touched), not prevented. Windows has no folder descriptors, so its checks are by name on each folder.
+
+## Option B implementation · 2026-12-24
+
+The twelve earlier candidates and all unresolved findings remain in scope. The starting
+commit is `aa7f514aebfff333ab334116df93396bc7f3a35c`, tree
+`db6f207c06bd8347a34235a57026ee3d2f718c04`. Codex (OpenAI) handled design, setup,
+tests, implementation, integration and records since that point. The test-first
+commit is `6aba6ef`. Authority is recorded externally as FS-FLEX-01-C04-20261222
+and AUDIT01-OPTION-B-20261224. No product verdict has been counted.
+
+Protect user projects, cache data, linked assets and unrelated files including
+timestamps against unintended changes and concurrent interference by processes
+running under the same account. Refuse an unproved operation before it starts.
+Keep useful read-only checks independent of optional operations.
+
+* Only the live creation journal and open handles authorize cleanup. Never adopt a
+  folder's contents. Abort on unexpected names, changed markers, extra links or
+  lost identity. Retire inspected names. Stale records can trigger warnings only.
+  Ordinary Ctrl+C defers through registration without blocking on a signal.
+* Contained inspections and scans receive read access. Results and manifests
+  return on process pipes. Compute protected locations after the complete library
+  traversal, including intermediate holders, missing parents and absolute inputs.
+  Standalone export uses the same declarations. Judge access and capacity on
+  the original resolved parent. Uncertain answers stay unknown.
+* No Blender save from the live session. The isolated evaluation consumes a
+  bounded numeric description of supported transforms. Unsupported animation
+  remains unverified. The opt-in render uses a saved copy, with file exports
+  disabled and only a dedicated PNG output. Existing save and script hazards
+  still have disposable real-Blender controls in the matrix.
+* The external ledger tracks attempts, full hashes, evidence and independent
+  review. Builder verification pending. In particular POSIX removal uses an
+  exclusive retirement name and a pinned identity check before unlink. A
+  remaining last-operation race must not be mistaken for atomic deletion by
+  handle. No certification claim.

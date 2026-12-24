@@ -335,9 +335,9 @@ def save_baseline(scene, path, overwrite=False, cache_hashes=None):
         carried = _existing_cache_hashes(path)
         if carried is not None:
             data["cache_hashes"] = carried
-    with open(path, "w", encoding="utf-8") as fh:
-        json.dump(data, fh, indent=2, sort_keys=True)
-    return path
+    from . import protect
+    return protect.write_baseline(path, json.dumps(data, indent=2, sort_keys=True).encode("utf-8"),
+                                  overwrite)
 
 
 def _existing_cache_hashes(path):

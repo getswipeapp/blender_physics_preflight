@@ -293,7 +293,8 @@ def contained_runner(workdir):
 
 def _tmp_env(workdir):
     t = os.path.join(workdir, "tmp")
-    os.makedirs(t, exist_ok=True)
+    from . import protect
+    protect.held_makedirs(t)
     return dict(os.environ, TMPDIR=t, TEMP=t, TMP=t)
 # GUARD-01 (a security restriction; permanence awaits the owner's decision). Failsafe
 # never runs a file's scripts, but it may REUSE a Python driver's result that the
@@ -309,103 +310,63 @@ W_NONE = "no result from your own session could be reused for it"
 R_MISSING = "the isolated evaluation did not return it"
 
 _CHILD = r'''
-import bpy, json, re, sys
+import bpy, hashlib, json, sys
+from mathutils import Matrix
 P = json.loads(sys.argv[sys.argv.index("--") + 1])
-req = P.get("req", {})
-out = {"scenes": {}, "autoexec_fail": False, "probes": {}, "inject_fail": []}
-# The snapshot is APPENDED into an empty session, not opened: opening a .blend
-# evaluates it at once, and Blender's "secure" driver evaluator would run Python
-# expressions it whitelists even with auto-run off. Appending evaluates nothing, so
-# every Python driver can be switched off below before anything is computed.
-bpy.ops.wm.read_homefile(use_empty=True)
-with bpy.data.libraries.load(P["snap"], link=False) as (src, dst):
-    _names = list(src.scenes)
-    dst.scenes = list(src.scenes)
-SC = {n: s for n, s in zip(_names, dst.scenes) if s is not None}
-out["load_eval"] = bool(bpy.app.autoexec_fail)
-# GUARD-01 trusted results: the user's OWN session already ran these Python drivers;
-# their stored results are put in place of the driver (no script is ever run here).
-_CP = re.compile(r'^(.*?)\["((?:[^"\\]|\\.)*)"\]$')
-for on, items in P.get("inject", {}).items():
-    ob = bpy.data.objects.get(on)
-    ad = ob.animation_data if ob is not None else None
-    for dp, ix, v in items:
-        try:
-            fc = ad.drivers.find(dp, index=ix)
-            ad.drivers.remove(fc)
-            m = _CP.match(dp)
-            if m:
-                owner = ob.path_resolve(m.group(1)) if m.group(1) else ob
-                owner[m.group(2)] = float(v)
-            else:
-                ob.path_resolve(dp)[ix] = float(v)
-        except Exception:
-            out["inject_fail"].append(on)
-rem = 0
-for attr in ("objects", "meshes", "shape_keys", "armatures", "scenes", "materials",
-             "node_groups", "worlds", "cameras", "lights", "curves", "lattices",
-             "particles", "textures", "collections", "grease_pencils", "volumes",
-             "pointclouds", "hair_curves", "speakers", "lightprobes", "metaballs",
-             "movieclips", "masks", "linestyles", "cache_files"):
-    for idb in (getattr(bpy.data, attr, None) or []):
-        for owner in (idb, getattr(idb, "node_tree", None)):
-            ad = getattr(owner, "animation_data", None) if owner is not None else None
-            for fc in (ad.drivers if ad else []):
-                d = fc.driver
-                if (not fc.mute) and d.type == "SCRIPTED" and not d.is_simple_expression:
-                    fc.mute = True          # never run (GUARD-01); objects it could
-                    rem += 1                # affect are reported as unverified
-out["remaining_py"] = rem
-import os as _os
-def _unread(l):
-    try:
-        if getattr(l, "is_missing", False):
-            return True
-        par = getattr(l, "parent", None)
-        p = bpy.path.abspath(l.filepath, library=par) if par else bpy.path.abspath(l.filepath)
-        return not _os.path.isfile(p)
-    except Exception:
-        return True
-out["libs_unread"] = sorted(l.filepath for l in bpy.data.libraries if _unread(l))[:5]
-def vals(ob):
-    mw = ob.matrix_world
-    mb = ob.matrix_basis
-    return {"mw": [list(r) for r in mw], "mb": [list(r) for r in mb],
-            "scale": list(ob.scale), "dims": list(ob.dimensions),
-            "drivers_ok": all(fc.driver.is_valid for fc in
-                              ((ob.animation_data.drivers if ob.animation_data else [])))}
-def probe(kind, on, path):
-    ob = bpy.data.objects.get(on)
-    if kind == "mw":
-        if path:
-            pb = ob.pose.bones[path]
-            return [x for r in (ob.matrix_world @ pb.matrix) for x in r] + \
-                   [x for r in pb.matrix_basis for x in r]
-        return [x for r in ob.matrix_world for x in r] + [x for r in ob.matrix_basis for x in r]
-    v = ob.path_resolve(path)
-    return [float(x) for x in v] if hasattr(v, "__len__") else [float(v)]
-for sname, names in req.items():
-    s = SC.get(sname)
-    if s is None:
-        continue
-    vl = next((v for v in s.view_layers if v.use), s.view_layers[0])
-    with bpy.context.temp_override(scene=s, view_layer=vl):
-        bpy.context.evaluated_depsgraph_get()
-        s.frame_set(s.frame_current)
-        got = {}
-        for n in names:
-            ob = bpy.data.objects.get(n)
-            if ob is not None:
-                got[n] = vals(ob)
-        pr = {}
-        for kind, on, path in P.get("probes", []):
-            try:
-                pr["%%s|%%s|%%s" %% (kind, on, path)] = probe(kind, on, path)
-            except Exception:
-                pass
-    out["scenes"][sname] = got
-    out["probes"][sname] = pr
-out["autoexec_fail"] = bool(bpy.app.autoexec_fail)
+with open(P["snap"], "rb") as fh:
+    raw = fh.read()
+if hashlib.sha256(raw).hexdigest() != P["sha256"]:
+    raise RuntimeError("transform data changed")
+plans = json.loads(raw)
+out = {"scenes": {}, "autoexec_fail": False, "probes": {}, "inject_fail": [],
+       "load_eval": False, "remaining_py": 0}
+for scene, plan in plans.items():
+    bpy.ops.wm.read_homefile(use_empty=True)
+    out["remaining_py"] += plan["blocked"]
+    objects = {}
+    for name, spec in plan["objects"].items():
+        mesh = None
+        if spec["bounds"]:
+            mesh = bpy.data.meshes.new("bounds")
+            mesh.from_pydata(spec["bounds"], [], [])
+            mesh.update()
+        ob = bpy.data.objects.new(name, mesh)
+        bpy.context.scene.collection.objects.link(ob)
+        objects[name] = ob
+        ob.rotation_mode = spec["mode"]
+        for attr, v in spec["attrs"].items():
+            setattr(ob, attr, v)
+    for name, spec in plan["objects"].items():
+        ob = objects[name]
+        if spec["parent"]:
+            ob.parent = objects[spec["parent"]]
+            ob.matrix_parent_inverse = Matrix(spec["inverse"])
+        for target, inverse in spec["constraints"]:
+            c = ob.constraints.new("CHILD_OF")
+            c.target = objects[target]
+            c.inverse_matrix = Matrix(inverse)
+    bpy.context.view_layer.update()
+    got = {}
+    for name in P["req"].get(scene, []):
+        if name in objects and name not in plan["invalid"]:
+            ob = objects[name]
+            got[name] = dict(mw=[list(r) for r in ob.matrix_world],
+                             mb=[list(r) for r in ob.matrix_basis],
+                             scale=list(ob.scale), dims=list(ob.dimensions), drivers_ok=True)
+    out["scenes"][scene] = got
+    probes = {}
+    for kind, name, path in P["probes"]:
+        if name not in objects:
+            continue
+        ob = objects[name]
+        if kind == "mw" and not path:
+            value = [v for m in (ob.matrix_world, ob.matrix_basis) for row in m for v in row]
+        elif kind != "mw" and path in plan["objects"][name]["attrs"]:
+            value = list(getattr(ob, path))
+        else:
+            continue
+        probes["|".join((kind, name, path))] = value
+    out["probes"][scene] = probes
 print("%s" + json.dumps(out, ensure_ascii=True) + "%s")
 ''' % (_START, _END)
 
@@ -676,37 +637,142 @@ def _parse(stdout):
     return data if isinstance(data, dict) else None
 
 
-def write_snapshot(path):
-    """Write a COPY of the whole session to ``path`` (a fresh OS temp folder).
+_VECTORS = ("location", "scale", "delta_location", "delta_scale", "rotation_euler",
+            "rotation_quaternion", "rotation_axis_angle", "delta_rotation_euler",
+            "delta_rotation_quaternion")
 
-    Uses Blender's own save path in copy mode: the session's file path, dirty flag
-    and data are unchanged, unsaved edits are included, and relative paths are
-    remapped so they still resolve from the temp folder.
-    ``bpy.data.libraries.write`` was rejected: on Blender 5.2.3 it CRASHES Blender
-    while copying a view layer of a scene built through the data API, which would
-    take the user's unsaved work down with it (recorded in
-    research/PHYS04A_EXACT_TRANSFORMS.md). Other add-ons' save handlers are held
-    back for the duration of the copy (and always restored), so a snapshot never
-    triggers someone else's on-save behaviour."""
-    h = bpy.app.handlers
-    held = {}
-    for name in ("save_pre", "save_post", "save_post_fail"):
-        lst = getattr(h, name, None)
-        if lst is not None:
-            held[name] = list(lst)
-            lst.clear()
-    try:
-        r = bpy.ops.wm.save_as_mainfile(filepath=path, copy=True, relative_remap=True,
-                                        compress=False, check_existing=False)
-        if "FINISHED" not in r:
-            raise RuntimeError("save copy returned %s" % sorted(r))
-    finally:
-        for name, items in held.items():
-            lst = getattr(h, name)
-            lst.clear()
-            lst.extend(items)
-    if not os.path.isfile(path):
-        raise RuntimeError("snapshot was not written")
+
+def _action_values(ad, frame):
+    """Sample only unambiguous, full-weight transform curves. Reading FCurves
+    does not change frame, build a dependency graph or execute a driver."""
+    if not ad:
+        return []
+    action, slot = ad.action, getattr(ad, "action_slot", None)
+    tracks = [tr for tr in ad.nla_tracks if not tr.mute and len(tr.strips)] if ad.use_nla else []
+    if tracks:
+        if action or len(tracks) != 1 or len(tracks[0].strips) != 1:
+            raise ValueError("layered animation")
+        strip = tracks[0].strips[0]
+        if (strip.type != 'CLIP' or strip.mute or strip.blend_type != 'REPLACE' or
+                strip.blend_in or strip.blend_out or strip.use_animated_time or
+                strip.use_animated_influence or strip.use_reverse or strip.repeat != 1 or
+                strip.scale != 1 or strip.modifiers or
+                not strip.frame_start <= frame <= strip.frame_end):
+            raise ValueError("complex NLA strip")
+        action, slot = strip.action, getattr(strip, "action_slot", None)
+        frame = strip.action_frame_start + frame - strip.frame_start
+    elif action and (ad.action_blend_type != 'REPLACE' or ad.action_influence != 1):
+        raise ValueError("blended action")
+    if action is None:
+        return []
+    if hasattr(action, "layers") and len(action.layers):
+        if len(action.layers) != 1 or len(action.layers[0].strips) != 1 or slot is None:
+            raise ValueError("ambiguous animation slot")
+        layer = action.layers[0].strips[0]
+        bag = layer.channelbag(slot)
+        if bag is None:
+            raise ValueError("missing animation slot")
+        curves = bag.fcurves
+    else:
+        curves = action.fcurves
+    out = []
+    for fc in curves:
+        if fc.mute or getattr(fc.group, "mute", False):
+            continue
+        if fc.data_path not in _VECTORS or not fc.is_valid or fc.is_empty:
+            raise ValueError("unsupported animated channel")
+        out.append((fc.data_path, fc.array_index, fc.evaluate(frame)))
+    return out
+
+
+def _plan(scene, objects, inject, probes):
+    plan, invalid, blocked, visiting = {}, {}, set(), set()
+    frame = scene.frame_current_final
+    def include(ob):
+        if ob is None or ob.name in visiting:
+            raise ValueError("missing or cyclic dependency")
+        if ob.name in plan:
+            if plan[ob.name]["id"] != ob.as_pointer():
+                raise ValueError("ambiguous object name")
+            return
+        visiting.add(ob.name)
+        try:
+            if ob.parent and ob.parent_type != "OBJECT":
+                raise ValueError("unsupported parenting")
+            if ob.rigid_body and ob.rigid_body.type == "ACTIVE":
+                raise ValueError("simulation-driven transform")
+            if ob.parent:
+                include(ob.parent)
+            mode = ob.rotation_mode
+            attrs = {key: list(getattr(ob, key)) for key in _VECTORS}
+            ad = ob.animation_data
+            for dp, ix, value in _action_values(ad, frame):
+                attrs[dp][ix] = value
+            for fc in (ad.drivers if ad else []):
+                if fc.mute:
+                    continue
+                dp, ix, drv = fc.data_path, fc.array_index, fc.driver
+                if dp not in attrs:
+                    raise ValueError("driver on unsupported channel")
+                if drv.type == "SCRIPTED" and not drv.is_simple_expression:
+                    values = [v for key, idx, v in inject.get(ob.name, ())
+                              if (dp, ix) == (key, idx)]
+                    if len(values) == 1:
+                        attrs[dp][ix] = values[0]
+                    else:
+                        blocked.add((ob.name, dp, ix))
+                elif drv.type == "SCRIPTED" and not len(drv.variables):
+                    # No eval(), even for Blender's simple expression language.
+                    # Only an actual numeric constant is transferable.
+                    attrs[dp][ix] = float(drv.expression)
+                else:
+                    raise ValueError("unsupported driver")
+            constraints = []
+            for c in ob.constraints:
+                if c.mute or not c.influence:
+                    continue
+                if (c.type != 'CHILD_OF' or c.subtarget or c.owner_space != 'WORLD'
+                        or c.target_space != 'WORLD' or c.influence != 1 or
+                        not all(getattr(c, "use_" + channel + "_" + axis)
+                                for channel in ("location", "rotation", "scale")
+                                for axis in "xyz")):
+                    raise ValueError("unsupported constraint")
+                include(c.target)
+                constraints.append([c.target.name, [list(r) for r in c.inverse_matrix]])
+            bounds = []
+            if ob.type == "MESH" and len(ob.data.vertices):
+                # Use original mesh bounds only. Never request evaluated geometry.
+                if ob.data.shape_keys or any(m.type not in ("CLOTH", "SOFT_BODY",
+                        "PARTICLE_SYSTEM", "COLLISION", "DYNAMIC_PAINT")
+                        for m in ob.modifiers):
+                    raise ValueError("geometry-dependent dimensions")
+                points = [tuple(v.co) for v in ob.data.vertices]
+                bounds = [[fn(axis) for axis in zip(*points)] for fn in (min, max)]
+            plan[ob.name] = dict(id=ob.as_pointer(), mode=mode, attrs=attrs, bounds=bounds,
+                                 parent=ob.parent.name if ob.parent else None,
+                                 inverse=[list(r) for r in ob.matrix_parent_inverse],
+                                 constraints=constraints)
+        finally:
+            visiting.discard(ob.name)
+    for obj in objects:
+        try:
+            include(obj)
+        except Exception as exc:
+            invalid[obj.name] = _short(exc)
+    for _, name, _ in probes:
+        try:
+            include(scene.objects.get(name))
+        except Exception:
+            pass  # an absent probe invalidates reuse
+    for item in plan.values():
+        del item["id"]
+    return {"objects": plan, "invalid": invalid, "blocked": len(blocked)}
+
+
+def write_snapshot(path, data):
+    """Write only declarative transform data. Blender never saves a live file."""
+    from . import protect
+    protect.held_write(path, data)
 
 
 def _inject_holds(data, req, inject, probes):
@@ -794,7 +860,7 @@ def evaluate(requests, timeout=TIMEOUT, runner=None, trusted=None):
         fail_all(C_SAVE % _short(exc))
         return res
     try:
-        snap = os.path.join(tmp, "snapshot.blend")
+        snap = os.path.join(tmp, "transforms.json")
         try:
             dirs = session_cache_dirs()
         except Exception as exc:
@@ -817,9 +883,16 @@ def evaluate(requests, timeout=TIMEOUT, runner=None, trusted=None):
             fail_all(C_SAVE % ("its caches couldn't be listed: %s" % _short(exc)))
             return res
         try:
-            write_snapshot(snap)
-            protect.verify_held(tmp)
-            size = os.path.getsize(snap)
+            import hashlib
+            plans = {name: _plan(bpy.data.scenes[name], requests[name], inject, probes)
+                     for name in req if name in bpy.data.scenes}
+            raw = json.dumps(plans, ensure_ascii=True, allow_nan=False).encode("ascii")
+            size = len(raw)
+            if size > cap:
+                fail_all(C_TOO_LARGE % (size // 1048576, MAX_SNAPSHOT_MB))
+                return res
+            write_snapshot(snap, raw)
+            protect.verify_tree(tmp)
         except protect.Refused as exc:
             fail_all(C_PROTECT % exc.reason)
             return res
@@ -836,8 +909,8 @@ def evaluate(requests, timeout=TIMEOUT, runner=None, trusted=None):
         t = scaled_timeout(timeout, size)
         res.timeout = t
         payload = {"req": req, "inject": inject, "probes": [list(p) for p in probes],
-                   "snap": snap}
-        argv = [binary, "-b", "--factory-startup", "--python-expr", _CHILD,
+                   "snap": snap, "sha256": hashlib.sha256(raw).hexdigest()}
+        argv = [binary, "-b", "--factory-startup", "-Y", "--python-expr", _CHILD,
                 "--", json.dumps(payload, ensure_ascii=True)]
         run = runner if runner is not None else contained_runner(tmp)
         data, cause = None, C_NO_RESULT
@@ -880,6 +953,10 @@ def evaluate(requests, timeout=TIMEOUT, runner=None, trusted=None):
                 v = got.get(n)
                 ob = objs_by_name.get(n)
                 if not isinstance(v, dict):
+                    unsupported = plans.get(s, {}).get("invalid", {}).get(n)
+                    if unsupported:
+                        res.unknown.setdefault(s, {})[n] = R_MISSING + " (" + unsupported + ")"
+                        continue
                     lu = data.get("libs_unread")
                     res.unknown.setdefault(s, {})[n] = R_MISSING + (
                         " (a linked library couldn't be read there: %s)"
@@ -900,20 +977,9 @@ def evaluate(requests, timeout=TIMEOUT, runner=None, trusted=None):
                         res.unknown.setdefault(s, {})[n] = R_MISSING
         return res
     finally:
-        try:
-            protect.verify_held(tmp)
-            moved = False
-        except protect.Refused:
-            moved = True
-        if moved:
-            # Something else is at its name now: never touched, never silent.
-            protect._note_left(tmp, "a copy of your session; the folder was "
-                               "replaced or moved while in use, so nothing at its "
-                               "name was touched")
-        elif not protect.rmtree_force(tmp) and \
-                not any(x.startswith(tmp) for x in protect.CLEANUP_LEFT):
-            # Never silent (AUDIT-01 round 10): it holds a copy of the session.
-            protect._note_left(tmp, "a copy of your session; couldn't be removed")
+        if not protect.rmtree_force(tmp) and not any(
+                x.startswith(tmp) for x in protect.CLEANUP_LEFT):
+            protect._note_left(tmp, "transform data could not be removed safely")
 
 
 class EvaluatedObject:
