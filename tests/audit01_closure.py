@@ -87,6 +87,20 @@ def _dead_pid():
     return p.pid
 
 
+def move_workspace(protect, path, target):
+    """Exercise replacement even on Windows builds that deny renaming parents
+    of pinned children. Check that denial, then simulate loss of the pins."""
+    try:
+        os.rename(path, target)
+    except PermissionError:
+        if os.name != "nt":
+            raise
+        protect.verify_held(path)
+        assert not os.path.lexists(target)
+        protect.release_work(path)
+        os.rename(path, target)
+
+
 def _forge(protect, d, pid, t):
     """Rewrite throwaway folder ``d``'s ownership record (identity kept)."""
     dev, ino = protect._ident(os.lstat(d))

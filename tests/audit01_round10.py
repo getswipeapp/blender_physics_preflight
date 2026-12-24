@@ -182,7 +182,8 @@ def _held_rows(protect, ps, tmp, add):
         os.makedirs(project)
         _write(os.path.join(project, "shot.blend"), b"BLENDER")
         aside = work + "_aside"
-        os.rename(work, aside)
+        from audit01_closure import move_workspace
+        move_workspace(protect, work, aside)
         refused = None
         try:
             os.symlink(project, work)
@@ -198,6 +199,8 @@ def _held_rows(protect, ps, tmp, add):
         if os.path.islink(work):
             os.unlink(work)
         os.rename(aside, work)
+        if work not in protect._HELD:
+            work = protect.new_workdir("r10_control")
 
         # F3: a sub-folder replaced by a link: the write goes through the held
         # folders, never into the project.

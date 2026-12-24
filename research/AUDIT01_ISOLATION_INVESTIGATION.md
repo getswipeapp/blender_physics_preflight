@@ -1243,3 +1243,24 @@ Keep useful read-only checks independent of optional operations.
   exclusive retirement name and a pinned identity check before unlink. A
   remaining last-operation race must not be mistaken for atomic deletion by
   handle. No certification claim.
+
+### Option B verification history
+
+All entries use the standard public GitHub runners and new disposable branches.
+The Windows commit for each run adds only the matching temporary push trigger.
+CI evidence is builder evidence. No outside review or release is authorized here.
+
+* B01, commit `d9e17bafaf05cf34b16b77c453d3ea73c61da5d2`,
+  tree `dd8ab3453234d9837b4da03d4c8e1c32a567b9a0`,
+  POSIX run `51633340999`. Linux 4.5.9 reached 1,812 rows, failing 23.
+  The free-space mock no longer reached the descriptor query. Background
+  Blender reported a freshly loaded file dirty, blocking the render controls.
+  Keep the descriptor and use disk_usage on it. Name the saved-file command
+  explicitly, exclude unsaved edits, retain the pending cache guards.
+* B01 Windows `1733422822102523df77ba37a732899328e5362d`,
+  tree `37cce8f678da317cb013c5772a3d5d4316f055c9`, run `51633344892`.
+  All four failed. 4.2.9 passed the containment probe. Other versions denied
+  the staged read, cascading into missing groups. Record grants per pinned
+  entry without inheritance. Preserve the blocked Windows move and explicitly
+  simulate loss of pins before repeating it. Normalize the temporary base
+  for warning paths and distinguish a missing drive from uncertain access.

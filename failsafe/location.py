@@ -349,7 +349,12 @@ def place_of(folder):
         kind, cur, missing = _destination(folder)
         if kind != "dir":
             return {"kind": kind, "anc": cur, "missing": missing}
-        st = os.stat(cur)
+        try:
+            st = os.stat(cur)
+        except FileNotFoundError:
+            if os.name == "nt" and os.path.dirname(cur) == cur:
+                return {"kind": "none"}
+            raise
         if os.name == "nt":
             from . import protect
             # FILE_ADD_FILE or FILE_ADD_SUBDIRECTORY plus traversal. os.access
@@ -378,8 +383,7 @@ def place_of(folder):
                     if not os.path.samestat(st, os.fstat(fd)):
                         raise OSError("destination changed")
                     w_ok = os.access(".", os.W_OK | os.X_OK, dir_fd=fd)
-                    volume = os.fstatvfs(fd)
-                    free = volume.f_bavail * volume.f_frsize
+                    free = shutil.disk_usage(fd).free
                 finally:
                     os.close(fd)
         if (kind, cur, missing) != _destination(folder) or not os.path.samestat(st, os.stat(cur)):

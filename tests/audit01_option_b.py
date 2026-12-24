@@ -64,7 +64,8 @@ def option_b_tests():
                     w = Path(p.new_workdir("moved"))
                     p.held_write(str(w / "copy.blend"), b"copy")
                     away = w.with_suffix(".aside")
-                    w.rename(away)
+                    from audit01_closure import move_workspace
+                    move_workspace(p, str(w), str(away))
                     if link:
                         try:
                             w.symlink_to(victim, target_is_directory=True)
@@ -253,6 +254,67 @@ def option_b_tests():
                     msg = tr.user_message(tr.start_test_render())
                     expect("probe-left" in msg, msg)
             check("load/unregister and early cache refusal retain cleanup notices", warnings)
+
+            def inventory_race():
+                from failsafe import engine, scene_eval as se
+                from audit01_closure import move_workspace
+                bpy.ops.wm.read_factory_settings(use_empty=True)
+                scene = bpy.context.scene
+                scene.frame_start, scene.frame_end = 1, 5
+                bpy.ops.mesh.primitive_ico_sphere_add()
+                em = bpy.context.object
+                em.modifiers.new("P", "PARTICLE_SYSTEM")
+                em.particle_systems[0].settings.frame_end = 5
+                pc = em.particle_systems[0].point_cache
+                pc.frame_end = 5
+                project = root / "baked"
+                project.mkdir()
+                bpy.ops.wm.save_as_mainfile(filepath=str(project / "baked.blend"))
+                pc = em.particle_systems[0].point_cache
+                pc.use_disk_cache = True
+                with bpy.context.temp_override(scene=scene, point_cache=pc, object=em,
+                                               active_object=em):
+                    bpy.ops.ptcache.bake(bake=True)
+                bpy.ops.wm.save_mainfile()
+                expect(pc.is_baked and list(project.rglob("*.bphys")), "missing bake")
+                bg = bpy.data.scenes.new("Background")
+                ob = bpy.data.objects.new("Animated", bpy.data.meshes.new("Cloth"))
+                bg.collection.objects.link(ob)
+                ob.modifiers.new("Cloth", "CLOTH")
+                ob.keyframe_insert("scale", frame=1)
+                scene.background_set = bg
+                real_new, real_state = p.new_workdir, se.cache_state
+                for run in (lambda: engine.run_all(bpy.context),
+                            lambda: handlers.run_render_check(scene)):
+                    opened, original = [], {}
+                    def record(tag):
+                        work = real_new(tag)
+                        if tag == "eval":
+                            opened.append(work)
+                        return work
+                    def swap(dirs):
+                        got = real_state(dirs)
+                        if not original and opened:
+                            w = opened[-1]
+                            move_workspace(p, w, w + "_aside")
+                            if p.IS_WIN:
+                                os.mkdir(w)
+                            else:
+                                os.symlink(victim, w)
+                            for name in ("snapshot.blend", "snapshot.blend1", "transforms.json"):
+                                (Path(w) / name).write_bytes(b"existing project data")
+                            original.update(state(Path(w).resolve()))
+                        return got
+                    before = state(project)
+                    mark = list(p.CLEANUP_LEFT)
+                    with patch.object(p, "new_workdir", record), patch.object(se, "cache_state", swap):
+                        result = run()
+                    expect(result and original and len(opened) == 1 and p.left_since(mark)
+                           and state(Path(opened[-1]).resolve()) == original and
+                           state(project) == before, ("inventory swap", len(opened), bool(original)))
+                bpy.ops.wm.read_factory_settings(use_empty=True)
+            check("Scan Scene and pre-render during baked-cache inventory preserve every file",
+                  inventory_race)
 
             def standalone():
                 bpy.ops.wm.read_factory_settings(use_empty=True)

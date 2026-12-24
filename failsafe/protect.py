@@ -1,48 +1,15 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""AUDIT-01: protected evaluation. Blender never holds a project original, and the
-operating system stops every Blender that Failsafe starts from writing anywhere
-but its own throwaway folder.
+"""AUDIT-01: filesystem operations and worker containment.
 
-Why: opening a .blend deletes the frames of an unbaked disk cache after the current
-one, and linking a library writes into the library's cache (AUDIT-01 F1, F2, F6,
-F7). The file-integrity tests only DETECT such writes; this module PREVENTS them.
+Blender can change caches just by opening a project. Inspect and scan staged
+copies under a read-only worker policy. The render gets a separate precreated
+output. Linux uses Landlock and seccomp, macOS uses sandbox-exec and Windows
+uses a per-run AppContainer and a kill-on-close Job. The runtime check covers
+read access and prohibited writes in both a child and a grandchild.
 
-Two layers, both required (research/AUDIT01_ISOLATION_INVESTIGATION.md):
-
-1. **Containment, enforced by the OS** (never by Failsafe's own care):
-
-   ========  ===================================================================
-   Linux     Landlock ABI >= 3 (kernel 6.2+) + a seccomp filter that refuses the
-             metadata calls Landlock doesn't cover (chmod, chown, utime, xattr).
-             x86-64 only (the filter is written for it); anything else refuses.
-   macOS     ``sandbox-exec`` with a profile that denies every file write except
-             the throwaway folder and a few devices.
-   Windows   An AppContainer (a per-run profile, deleted afterwards) that may
-             write only to the throwaway folder (granted on that folder alone,
-             which is deleted with it), inside a Job object that kills the whole
-             process tree.
-   ========  ===================================================================
-
-   Before the first protected run in a process, a **runtime probe** proves it on
-   THIS machine: Blender's own Python, inside the containment, tries every kind of
-   write (create, write, append, truncate, delete, rename, link, mkdir, chmod,
-   chown, utime, xattr, Windows streams and ACLs) on a canary folder outside the
-   throwaway folder, directly and from a grandchild, and must be refused every
-   time; a write inside the throwaway folder must succeed (a positive control).
-   Anything else, or any setup error, REFUSES: there is no unprotected fallback.
-
-2. **A mirror**: the project's library closure (the .blend files it links,
-   recursively) and its caches are copied by plain Python (no Blender) into the
-   throwaway folder, at the same relative positions, with every link dereferenced.
-   Each file is copied from an open descriptor and checked (size, mtime, identity,
-   SHA-256) before and after; a file that changes while copied is refused. Blender
-   opens only the mirror. After the scan the originals are checked again; any
-   change makes the result "not scanned".
-
-Everything that can't be guaranteed refuses, with a reason, before any Blender
-opens anything (see ``Refused``). This module is standard-library only and is also
-run as a script (the Linux launcher and the probe), so it never imports the rest
-of the package.
+The parent journals live handles to working files and directories, checks source
+and destination identities, and handles exports. Never adopt unknown contents.
+This module is also the launcher and probe, so it uses only the standard library.
 """
 import contextlib
 import errno
@@ -673,7 +640,7 @@ def rmtree_force(path, ident=None, record=None):
 
 def sweep_stale(min_age=60):
     """Report abandoned work. Another process's entries have no live proof."""
-    base = work_base()
+    base = os.path.realpath(work_base())
     try:
         names = os.listdir(base)
     except OSError:
@@ -1299,13 +1266,51 @@ def _win_sweep_profiles():
     return removed
 
 
-def _icacls_grant(path, sid, rights="(OI)(CI)RX"):
-    p = subprocess.run(["icacls", path, "/grant", "*%s:%s" % (sid, rights), "/Q"],
-                       capture_output=True, timeout=8,
-                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-    if p.returncode != 0:
-        raise OSError("icacls failed (%d): %s" % (
-            p.returncode, (p.stdout + p.stderr).decode("mbcs", "replace").strip()[-200:]))
+def _grant_worker(path, pin, psid, write=False):
+    """Add one non-inheriting ACE through a checked handle. Applying a recursive
+    ACL by name could change unrelated entries, and explicit security on newly
+    created directories can prevent inheritance altogether."""
+    ctypes, W, k, adv, _ = _win()
+    ptr = ctypes.c_void_p
+    ref = ctypes.byref
+
+    class Trustee(ctypes.Structure):
+        _fields_ = [("next", ptr), ("operation", W.DWORD), ("form", W.DWORD),
+                    ("kind", W.DWORD), ("name", ptr)]
+
+    class Access(ctypes.Structure):
+        _fields_ = [("mask", W.DWORD), ("mode", W.DWORD), ("inherit", W.DWORD),
+                    ("trustee", Trustee)]
+
+    # READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES, no delete sharing.
+    opened = _win_open(path, 0x60080, share=3)
+    sd, old, new = ptr(), ptr(), ptr()
+    try:
+        if _win_id(opened) != _win_id(pin):
+            raise OSError("staged entry changed before worker access")
+        _check_entry(path, pin, path in _HELD)
+        h = opened[1]
+        err = adv.GetSecurityInfo(h, 1, 4, None, None, ref(old), None, ref(sd))
+        if err or not old:
+            raise OSError(err, "unable to read staging ACL")
+        # FILE_GENERIC_READ | FILE_GENERIC_EXECUTE. Only an explicit precreated
+        # output (or the deliberate failure control) gets FILE_GENERIC_WRITE.
+        mask = 0x1200a9 | (0x116 if write else 0)
+        entry = Access(mask, 1, 0, Trustee(None, 0, 0, 0, psid))
+        err = adv.SetEntriesInAclW(1, ref(entry), old, ref(new))
+        if err:
+            raise OSError(err, "unable to construct worker ACL")
+        absolute = ctypes.create_string_buffer(64)
+        if not (adv.InitializeSecurityDescriptor(absolute, 1) and
+                adv.SetSecurityDescriptorDacl(absolute, True, new, False) and
+                adv.SetKernelObjectSecurity(h, 4, absolute)):
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        if sd:
+            k.LocalFree(sd)
+        if new:
+            k.LocalFree(new)
+        _close_pin(opened)
 
 
 class _WinProc:
@@ -1327,11 +1332,13 @@ class _WinProc:
             for r in allow:
                 with _locked_parent(r):
                     verify_tree(r)
-                    _icacls_grant(r, sid, "(OI)(CI)F" if r in spec.get("writable", ())
-                                  else "(OI)(CI)RX")
-            for path in spec.get("outputs", ()):
-                _check_entry(path, _FILES[path], False)
-                _icacls_grant(path, sid, "M")
+                    for table in (_HELD, _FILES):
+                        for path in _members(table, r):
+                            write = (table is _FILES and
+                                     (path in spec.get("outputs", ()) or
+                                      r in spec.get("writable", ())))
+                            _grant_worker(path, table[path], psid, write)
+                    verify_tree(r)
 
             class SI(ctypes.Structure):
                 _fields_ = [("cb", W.DWORD), ("lpReserved", W.LPWSTR),

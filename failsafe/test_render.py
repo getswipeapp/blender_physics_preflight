@@ -145,8 +145,8 @@ def start_test_render(frame=None, timeout=900, binary=None, extra_args=(), keep=
     blk = scene_eval.eval_block(getattr(bpy.context, "scene", None), active=True)
     if blk:
         return not_run("Not run: %s." % blk)
-    if not bpy.data.filepath or bpy.data.is_dirty:
-        return not_run("Not run: save your project and any edits first. The test renders "
+    if not bpy.data.filepath:
+        return not_run("Not run: save your project first. The test renders "
                        "only the last saved project.")
     if list(extra_args) not in ([], ["--factory-startup"]):
         return not_run("Not run: unsupported Blender launch options.")
@@ -186,7 +186,7 @@ def _prepare_and_start(bpy, protect, scene_eval, work, frame, timeout, binary,
     project = protected_scan.Project(work, src)
     try:
         protect.overlap_check([src] + list(scene_eval.session_cache_dirs()), [work])
-        protected_scan._build(project, src, binary, min(timeout, protected_scan.INSPECT_TIMEOUT),
+        protected_scan._build(project, src, binary, protected_scan.INSPECT_TIMEOUT,
                               None)
         copied = sum(len(files) for files in project.tree_sigs.values())
         tmp = os.path.join(out_dir, "tmp")
@@ -293,9 +293,11 @@ class TestRenderJob:
         return self._done
 
     def wait(self):
-        while self.poll() is None:
+        while True:
+            result = self.poll()
+            if result is not None:
+                return result
             time.sleep(0.1)
-        return self._done
 
     def _finish(self, stopped=None):
         _ACTIVE.discard(self)
@@ -366,7 +368,7 @@ class TestRenderJob:
         if mark is None:
             mark = list(protect.CLEANUP_LEFT)
         if out["status"] == "passed":
-            out["message"] += " Tested the saved project. Compositor file exports were disabled."
+            out["message"] += " Tested the saved project only. Unsaved edits and compositor file exports were excluded."
         if self.keep:
             out["folder"] = self.work
             protect.release_work(self.work)

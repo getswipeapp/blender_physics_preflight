@@ -65,6 +65,7 @@ def _cleanup_rows(protect, ps, tmp, add):
         # and an unrelated project put at its name before removal.
         stale = protect.new_workdir("stale_rename")
         C._forge(protect, stale, C._dead_pid(), 1)
+        protect.release_work(stale)
         parked = os.path.join(base, "parked_a")
         reader = _owner_reader(protect)
         real_reader = getattr(protect, reader)
@@ -74,7 +75,7 @@ def _cleanup_rows(protect, ps, tmp, add):
             res = real_reader(p)
             if res is not None and os.path.basename(p) == os.path.basename(stale) \
                     and not swapped:
-                os.rename(stale, parked)
+                C.move_workspace(protect, stale, parked)
                 C._project(stale)
                 swapped["before"] = C._snapshot(stale)
             return res
@@ -93,7 +94,7 @@ def _cleanup_rows(protect, ps, tmp, add):
         # (b) The same for the folder of a scan in progress (cleanup at the end).
         live = protect.new_workdir("live_rename")
         parked_b = os.path.join(base, "parked_b")
-        os.rename(live, parked_b)
+        C.move_workspace(protect, live, parked_b)
         C._project(live)
         before = C._snapshot(live)
         gone = protect.rmtree_force(live)
@@ -114,7 +115,7 @@ def _cleanup_rows(protect, ps, tmp, add):
             def run_then_swap(argv, allow, timeout, env=None, oracle=None, **kw):
                 r = real_run(argv, allow, timeout, env=env, oracle=oracle, **kw)
                 w = allow[0]
-                os.rename(w, w + "_parked")
+                C.move_workspace(protect, w, w + "_parked")
                 C._project(w)
                 box["w"], box["before"] = w, C._snapshot(w)
                 return r

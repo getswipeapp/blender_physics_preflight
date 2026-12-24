@@ -584,12 +584,11 @@ class FAILSAFE_OT_set_filter(Operator):
 
 
 class FAILSAFE_OT_test_render(Operator):
-    """Render ONE frame in a separate Blender, to catch failures a scan can't see
-    (crashes, engine errors) and time a real frame. Opt-in: nothing else starts it.
-    The scene is copied to a throwaway folder first, so your output folder, caches
-    and .blend are never written"""
+    """Render one frame from the last saved file in a separate Blender.
+    Unsaved edits and compositor file exports are excluded. Tests the active
+    scene in the saved file at the requested frame"""
     bl_idname = "failsafe.test_render"
-    bl_label = "Test Render One Frame"
+    bl_label = "Test Render Saved File"
     bl_options = {"REGISTER"}
 
     _job = None
@@ -604,7 +603,7 @@ class FAILSAFE_OT_test_render(Operator):
             return {"CANCELLED"}
         self._job = job
         wm.failsafe_test_render_status = "running"
-        wm.failsafe_test_render_message = "Test render running… (Esc to cancel)"
+        wm.failsafe_test_render_message = "Testing saved file… (Esc to cancel)"
         self._timer = wm.event_timer_add(0.5, window=context.window)
         wm.modal_handler_add(self)
         return {"RUNNING_MODAL"}
@@ -617,7 +616,7 @@ class FAILSAFE_OT_test_render(Operator):
             res = self._job.poll()
             if res is None:
                 wm.failsafe_test_render_message = (
-                    "Test render running… %d s (Esc to cancel)" % self._job.elapsed())
+                    "Testing saved file… %d s (Esc to cancel)" % self._job.elapsed())
                 self._redraw(context)
                 return {"RUNNING_MODAL"}
         else:

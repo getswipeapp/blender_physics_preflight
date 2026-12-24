@@ -1,25 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""PHYS-04a: exact, read-only transforms for scenes that are not open.
+"""PHYS-04a: read-only transform checks for scenes that are not open.
 
-Blender writes animated / driven / constrained / NLA transforms back to the stored
-objects only for the OPEN scene. A depsgraph built for another scene does not
-evaluate its animation, and a frame change in this session would overwrite the
-user's stored values (discarding un-keyed edits). So the evaluation happens in an
-ISOLATED Blender:
-
-1. a COPY of the session is written to a fresh OS temp folder with Blender's own
-   save path in copy mode (``write_snapshot``) — this includes unsaved in-memory
-   edits, and does not touch the user's .blend, its folder, the session's file
-   path or dirty flag;
-2. a background ``--factory-startup`` Blender opens the snapshot, builds each
-   requested scene's depsgraph, evaluates it at that scene's current frame, and
-   prints the requested objects' world transforms as ASCII JSON between markers;
-3. the snapshot folder is deleted.
-
-Python-expression drivers are NOT run (auto-run is off: running a file's own scripts
-is never safe). The child reports when Blender blocked one; an object whose
-transform could depend on a blocked driver stays "Couldn't verify" (a tracked
-temporary guard, GUARD-01 in the inventory), never a value guessed from stored data.
+A frame change in this Blender would overwrite edits and can delete cache files.
+Read supported transform channels directly and pass numeric data to a contained
+factory-startup Blender. This preserves supported unsaved edits without saving
+a Blender file or loading the project's Python. Unsupported dependencies stay
+unknown. GUARD-01 still requires proof for reused session driver results.
 """
 import ast
 import builtins
@@ -278,8 +264,7 @@ def state_changes(before, after):
 
 
 def contained_runner(workdir):
-    """The runner for the isolated Blender: it runs contained (AUDIT-01), allowed
-    to write only in ``workdir``. Raises protect.Refused when it can't be."""
+    """Run the evaluator under the read-only worker policy."""
     from . import protect
 
     def run(argv, timeout):
@@ -832,8 +817,7 @@ def evaluate(requests, timeout=TIMEOUT, runner=None, trusted=None):
     except OSError:
         on_disk = 0
     if on_disk > cap:
-        # The saved file alone is past the cap (a snapshot is uncompressed, so at
-        # least as large): don't write a copy of it at all.
+        # Keep the existing up-front resource limit, even for compact plans.
         fail_all(C_TOO_LARGE % (on_disk // 1048576, MAX_SNAPSHOT_MB))
         return res
     risky = snapshot_would_touch_project()
@@ -871,8 +855,6 @@ def evaluate(requests, timeout=TIMEOUT, runner=None, trusted=None):
             # not be written in, or over, any of them.
             protect.overlap_check(([bpy.data.filepath] if bpy.data.filepath
                                    else []) + list(dirs), [tmp])
-            # Blender saves by NAME: the throwaway folder must still be the
-            # folder made (no link or other folder put at its name).
             protect.verify_held(tmp)
         except protect.Refused as exc:
             fail_all(C_PROTECT % exc.reason)

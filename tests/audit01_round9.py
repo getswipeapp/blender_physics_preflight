@@ -78,6 +78,7 @@ def _cleanup_rows(protect, ps, tmp, add):
         # identity is used). The project must survive.
         stale = protect.new_workdir("r9_stale")
         C._forge(protect, stale, C._dead_pid(), 1)
+        protect.release_work(stale)
         real_rec = protect._owned_record
         box = {}
 
@@ -85,7 +86,7 @@ def _cleanup_rows(protect, ps, tmp, add):
             res = real_rec(p, *a, **k)
             if res is not None and os.path.basename(p) == os.path.basename(stale) \
                     and not box:
-                os.rename(stale, os.path.join(base, "parked_1"))
+                C.move_workspace(protect, stale, os.path.join(base, "parked_1"))
                 C._project(stale)
                 box["before"] = C._snapshot(stale)
             return res
@@ -112,7 +113,7 @@ def _cleanup_rows(protect, ps, tmp, add):
             d = allow[0]
             payload = json.load(open(argv[-1], encoding="utf-8"))
             # Results now travel over the process pipe.
-            os.rename(d, os.path.join(tmp, "parked_2"))
+            C.move_workspace(protect, d, os.path.join(tmp, "parked_2"))
             C._project(d)
             box2["d"], box2["before"] = d, C._snapshot(d)
             return C._Run(b'<<FAILSAFE_INSPECT>>{"ok":true}<<END_INSPECT>>')
@@ -152,7 +153,8 @@ def _cleanup_rows(protect, ps, tmp, add):
         swept = protect.sweep_stale(min_age=0)
         add("cleanup control: a stale folder with unrecorded project data stays and is reported",
             os.path.basename(ctl) not in swept and os.path.isfile(os.path.join(ctl, "sub", "shot.blend")) and any(ctl in x for x in protect.CLEANUP_LEFT),
-            {"swept": os.path.basename(ctl) in swept}, "swept")
+            {"swept": os.path.basename(ctl) in swept}, "reported")
+        protect.release_work(ctl)
 
         # (5) control: an inspection folder is removed after a normal inspection.
         work = protect.new_workdir("r9_insp_ctl")

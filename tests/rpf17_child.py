@@ -173,6 +173,8 @@ def session(out_json):
     job = tr.start_test_render(extra_args=fx, timeout=120, _test_hook="sleep")
     import time
     time.sleep(2)
+    if isinstance(job, dict):
+        raise AssertionError("cancel control failed to start: %r; main: %r" % (job, rec))
     first = job.poll()
     rec["cancel"] = {"running_first": first is None,
                      "status": job.cancel()["status"]}

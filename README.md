@@ -25,6 +25,20 @@ simulation-cache problems **before you render** — in one click.
   render start and prints a console warning — **synchronous and non-cancelling**; it
   never stops or alters a render, and isn't a guarantee of render success.
 
+### What the optional checks cover
+
+**Test Render Saved File** renders one frame of the scene that was active when
+you last saved. Save changes first if you want them included. Failsafe uses an
+isolated copy, disables automatic scripts and compositor file exports, and
+checks for a PNG. Timing excludes writing the usual output files. A successful
+test does not verify those exports, unsaved changes, or script-dependent results.
+
+For scenes that are not open, Failsafe checks supported transforms from a
+numeric description of the session. An unsupported dependency gets a
+**Couldn't verify** result. Failsafe never asks Blender to save your session.
+If cleanup cannot prove which files it owns, Failsafe leaves them in place and
+reports their last known location. Inspect any such folder before disposing of it.
+
 ## Install
 
 1. Download `failsafe-<version>.zip` (or build it yourself, below).
