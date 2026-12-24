@@ -1264,3 +1264,22 @@ CI evidence is builder evidence. No outside review or release is authorized here
   entry without inheritance. Preserve the blocked Windows move and explicitly
   simulate loss of pins before repeating it. Normalize the temporary base
   for warning paths and distinguish a missing drive from uncertain access.
+* B01 continuation. Linux 4.2.9 and 5.0.1 each reproduced the 23 failures,
+  Linux 5.2.3 failed only the free-space mock. macOS 4.2.9 had 65 failures
+  and a short inventory. Successful directory removal was reported as failure,
+  which blocked the protection check. Verify both names through the original
+  directory and check the held directory's current path on macOS. Other macOS
+  jobs still queued at the time of the next build.
+* B02 Windows only. Product `844b6e2c070deee4a5f20e7ac116a0c3c1acf03c`,
+  tree `2aba0fe4b06fae28135fc93a872d174587c1e04d`. Trigger
+  `6fc3f99f81493e12837142184840181e8a50125f`,
+  tree `e9e5b602c8af8a9780ba32316f15162788da5028`, run `51634663420`.
+  Each version passed 1,812/1,813. Only the interrupt fixture missed the new
+  marker writer. Exercise both sides of that write on every platform.
+  Both product and trigger trees for B01 and B02 matched GitHub.
+* B03 includes content verification of staged inputs, a held-folder check
+  during both live scan paths with real baked frames, an explicit relative
+  asset and real frame comparison. A plain render exercises File Output.
+  The protected render disables those side exports and reports that limitation.
+  Existing checks of timeouts, blocked scripts, read-only cleanup, unsupported
+  storage, original destination and cache integrity remain required.

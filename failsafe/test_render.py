@@ -135,8 +135,8 @@ def start_test_render(frame=None, timeout=900, binary=None, extra_args=(), keep=
     from . import scene_eval
     touched = scene_eval.snapshot_would_touch_project()
     if touched:
-        return not_run("Not run: Blender %s could rewrite unbaked disk-cache files "
-                       "in your project (%s). Bake them or turn off Disk Cache."
+        return not_run("Not run: Blender %s can rewrite unbaked disk-cache files "
+                       "in your project (%s). This setup is unsupported. Bake them or turn off Disk Cache."
                        % ("%d.%d" % tuple(bpy.app.version[:2]), ", ".join(touched[:5])))
     # The same rule as the isolated evaluation (AUDIT-01 round 9): in a background
     # session an edit may still be pending, and writing the session copy then makes
@@ -192,7 +192,7 @@ def _prepare_and_start(bpy, protect, scene_eval, work, frame, timeout, binary,
         tmp = os.path.join(out_dir, "tmp")
         protect.held_makedirs(tmp)
         png = os.path.join(out_dir, "frame_.png")
-        protect.held_write(png, b"")
+        protect.held_write(png, b"", mutable=True)
         env = dict(os.environ, TMPDIR=tmp, TEMP=tmp, TMP=tmp, FS_TR_OUT=out_dir,
                    FS_TR_PNG=png, FS_TR_TEST_HOOK=_test_hook,
                    FS_TR_FRAME=str(int(frame if frame is not None

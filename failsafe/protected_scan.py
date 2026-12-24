@@ -676,13 +676,20 @@ def _declarations(proj, top, answers):
                 caches.add(os.path.normpath(d))
         for raw in res.get("assets") or []:
             p = protect.rel_resolve(f, raw)
+            relative = p is not None
             if p is None:
                 p = os.path.normpath(raw) if os.path.isabs(raw) else None
             if not p:
                 raise protect.Refused(protect.R_INSPECT % ("ambiguous asset: " + raw))
             if os.path.isfile(p):
-                proj.assets.add(p)
+                if relative and p not in proj.files:
+                    # A render reads relative assets next to its copy. Leaving
+                    # them only at the original location can produce a false pass.
+                    inputs.add(p)
+                else:
+                    proj.assets.add(p)
             else:
+                _note(proj, p)
                 dests.add(p)
         for raw in res.get("inputs") or []:
             p = protect.rel_resolve(f, raw)
@@ -843,9 +850,7 @@ def scan(path, args, blender=None, version=None, timeout=300, facts=None,
 
 def _scan_project(proj, blender, args, timeout, facts, outputs, t0):
     from . import location
-    # Throwaway folders of a dead Failsafe are swept only now, after the
-    # version and the containment were accepted, and only those whose
-    # ownership is proved (protect.sweep_stale).
+    # Stale records can only trigger a warning, never authorize removal.
     try:
         protect.sweep_stale()
     except Exception:

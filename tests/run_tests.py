@@ -11730,9 +11730,10 @@ def test_render_tests():
         b1 = listing(plain_dir)
         changed = sorted(k for k in set(b0) | set(b1) if b0.get(k) != b1.get(k))
         add("ground truth: a plain render of this project writes into its folder "
-            "(output, cache files)", any(k.startswith("render/") for k in changed) and
-            any(k.startswith("blendcache_shot/") for k in changed),
-            changed[:6], "render/ and blendcache_shot/ change")
+            "(frame, File Output, cache files)", any(k.startswith("render/") for k in changed)
+            and any(k.startswith("comp_out/") and b1.get(k, (0,))[0] for k in changed)
+            and any(k.startswith("blendcache_shot/") for k in changed),
+            sorted({k.split("/")[0] for k in changed}), "render/, comp_out/ and blendcache_shot/ change")
         sj = os.path.join(d, "session.json")
         tail = child("session", clean, sj, variant="clean")
         try:
@@ -12441,7 +12442,7 @@ EXPECTED_GROUP_COUNTS = {
     "audit01_runtime_tests": 11,
     "audit01_scan_tests": 35,
     "audit01_snapshot_tests": 32,
-    "option_b_tests": 13,
+    "option_b_tests": 14,
 }  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 1800
 
 

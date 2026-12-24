@@ -40,7 +40,7 @@ R_FAILED = "the isolated evaluation could not run"
 C_NO_BINARY = "no Blender executable was found to run it"
 C_TOO_LARGE = ("the session is too large to evaluate in isolation (%d MB; the limit "
                "is %d MB)")
-C_SAVE = "the session could not be copied to a temporary file (%s)"
+C_SAVE = "the transform data could not be copied to a temporary file (%s)"
 C_START = "the isolated Blender could not be started (%s)"
 C_TIMEOUT = "it did not finish within %d seconds"
 C_CRASH = "the isolated Blender stopped without a result (exit code %s)"
@@ -48,11 +48,12 @@ C_NO_RESULT = "the isolated Blender returned no valid result"
 
 
 C_PROTECT = "it couldn't be protected (%s)"
-C_SNAP_TOUCHED = ("copying the session changed files in the project's caches (%s); "
-                  "this Blender's save isn't safe here, so nothing more was run")
+C_SNAP_TOUCHED = ("the project's caches changed during preparation (%s). "
+                  "The isolated evaluation was stopped")
 
-C_CACHES = ("copying the session would make Blender %s rewrite unbaked disk-cache "
-            "files in the project (%s); bake them or turn off Disk Cache to verify")
+C_CACHES = ("Blender %s can rewrite unbaked disk-cache files in this project (%s). "
+            "Isolated checks are disabled for this configuration. Bake the caches "
+            "or turn off Disk Cache to verify")
 
 # Measured with real saves (tests/audit_child.py, project_write_audit_tests, every CI
 # OS): on these versions saving the session in copy mode leaves the project's unbaked
@@ -731,8 +732,8 @@ def _plan(scene, objects, inject, probes):
                         "PARTICLE_SYSTEM", "COLLISION", "DYNAMIC_PAINT")
                         for m in ob.modifiers):
                     raise ValueError("geometry-dependent dimensions")
-                points = [tuple(v.co) for v in ob.data.vertices]
-                bounds = [[fn(axis) for axis in zip(*points)] for fn in (min, max)]
+                bounds = [[fn(v.co[i] for v in ob.data.vertices) for i in range(3)]
+                          for fn in (min, max)]
             plan[ob.name] = dict(id=ob.as_pointer(), mode=mode, attrs=attrs, bounds=bounds,
                                  parent=ob.parent.name if ob.parent else None,
                                  inverse=[list(r) for r in ob.matrix_parent_inverse],

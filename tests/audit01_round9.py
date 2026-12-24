@@ -216,33 +216,22 @@ def _cleanup_rows(protect, ps, tmp, add):
 
         # (8) LOW: interrupted while the ownership record is written.
         before_names = set(os.listdir(base))
-        real_open = protect.__dict__.get("open")
-
-        def int_open(f, mode="r", *a, **k):
-            if "x" in mode and str(f).endswith(protect.OWNER_FILE):
+        real_wr = protect._write_record_fd
+        attempts = []
+        for after in (False, True):
+            def int_write(*args, **kwargs):
+                if after:
+                    real_wr(*args, **kwargs)
                 raise KeyboardInterrupt("simulated")
-            return open(f, mode, *a, **k)
-        # POSIX (round 10) writes the record through the held folder.
-        real_wr = getattr(protect, "_write_record_fd", None)
-
-        def int_write(*a, **k):
-            raise KeyboardInterrupt("simulated")
-        protect.open = int_open
-        if real_wr is not None and not IS_WIN:
             protect._write_record_fd = int_write
-        try:
             try:
                 protect.new_workdir("r9_int")
-                got = "returned"
+                attempts.append("returned")
             except KeyboardInterrupt:
-                got = "interrupted"
-        finally:
-            if real_open is None:
-                del protect.open
-            else:
-                protect.open = real_open
-            if real_wr is not None:
+                attempts.append("interrupted")
+            finally:
                 protect._write_record_fd = real_wr
+        got = "interrupted" if attempts == ["interrupted"] * 2 else str(attempts)
         new = sorted(n for n in set(os.listdir(base)) - before_names
                      if n.startswith(protect.WORK_PREFIX))
         add("interrupted while the ownership record is written: no unrecorded "

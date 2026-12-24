@@ -170,6 +170,7 @@ OWNER_MAGIC = "failsafe-protect-owner 2"
 _CREATED = {}             # directory -> identity
 _HELD = {}                # directory -> live fd or Windows pin
 _FILES = {}               # file -> live fd or Windows pin
+_SEALED = {}              # immutable input -> size and digest of original bytes
 _RECORDS = {}             # root -> exact immutable marker
 _RETIRED = set()          # never reuse an inspection name in its parent
 _PENDING = set()
@@ -293,7 +294,7 @@ def verify_held(path):
 
 
 def _register_dir(path, parent_fd):
-    if path in _RETIRED or path in _HELD:
+    if path in _RETIRED or path in _HELD or path in _PENDING:
         raise Refused(R_WORKDIR % ("already used: " + path))
     name = os.path.basename(path)
     _PENDING.add(path)
@@ -317,7 +318,7 @@ def _register_dir(path, parent_fd):
             _close_pin(pin)
             raise
     finally:
-        if created and path not in _HELD:
+        if path not in _HELD and (created or os.path.lexists(path)):
             _note_left(path, "interrupted or replaced before ownership could be proved")
         _PENDING.discard(path)
 
@@ -396,13 +397,14 @@ def _new_file(path):
     held_makedirs(parent)
     if path in _FILES or path in _RETIRED:
         raise Refused(R_WORKDIR % ("already used: " + path))
-    with _defer_interrupt(), _locked_parent(parent) as fd:
-        flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
-        if IS_WIN:
-            raw = os.open(path, flags, 0o600)
-        else:
-            raw = os.open(name, flags | os.O_NOFOLLOW, 0o600, dir_fd=fd)
-        try:
+    raw = None
+    try:
+        with _defer_interrupt(), _locked_parent(parent) as fd:
+            flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+            if IS_WIN:
+                raw = os.open(path, flags, 0o600)
+            else:
+                raw = os.open(name, flags | os.O_NOFOLLOW, 0o600, dir_fd=fd)
             if IS_WIN:
                 import ctypes
                 import msvcrt
@@ -414,17 +416,31 @@ def _new_file(path):
                 pin = os.dup(raw)
             _FILES[path] = pin
             _check_entry(path, pin, False)
-            return raw
-        except BaseException:
+        return raw
+    except BaseException:
+        if raw is not None:
             os.close(raw)
-            raise
+            if path not in _FILES:
+                _note_left(path, "creation interrupted before the file could be pinned")
+        raise
 
 
-def held_write(path, data):
+def held_write(path, data, *, mutable=False):
     with os.fdopen(_new_file(path), "wb") as out:
         if out.write(data) != len(data):
             raise OSError("short write")
     _check_entry(path, _FILES[path], False)
+    if not mutable:
+        _SEALED[path] = len(data), hashlib.sha256(data).hexdigest()
+
+
+def _check_bytes(path):
+    if path in _SEALED:
+        size, digest = _SEALED[path]
+        got = content_sig(path)
+        if len(got) != 5 or (got[0], got[4]) != (size, digest):
+            raise OSError("staged contents changed: " + path)
+        _check_entry(path, _FILES[path], False)
 
 
 def _members(table, path):
@@ -436,6 +452,7 @@ def release_work(path):
     for table in (_FILES, _HELD):
         for key in _members(table, path):
             _close_pin(table.pop(key))
+            _SEALED.pop(key, None)
             _CREATED.pop(key, None)
             _RECORDS.pop(key, None)
     _RETIRED.difference_update(_members(_RETIRED, path))
@@ -450,6 +467,8 @@ def verify_tree(path):
             if key != path:
                 names[os.path.dirname(key)].add(os.path.basename(key))
             _check_entry(key, table[key], table is _HELD)
+            if table is _FILES:
+                _check_bytes(key)
     for d, expected in names.items():
         if set(os.listdir(d if IS_WIN else _HELD[d])) != expected:
             raise OSError("unknown or missing entries in " + d)
@@ -596,8 +615,23 @@ def _remove_one(path, pin, directory):
             except (OSError, Refused):
                 _note_left(os.path.join(parent, retired), "could not restore its former name")
             raise
-        if os.fstat(pin).st_nlink or os.path.lexists(path):
-            raise OSError("entry moved or name occupied: " + path)
+        # APFS directory link counts include the directory's own entries,
+        # even for an open, removed directory. Check both names through the
+        # parent and look for a reachable, relocated pin instead.
+        for leaf in (name, retired):
+            try:
+                os.stat(leaf, dir_fd=dfd, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            raise OSError("name occupied after cleanup: " + leaf)
+        if IS_MAC and directory:
+            where = _fd_path(pin)
+            if where and os.path.lexists(where) and _ident(os.lstat(where)) == want:
+                raise OSError("working directory moved to " + where)
+        elif os.fstat(pin).st_nlink:
+            raise OSError("entry still linked: " + path)
+        if os.path.lexists(path):
+            raise OSError("name occupied after cleanup: " + path)
     finally:
         if not owned_parent:
             os.close(dfd)
@@ -623,6 +657,7 @@ def rmtree_force(path, ident=None, record=None):
             for entry, table in order:
                 _remove_one(entry, table[entry], table is _HELD)
                 _close_pin(table.pop(entry))
+                _SEALED.pop(entry, None)
                 _CREATED.pop(entry, None)
             _RECORDS.pop(path, None)
         return True
@@ -866,9 +901,12 @@ def content_sig(path):
     the metadata checked before and after the read. A file that changes while it
     is read gets a signature that equals nothing (so a comparison fails closed).
     Raises OSError when it can't be read."""
-    fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0) |
+                 getattr(os, "O_NONBLOCK", 0))
     try:
         s1 = os.fstat(fd)
+        if not stat.S_ISREG(s1.st_mode):
+            raise OSError("not a regular input file")
         h = hashlib.sha256()
         while True:
             b = os.read(fd, 1 << 20)
@@ -917,6 +955,7 @@ def copy_checked(src, dst, retries=1):
         s3 = os.stat(src)
         _check_entry(dst, _FILES[dst], False)
         if _sig(s1) == _sig(s2) == _sig(s3) and os.stat(dst).st_size == s1.st_size:
+            _SEALED[dst] = s1.st_size, h.hexdigest()
             return _sig(s1) + (h.hexdigest(),), h.hexdigest()
     raise Refused(R_CHANGED % src)
 
@@ -1468,9 +1507,9 @@ class _WinProc:
             self._k32.TerminateProcess(self.hp, 99)
 
     def wait(self, timeout=None):
-        end = None if timeout is None else time.time() + timeout
+        end = None if timeout is None else time.monotonic() + timeout
         while self.poll() is None:
-            if end is not None and time.time() > end:
+            if end is not None and time.monotonic() > end:
                 raise subprocess.TimeoutExpired("contained", timeout)
             time.sleep(0.05)
         return self.returncode
@@ -1854,7 +1893,7 @@ def probe_prepare(target):
     """Lay out a probe target folder (the parent does this, uncontained)."""
     held_makedirs(target)
     for f in PROBE_FILES:
-        held_write(os.path.join(target, f), b"canary " + f.encode() + b"\n")
+        held_write(os.path.join(target, f), b"canary " + f.encode() + b"\n", mutable=True)
     for d in PROBE_DIRS:
         held_makedirs(os.path.join(target, d))
 

@@ -126,6 +126,19 @@ def option_b_tests():
                 expect(state(w) == before, "replacement or marker changed")
             check("foreign file at a recorded name is preserved", swapped_file)
 
+            def rewritten():
+                w = Path(p.new_workdir("rewrite"))
+                copy = w / "copy.blend"
+                p.held_write(str(copy), b"test")
+                meta = copy.stat()
+                copy.write_bytes(b"user")
+                os.utime(copy, ns=(meta.st_atime_ns, meta.st_mtime_ns))
+                before = state(w)
+                refused(lambda: p.verify_tree(str(w)))
+                expect(not p.rmtree_force(str(w)) and state(w) == before,
+                       "changed bytes deleted despite stable identity, size and mtime")
+            check("an in-place rewrite invalidates staged inputs and cleanup", rewritten)
+
             def bad_marker():
                 w = Path(p.new_workdir("marker"))
                 p.held_write(str(w / "copy.blend"), b"mine")
@@ -218,6 +231,22 @@ def option_b_tests():
                     place = location.place_of(str(root / "out"))
                     expect(place == location.place_of(str(actual)) and place["anc"] == str(actual),
                            place)
+                    import shutil
+                    from types import SimpleNamespace
+                    from failsafe import checks_render as cr
+                    bpy.ops.wm.read_factory_settings(use_empty=True)
+                    ctx = SimpleNamespace(scene=bpy.context.scene, role=cr.ROLE_RENDER)
+                    ctx.scene.render.filepath = str(root / "out" / "frame")
+                    def measure(fd):
+                        same = os.path.samestat(os.fstat(fd), actual.stat())
+                        return SimpleNamespace(free=0 if same else 10**15)
+                    def result(status, *a, **kw):
+                        return status
+                    with patch.object(shutil, "disk_usage", measure):
+                        expect(cr.c30_output_location(ctx, result) == [cr.Status.FAIL],
+                               "false writable verdict")
+                        expect(cr.c36_disk_space(ctx, result) == [cr.Status.WARNING],
+                               "free space came from another folder")
                 finally:
                     actual.chmod(0o755)
             check("relative links expand before parent traversal (POSIX)", links)
@@ -322,7 +351,18 @@ def option_b_tests():
                 obj = bpy.context.object
                 obj.modifiers.new("Waves", "OCEAN").filepath = "//ocean"
                 obj.modifiers.new("Mesh", "MESH_CACHE").filepath = str(root / "mesh.mdd")
+                source = root / "notes.txt"
+                source.write_text("ordinary project notes", encoding="utf-8")
+                note = bpy.data.texts.load(str(source))
+                note.filepath = "//notes.txt"
                 bpy.ops.wm.save_as_mainfile(filepath=str(root / "scene.blend"), relative_remap=False)
+                saved = ps.build(str(root / "scene.blend"), bpy.app.binary_path, tuple(bpy.app.version))
+                try:
+                    copy = Path(saved.mirror_top).with_name("notes.txt")
+                    expect(copy.read_bytes() == source.read_bytes() and not copy.samefile(source),
+                           "relative asset was not staged independently")
+                finally:
+                    saved.cleanup()
                 (root / "ocean").mkdir(exist_ok=True)
                 before = state(root / "ocean")
                 m = manifest.build()
