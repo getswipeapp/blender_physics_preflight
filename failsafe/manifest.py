@@ -295,14 +295,22 @@ def write(manifest, path):
     if location.mapped():
         if _CAPTURE is None or _CAPTURE:
             raise OSError("no protected manifest channel")
-        _CAPTURE.append(data)
+        _CAPTURE.append((data, manifest.get("_guard")))
         return path
     files, dirs = manifest.get("_guard") or ([], [])
     try:
         files, dirs = set(files), set(dirs)
         if manifest.get("format") == FORMAT:
             from . import protected_scan
-            extra_files, extra_dirs = protected_scan.session_guard()
+            mark = list(protect.CLEANUP_LEFT)
+            try:
+                extra_files, extra_dirs = protected_scan.session_guard()
+            except protected_scan.CantOpen as exc:
+                raise OSError("the saved dependencies could not be inspected") from exc
+            finally:
+                left = protect.left_since(mark)
+                if left:
+                    sys.stderr.write("Failsafe: " + protect.left_note(left) + "\n")
             files.update(extra_files)
             dirs.update(extra_dirs)
         for f in list(files):

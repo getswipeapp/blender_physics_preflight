@@ -80,6 +80,17 @@ def unbaked_fluid_domains():
     return out
 
 
+def _slots(pc):
+    return list(getattr(pc, "point_caches", None) or []) or [pc]
+
+
+def _unsafe_point(pc):
+    slots = _slots(pc)
+    single = len(slots) == 1 and getattr(pc, "is_baked", False)
+    return any((getattr(c, "use_disk_cache", False) or getattr(c, "use_external", False))
+               and not getattr(c, "is_baked", single) for c in slots)
+
+
 def unbaked_disk_caches():
     """'Object: modifier' for every cache whose files a save could rewrite: point
     caches with Disk Cache on that aren't baked (particles, cloth, soft body,
@@ -97,7 +108,7 @@ def unbaked_disk_caches():
             for surf in (getattr(cs, "canvas_surfaces", None) or []):
                 if getattr(surf, "point_cache", None) is not None:
                     pcs.append(surf.point_cache)
-            if any(getattr(c, "use_disk_cache", False) and not c.is_baked for c in pcs):
+            if any(_unsafe_point(pc) for pc in pcs):
                 out.append("%s: %s" % (o.name, md.name))
                 continue
             ds = getattr(md, "domain_settings", None)
@@ -105,6 +116,10 @@ def unbaked_disk_caches():
                     getattr(ds, a, False) for a in ("has_cache_baked_data",
                                                     "has_cache_baked_any")):
                 out.append("%s: %s" % (o.name, md.name))
+    for sc in bpy.data.scenes:
+        pc = getattr(getattr(sc, "rigidbody_world", None), "point_cache", None)
+        if pc is not None and _unsafe_point(pc):
+            out.append("%s: rigid body world" % sc.name)
     return out
 
 
@@ -121,10 +136,8 @@ def eval_block(scene=None, active=False):
     the open scene's graph does the same when an edit is still pending. So:
 
     * inside a protected scan the session IS the throwaway copy: always safe;
-    * the open scene's own graph (``active``) in the interactive app: Blender
-      brings it up to date after every event, before Failsafe runs, so asking for
-      it changes nothing; in a background session nothing does that, and an edit
-      may be pending;
+    * even in the interactive app an add-on can have an edit pending when a
+      check is invoked. Never assume the graph is up to date on that basis;
     * otherwise safe only when no cache in the file has unbaked frames on disk
       (judged from the saved settings; nothing is evaluated to decide)."""
     try:
@@ -133,8 +146,6 @@ def eval_block(scene=None, active=False):
             return None
     except Exception:
         pass
-    if active and not getattr(bpy.app, "background", True):
-        return None
     try:
         risky = unbaked_disk_caches()
     except Exception as exc:
@@ -190,9 +201,7 @@ def _binary():
 
 
 def session_cache_dirs():
-    """Every folder a cache of the session may live in (point caches, external
-    point caches, fluid, Geometry Nodes bakes, ocean), for the before/after check
-    around the session copy (AUDIT-01 R3)."""
+    """Existing live cache directories for the preflight and before/after checks."""
     out = set()
 
     def holder_dir(o):
@@ -224,7 +233,7 @@ def session_cache_dirs():
             for surf in (getattr(cs, "canvas_surfaces", None) or []):
                 if getattr(surf, "point_cache", None) is not None:
                     pcs.append(surf.point_cache)
-            for c in pcs:
+            for c in (slot for pc in pcs for slot in _slots(pc)):
                 if getattr(c, "use_external", False):
                     add(c.filepath, o)
                 elif getattr(c, "use_disk_cache", False) and hd:
@@ -244,6 +253,19 @@ def session_cache_dirs():
                     add(getattr(b, "directory", ""), o)
             if md.type == "OCEAN":
                 add(getattr(md, "filepath", ""), o)
+    for sc in bpy.data.scenes:
+        pc = getattr(getattr(sc, "rigidbody_world", None), "point_cache", None)
+        if pc is not None:
+            for slot in _slots(pc):
+                if getattr(slot, "use_external", False):
+                    add(slot.filepath, sc)
+                elif getattr(slot, "use_disk_cache", False) and holder_dir(sc):
+                    lib = getattr(sc, "library", None)
+                    f = bpy.path.abspath(lib.filepath) if lib else bpy.data.filepath
+                    d = os.path.join(holder_dir(sc), "blendcache_" +
+                                     os.path.splitext(os.path.basename(f))[0])
+                    if os.path.isdir(d):
+                        out.add(os.path.normpath(d))
     return sorted(out)
 
 
@@ -562,7 +584,7 @@ def trusted_driver_values(scenes, open_scene=None, view_layer=None):
         if view_layer is not None and open_scene is not None:
             bpy.context.evaluated_depsgraph_get()   # results are current
     except Exception:
-        pass
+        return inject, probes, why
     same = open_scene is not None and all(_same_time(sc, open_scene) for sc in scenes)
     for ob in bpy.data.objects:
         ad = ob.animation_data
@@ -800,14 +822,6 @@ def evaluate(requests, timeout=TIMEOUT, runner=None, trusted=None):
         for s, names in req.items():
             res.unknown.setdefault(s, {}).update({n: reason for n in names})
 
-    if trusted is None:
-        try:
-            scs = [bpy.data.scenes[s] for s in req]
-            trusted = trusted_driver_values(scs)
-        except Exception:
-            trusted = ({}, [], {})
-    inject, probes, why = trusted
-    skip = {(o, dp, ix) for o, items in inject.items() for dp, ix, _v in items}
     binary = _binary()
     if runner is None and not os.path.isfile(binary):
         fail_all(C_NO_BINARY)
@@ -829,16 +843,27 @@ def evaluate(requests, timeout=TIMEOUT, runner=None, trusted=None):
                              ", ".join(risky[:5])))
         return res
     if runner is None:
-        # AUDIT-01 round 8 (CI-measured on 4.2.9, 4.5.9 and 5.0.1): with an edit
-        # still pending in a background session, writing the session copy makes
-        # Blender rewrite the current frame's unbaked disk-cache file in the
-        # project. Only the interactive app is known to have no pending edit when
-        # Failsafe runs, so elsewhere unbaked disk caches mean no copy is written.
+        # Do not refresh a live graph with unbaked disk caches, even
+        # when Blender is interactive. Only the affected checks are skipped.
         blk = eval_block(getattr(bpy.context, "scene", None), active=True)
         if blk:
             fail_all(blk)
             return res
     from . import protect
+    try:
+        dirs = session_cache_dirs()
+        protect.check_work_base(dirs + [os.path.dirname(bpy.data.filepath)])
+    except Exception as exc:
+        fail_all(C_PROTECT % _short(exc))
+        return res
+    if trusted is None:
+        try:
+            scs = [bpy.data.scenes[s] for s in req]
+            trusted = trusted_driver_values(scs)
+        except Exception:
+            trusted = ({}, [], {})
+    inject, probes, why = trusted
+    skip = {(o, dp, ix) for o, items in inject.items() for dp, ix, _v in items}
     try:
         tmp = protect.new_workdir("eval")
     except Exception as exc:
@@ -846,11 +871,6 @@ def evaluate(requests, timeout=TIMEOUT, runner=None, trusted=None):
         return res
     try:
         snap = os.path.join(tmp, "transforms.json")
-        try:
-            dirs = session_cache_dirs()
-        except Exception as exc:
-            fail_all(C_SAVE % ("its caches couldn't be listed: %s" % _short(exc)))
-            return res
         try:
             # The session's cache folders too (AUDIT-01 round 10): the copy may
             # not be written in, or over, any of them.

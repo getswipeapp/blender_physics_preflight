@@ -25,7 +25,7 @@ step that can't be guaranteed:
    measure, are answered by this process (the oracle);
 6. the originals are compared with what was copied; any change makes the result
    "not scanned" ("the project changed during the scan");
-7. the throwaway folder is removed (read-only files too), whatever happened.
+7. close working handles, remove proved entries and report anything left.
 """
 import glob
 import json
@@ -173,7 +173,8 @@ try:
 except Exception as _exc:
     _code, _out = 3, "Failsafe internal error: %s" % _exc
 print("\n<<FAILSAFE_PROTECTED_START>>" + json.dumps({"exit": _code, "out": _out,
-        "manifest": _m._CAPTURE[0] if len(_m._CAPTURE) == 1 else None}) +
+        "manifest": _m._CAPTURE[0][0] if len(_m._CAPTURE) == 1 else None,
+        "reserved": _m._CAPTURE[0][1] if len(_m._CAPTURE) == 1 else None}) +
       "<<FAILSAFE_PROTECTED_END>>")
 sys.stdout.flush()
 '''
@@ -439,6 +440,7 @@ def _run_inspect(blender, original, work, n, timeout):
 def build(top, blender, version, timeout=INSPECT_TIMEOUT, inspect=None):
     """Walk the library closure of ``top`` and build its mirror. Returns a
     Project, or raises protect.Refused (the throwaway folder is removed then)."""
+    protect.check_work_base([os.path.dirname(os.path.abspath(top))])
     protect.require(blender, version)
     # The path AS GIVEN (links in it kept), not its real path: Blender resolves
     # every ``//`` path, default cache name and output folder against the name it
@@ -807,8 +809,8 @@ def scan(path, args, blender=None, version=None, timeout=300, facts=None,
          outputs=None):
     """Scan one .blend through the protected pipeline. ``args`` are the CLI
     options to run on the mirror (e.g. ``["--json", "--strict"]``). ``outputs``:
-    {name: final path} for files the contained scan writes into its own output
-    folder (``--manifest``), copied out by this process afterwards."""
+    {name: final path} for manifest bytes delivered over the worker pipe and
+    published by this process after the checks."""
     import bpy
     from . import location
     blender = blender or bpy.app.binary_path
@@ -928,6 +930,21 @@ def _scan_project(proj, blender, args, timeout, facts, outputs, t0):
     for name, dst in (outputs or {}).items():
         data = d.get("manifest")
         if name == "manifest.json" and isinstance(data, str):
+            # A range or UDIM selection can add missing input names known
+            # only after the worker has enumerated the requested frames.
+            reserved = d.get("reserved")
+            if not (isinstance(reserved, list) and len(reserved) == 2 and
+                    all(isinstance(group, list) and all(isinstance(p, str)
+                        and os.path.isabs(p) for p in group) for group in reserved)):
+                return Outcome("refused", reason="incomplete manifest inventory", extra=extra)
+            try:
+                guard.revalidate()
+                paths, dirs = map(set, reserved)
+                missing = {p for p in paths if not os.path.isfile(p)}
+                guard.include(paths - missing, dirs | missing)
+                protect.check_export(dst, guard=guard)
+            except (protect.Refused, OSError) as exc:
+                return Outcome("refused", reason=str(exc), extra=extra)
             src = data.encode("ascii")
             try:
                 where = protect.export_file(src, dst, guard=guard)

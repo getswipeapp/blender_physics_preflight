@@ -1283,3 +1283,42 @@ CI evidence is builder evidence. No outside review or release is authorized here
   The protected render disables those side exports and reports that limitation.
   Existing checks of timeouts, blocked scripts, read-only cleanup, unsupported
   storage, original destination and cache integrity remain required.
+
+* B01 final. macOS 4.5.9, 5.0.1 and 5.2.3 never obtained a runner.
+  GitHub's job annotations report limited hosted arm64 capacity for all three.
+  No test result or time-out is attributed to these jobs.
+* B03 product `dc72127cbfa29b68d5c1362b902a5ea22da0b925`, tree
+  `0dc343dd3666bdd0efdf6dab70ecaec59425961e`, POSIX run `51635776689`.
+  Windows `acbfdd399b1def012055d89948800f62481f1059`, tree
+  `fa193d62e1b1109fec1b93f77edef6a49bf312f6`, run `51635781056`.
+  All four Windows configurations passed 1,814/1,814. The inaccessible
+  portable executable was refused in 0.08–0.09 s with no process left.
+  Windows 5.2.3 also passed 147/147 and the real subprocess batch proof.
+  Both remote trees matched. No results from B03 transfer to a newer commit.
+  All four Linux versions passed 1,814/1,814, with 147/147 and the
+  subprocess batch proof on 5.2.3. Three macOS jobs never obtained runners
+  (4.2.9, 4.5.9 and 5.2.3). Each GitHub annotation cites hosted capacity.
+  These are missing evidence, not product passes.
+  macOS 5.0.1 passed 1,812/1,814. Both failures involved the same
+  intentionally retained immutable-link fixture in the global temp location.
+  The first-frame test had no file changes and both expected refusals, but
+  also detected that fixture. Check retention and reporting in the fixture's
+  own scope and preserve both global no-leftover checks unchanged.
+* B04 also checks scratch storage before the probe and numeric evaluation,
+  guards inactive cache slots, binds fresh subdirectories before publishing
+  their predictable names, and returns frame-specific reserved names with
+  the worker result. Missing declarations refuse export. The suite has 1,816
+  rows. This is a builder candidate awaiting exact-tree CI evidence.
+
+### Limits requiring verification
+
+No verdict is claimed for safety under arbitrary concurrent replacement.
+POSIX has no identity-conditional unlink here. Exclusive retirement, held
+directories, content checks and postchecks reduce risk. In particular a
+replacement of the random retirement entry after its last check and before
+unlink is still an open concern. Windows uses handle disposition. Failed
+volume discovery is exercised with a simulated API failure. A physical
+exFAT volume mounted beneath NTFS has not been exercised. Holding one pin
+per entry can hit operating system limits on large projects. Refuse on
+lost proof and report leftovers. These limitations and the full inherited
+requirements remain in scope for the next decision.

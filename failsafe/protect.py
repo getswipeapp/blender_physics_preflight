@@ -22,7 +22,6 @@ import shutil
 import stat
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 
@@ -44,10 +43,7 @@ EXIT_UNSUPPORTED = 77
 ENV_CONTAINED = "FAILSAFE_CONTAINED"   # set for every contained child: a canary path
 WORK_PREFIX = "failsafe_protect_"
 OWNER_FILE = ".failsafe_owner"
-# Inside a throwaway folder: the sub-folders Failsafe made in it, one
-# "<relative path> <dev> <ino>" per line, so cleanup (and a later sweep by
-# another process) never empties or removes a folder that was put at one of
-# those names instead (AUDIT-01 round 10).
+# Reserved legacy name. Never append to or trust this file.
 DIRS_FILE = ".failsafe_dirs"
 
 # File systems measured in CI with this containment (R5: only measured kinds are
@@ -159,7 +155,47 @@ def _pid_alive(pid):
 
 
 def work_base():
-    return os.path.realpath(tempfile.gettempdir())
+    """Do not let tempfile choose a folder by writing and removing a probe.
+    Use the OS temporary location, independent of per-project environment edits."""
+    if IS_WIN:
+        local = os.environ.get("LOCALAPPDATA")
+        if not local or not os.path.isabs(local):
+            raise Refused(R_WORKDIR % "no per-user temporary location")
+        base = os.path.join(local, "Temp")
+    elif IS_MAC:
+        # Blender inherits the per-user temporary directory on macOS.
+        base = os.environ.get("TMPDIR") or "/private/tmp"
+        if not os.path.isabs(base):
+            raise Refused(R_WORKDIR % "relative temporary location")
+    else:
+        base = "/tmp"
+    return os.path.realpath(base)
+
+
+def check_work_base(dirs):
+    """Reject a scratch base at or within a known project/cache directory.
+    Compare ancestor identities as well as paths, before even the first probe."""
+    paths = [d for d in dirs if d]
+    if not paths:
+        return
+    try:
+        current = os.path.realpath(work_base())
+        ancestors = set()
+        while True:
+            ancestors.add(_ident(os.stat(current)))
+            parent = os.path.dirname(current)
+            if parent == current:
+                break
+            current = parent
+        for path in paths:
+            try:
+                ident = _ident(os.stat(path))
+            except FileNotFoundError:
+                continue
+            if ident in ancestors:
+                raise Refused(R_OVERLAP % path)
+    except OSError as exc:
+        raise Refused(R_WORKDIR % _short(exc)) from exc
 
 
 OWNER_MAGIC = "failsafe-protect-owner 2"
@@ -368,8 +404,21 @@ def make_owned_dir(path):
         raise Refused(R_WORKDIR % "ambiguous folder name")
     parent = os.path.dirname(path)
     verify_held(parent)
+    if path in _RETIRED or path in _HELD or os.path.lexists(path):
+        raise Refused(R_WORKDIR % ("already occupied or retired: " + path))
     with _defer_interrupt(), _locked_parent(parent) as fd:
-        _register_dir(path, fd)
+        # Pin the new directory before assigning a predictable name. A competing
+        # entry at that name is never opened as our directory or replaced.
+        stage = os.path.join(parent, _rand_name(".fs-dir-"))
+        _register_dir(stage, fd)
+        verify_held(stage)
+        if IS_WIN:
+            os.rename(stage, path)     # Windows rename fails if path exists
+        else:
+            _rename_noreplace(fd, os.path.basename(stage), os.path.basename(path))
+        _HELD[path] = _HELD.pop(stage)
+        _CREATED[path] = _CREATED.pop(stage)
+        verify_held(path)
     return path
 
 
@@ -520,16 +569,10 @@ def _owned_record(p, full=False):
 
 
 def _owned_ident(p):
-    """(pid, time, (dev, ino)) for a throwaway folder whose ownership is proved
-    (see ``_owned_record``), or None."""
+    """Read a stale marker for reporting only. It grants no authority to delete."""
     rec = _owned_record(p, full=True)
     if rec is None:
         return None
-    # The identity is the one the proved record names (and that ``p`` had when
-    # it was proved), never a second look at whatever is at the name now: the
-    # name could be replaced in between (AUDIT-01 round 9). Removal then holds the
-    # folder, checks it is still this identity, and re-reads the same record
-    # through the held folder.
     pid, t, dev, ino, raw = rec
     return pid, t, (dev, ino), raw
 
@@ -1650,8 +1693,7 @@ def _contained_env(env, allow):
 
 def run(cmd, allow, timeout, env=None, cwd=None, oracle=None, python=None,
         spec=None):
-    """Run ``cmd`` contained: it may write only under the ``allow`` folders (which
-    must be Failsafe's own throwaway folders). ``oracle(query_dict) -> answer`` is
+    """Run a contained command. The working folders in ``allow`` are read-only. ``oracle(query_dict) -> answer`` is
     called for each ``@@FSQ@@<json>`` line the child prints and its answer written
     back on the child's stdin as one JSON line. Raises Refused when containment
     can't be set up; never runs ``cmd`` uncontained."""
@@ -2286,7 +2328,13 @@ class ExportGuard:
         # judged again before publication (AUDIT-01 round 8: a link above a
         # missing cache folder let the manifest take the resolved name).
         self.chains = {}
+        self.include(files, dirs)
+
+    def include(self, files, dirs):
+        """Extend the guard without discarding identities captured earlier."""
         for d in dirs:
+            if d in self.chains or d in self.dirs.values():
+                continue
             try:
                 st = os.stat(d)
             except (FileNotFoundError, NotADirectoryError):

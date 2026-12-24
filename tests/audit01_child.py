@@ -544,9 +544,9 @@ def m_insession(d):
         calls = []
         real_ws = se.write_snapshot
 
-        def counting(path):
+        def counting(path, data):
             calls.append(path)
-            return real_ws(path)
+            return real_ws(path, data)
         se.write_snapshot = counting
         try:
             r = test_render.run_test_render(frame=10, timeout=300)

@@ -200,7 +200,7 @@ def _sweep_rows(protect, tmp, add):
     finally:
         protect.work_base = real_base
 
-    # rmtree_force on a link: removes the link, never what it leads to.
+    # Cleanup must preserve an unowned link as well as its target.
     tgt2 = _project(os.path.join(outside, "linked_project2"))
     b2 = _snapshot(tgt2)
     lk2 = os.path.join(tmp, "link_to_project")
@@ -221,20 +221,26 @@ def _sweep_rows(protect, tmp, add):
         os.chmod(f, 0o444)
         # A throwaway folder made the way Failsafe makes them (cleanup removes
         # only folders whose identity it recorded at creation).
-        wd = protect.new_workdir("imm")
+        # Like the other deliberately retained workspaces, this belongs to
+        # the fixture. The test harness disposes of it after the assertion.
+        from unittest.mock import patch
+        with patch.object(protect, "work_base", lambda: base):
+            wd = protect.new_workdir("imm")
         lk3 = os.path.join(wd, "l")
         os.symlink(f, lk3)
         subprocess.run(["chflags", "-h", "uchg", lk3], check=True)
         before_mode = stat.S_IMODE(os.stat(f).st_mode)
         try:
-            protect.rmtree_force(wd)
+            mark = list(protect.CLEANUP_LEFT)
+            kept = (not protect.rmtree_force(wd) and os.path.islink(lk3)
+                    and any(wd in msg for msg in protect.left_since(mark)))
         finally:
             after_mode = stat.S_IMODE(os.stat(f).st_mode)
             subprocess.run(["chflags", "-h", "nouchg", lk3])
             _rm_link(lk3)
         add("cleanup never changes permissions through a link (macOS, link that "
-            "can't be removed)", before_mode == after_mode,
-            "%o -> %o" % (before_mode, after_mode), "unchanged")
+            "can't be removed)", kept and before_mode == after_mode,
+            (kept, "%o -> %o" % (before_mode, after_mode)), "retained, reported, unchanged")
     else:
         add("cleanup never changes permissions through a link (macOS, link that "
             "can't be removed)", True, "n/a (macOS only)", "n/a")
@@ -258,7 +264,8 @@ def _scan_env(protect, ps):
                 "inputs": [], "path_props": [], "sha256": sha}
 
     def fake_run(argv, allow, timeout, env=None, oracle=None, **kw):
-        body = json.dumps({"exit": 0, "out": "{}", "manifest": '{"manifest": true}\n'})
+        body = json.dumps({"exit": 0, "out": "{}", "manifest": '{"manifest": true}\n',
+                           "reserved": state.get("reserved", [[], []])})
         return _Run((ps._START + body + ps._END).encode("ascii"))
 
     saved = (protect.require, protect.run, ps._run_inspect)

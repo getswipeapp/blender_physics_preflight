@@ -51,8 +51,9 @@ def option_b_tests():
         raise AssertionError("accepted unsafe operation")
 
     with tempfile.TemporaryDirectory(prefix="fs_option_b_") as base:
-        root = Path(base).resolve()
-        temp = root / "scratch"
+        root = Path(base).resolve() / "fixtures"
+        root.mkdir()
+        temp = root.parent / "scratch"
         temp.mkdir()
         victim = root / "project"
         victim.mkdir()
@@ -97,6 +98,22 @@ def option_b_tests():
                     p.sweep_stale(min_age=0)
                     expect(state(d) == before, name)
             check("retired inspection names and every working directory survive substitution", replaced)
+
+            def collide():
+                w = Path(p.new_workdir("racedir"))
+                target = w / "inspect_1"
+                before = {}
+                real = p._register_dir
+                def interrupt(path, fd):
+                    real(path, fd)
+                    target.mkdir()
+                    (target / "existing.blend").write_bytes(b"existing")
+                    before.update(state(target))
+                with patch.object(p, "_register_dir", interrupt):
+                    refused(lambda: p.make_owned_dir(str(target)))
+                expect(before and state(target) == before and not p.rmtree_force(str(w))
+                       and state(target) == before, "published over an existing directory")
+            check("directory registration never adopts a competing project", collide)
 
             def hostile_file():
                 for name in (p.DIRS_FILE, "child.log", "f_write", "frame.bphys",
@@ -210,6 +227,25 @@ def option_b_tests():
                     restore()
             check("shared dependency both orders, absolute inputs and missing parents", dependency_order)
 
+            def expanded_inputs():
+                from audit01_closure import _scan_env
+                cfg, restore = _scan_env(p, ps)
+                try:
+                    top = r8._blend(str(root / "expanded.blend"), "expanded")
+                    missing = root / "frames" / "image_0050.png"
+                    other = root / "image_0020.png"
+                    cfg["reserved"] = [[str(missing), str(other)], []]
+                    for dst in (missing.parent, other):
+                        result = r8._scan_to(ps, top, str(dst))
+                        expect(result[0] == "refused" and not dst.exists(), result)
+                    cfg["reserved"] = None
+                    dst = root / "unconfirmed.json"
+                    expect(r8._scan_to(ps, top, str(dst))[0] == "refused" and
+                           not dst.exists(), "missing result inventory accepted")
+                finally:
+                    restore()
+            check("worker-expanded frame names and missing parents are reserved", expanded_inputs)
+
             def links():
                 if os.name == "nt":
                     return
@@ -306,6 +342,19 @@ def option_b_tests():
                     bpy.ops.ptcache.bake(bake=True)
                 bpy.ops.wm.save_mainfile()
                 expect(pc.is_baked and list(project.rglob("*.bphys")), "missing bake")
+                cache = project / "blendcache_baked"
+                before = state(project)
+                with patch.object(p, "work_base", lambda: str(cache)), \
+                        patch.object(p, "new_workdir", wraps=p.new_workdir) as create, \
+                        patch.object(p, "require", wraps=p.require) as probe:
+                    test = tr.start_test_render()
+                    if not isinstance(test, dict):
+                        test.cancel()
+                        raise AssertionError("a test render started with TEMP in the cache")
+                    ev = se.evaluate({scene.name: [em]})
+                    expect(test["status"] == "not run" and ev.error and
+                           not create.called and not probe.called and state(project) == before,
+                           "used the simulation cache as scratch space")
                 bg = bpy.data.scenes.new("Background")
                 ob = bpy.data.objects.new("Animated", bpy.data.meshes.new("Cloth"))
                 bg.collection.objects.link(ob)

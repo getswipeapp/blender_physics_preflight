@@ -122,26 +122,27 @@ def start_test_render(frame=None, timeout=900, binary=None, extra_args=(), keep=
             res["cleanup_left"] = left
         return res
     try:
+        from . import scene_eval
+        protect.check_work_base(scene_eval.session_cache_dirs() +
+                                [os.path.dirname(bpy.data.filepath)])
         protect.require(binary, tuple(bpy.app.version[:3]))
     except protect.Refused as exc:
         return not_run("Not run: the test render couldn't be protected from changing "
                        "your project (%s)." % exc.reason)
+    except Exception as exc:
+        return not_run("Not run: couldn't check working storage (%s)." % exc)
     risky = ["%s: %s" % (o.name, md.name) for o, md, pc in _point_caches(bpy.data.objects)
              if getattr(pc, "use_external", False) and not pc.is_baked]
     if risky:
         return not_run("Not run: unbaked external caches (%s) would be written at "
                        "their own path, which the test render can't redirect "
                        "safely. Bake them or turn off External." % ", ".join(risky))
-    from . import scene_eval
     touched = scene_eval.snapshot_would_touch_project()
     if touched:
         return not_run("Not run: Blender %s can rewrite unbaked disk-cache files "
                        "in your project (%s). This setup is unsupported. Bake them or turn off Disk Cache."
                        % ("%d.%d" % tuple(bpy.app.version[:2]), ", ".join(touched[:5])))
-    # The same rule as the isolated evaluation (AUDIT-01 round 9): in a background
-    # session an edit may still be pending, and writing the session copy then makes
-    # Blender rewrite the current frame of an unbaked disk cache in the project.
-    # Only the interactive app is known to have none pending.
+    # Keep the pending-cache guard even for the saved-file operation.
     blk = scene_eval.eval_block(getattr(bpy.context, "scene", None), active=True)
     if blk:
         return not_run("Not run: %s." % blk)
