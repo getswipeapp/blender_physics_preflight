@@ -105,7 +105,7 @@ def _cleanup_rows(protect, ps, tmp, add):
         # F1 control: the same, unreplaced, is removed completely.
         top2 = protect.new_workdir("r10_ctl")
         sub2 = protect.make_owned_dir(os.path.join(top2, "inspect_1"))
-        _write(os.path.join(sub2, "copy.blend"))
+        protect.held_write(os.path.join(sub2, "copy.blend"), b"x")
         gone2 = protect.rmtree_force(top2)
         add("F1 control: an unreplaced recorded sub-folder is removed with its "
             "throwaway folder", gone2 and not os.path.lexists(top2),

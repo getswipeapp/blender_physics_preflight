@@ -1,0 +1,296 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Option B. Run in the official Blender matrix, with disposable fixtures only."""
+import ast
+import contextlib
+import hashlib
+import io
+import os
+from pathlib import Path
+import signal
+import stat
+import tempfile
+import threading
+import time
+from unittest.mock import patch
+
+
+def state(base):
+    def record(p):
+        st = p.lstat()
+        h = os.readlink(p) if p.is_symlink() else (
+            hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else None)
+        return (st.st_ino, stat.S_IMODE(st.st_mode), st.st_mtime_ns, h)
+    return {str(p.relative_to(base)): record(p) for p in [base, *base.rglob("*")]}
+
+
+def option_b_tests():
+    import bpy
+    from failsafe import handlers, location, manifest, protect as p
+    from failsafe import protected_scan as ps, test_render as tr
+    import audit01_round8 as r8
+    rows = []
+
+    def check(label, fn):
+        try:
+            fn()
+        except Exception:
+            import traceback
+            rows.append(("Option B " + label, False, traceback.format_exc()[-650:], "ok"))
+        else:
+            rows.append(("Option B " + label, True, "ok", "ok"))
+
+    def expect(ok, why):
+        if not ok:
+            raise AssertionError(why)
+
+    def refused(call):
+        try:
+            call()
+        except (OSError, p.Refused):
+            return
+        raise AssertionError("accepted unsafe operation")
+
+    with tempfile.TemporaryDirectory(prefix="fs_option_b_") as base:
+        root = Path(base).resolve()
+        temp = root / "scratch"
+        temp.mkdir()
+        victim = root / "project"
+        victim.mkdir()
+        shot = victim / "original.blend"
+        shot.write_bytes(b"BLENDER original")
+        with patch.object(p, "work_base", lambda: str(temp)):
+            def moved():
+                for link in [False, True]:
+                    w = Path(p.new_workdir("moved"))
+                    p.held_write(str(w / "copy.blend"), b"copy")
+                    away = w.with_suffix(".aside")
+                    w.rename(away)
+                    if link:
+                        try:
+                            w.symlink_to(victim, target_is_directory=True)
+                        except OSError:
+                            if os.name != "nt":
+                                raise
+                            w.mkdir()
+                    before = state(victim)
+                    mark = list(p.CLEANUP_LEFT)
+                    expect(not p.rmtree_force(str(w)), "silent removal")
+                    expect(state(victim) == before and (away / "copy.blend").exists()
+                           and p.left_since(mark) and str(w) not in p._CREATED and
+                           (not link or os.path.lexists(w)), "move not reported or data lost")
+            check("moved roots, replacements and retained copies", moved)
+
+            def replaced():
+                for name in ("inspect_1", "m", "code", "out", "tmp"):
+                    w = Path(p.new_workdir("replace"))
+                    d = w / name
+                    p.held_makedirs(str(d))
+                    if name == "inspect_1":
+                        expect(p.rmtree_force(str(d)), "control cleanup")
+                    else:
+                        d.rename(w / "aside")
+                    d.mkdir()
+                    (d / "other.blend").write_bytes(b"project")
+                    before = state(d)
+                    expect(not p.rmtree_force(str(w)), "removed replacement")
+                    p.sweep_stale(min_age=0)
+                    expect(state(d) == before, name)
+            check("retired inspection names and every working directory survive substitution", replaced)
+
+            def hostile_file():
+                for name in (p.DIRS_FILE, "child.log", "f_write", "frame.bphys",
+                             "manifest.json", "snapshot.blend"):
+                    w = Path(p.new_workdir("collision"))
+                    dst = w / name
+                    os.link(shot, dst)
+                    before = state(victim)
+                    if name == p.DIRS_FILE:
+                        with contextlib.suppress(OSError, p.Refused):
+                            p.make_owned_dir(str(w / "inspect_1"))
+                    else:
+                        refused(lambda: p.copy_checked(str(shot), str(dst)))
+                        refused(lambda: p.held_write(str(dst), b"new bytes"))
+                    expect(not p.rmtree_force(str(w)), "unknown entry removed")
+                    expect(dst.samefile(shot) and state(victim) == before, name)
+            check("bookkeeping, copy, log, probe and staging collisions", hostile_file)
+
+            def swapped_file():
+                w = Path(p.new_workdir("swapfile"))
+                dst = w / "payload.json"
+                p.held_write(str(dst), b"payload")
+                dst.unlink()
+                dst.write_bytes(b"user data")
+                before = state(w)
+                expect(not p.rmtree_force(str(w)), "replacement removed")
+                expect(state(w) == before, "replacement or marker changed")
+            check("foreign file at a recorded name is preserved", swapped_file)
+
+            def bad_marker():
+                w = Path(p.new_workdir("marker"))
+                p.held_write(str(w / "copy.blend"), b"mine")
+                (w / p.OWNER_FILE).write_bytes(b"wrong")
+                before = state(w)
+                expect(not p.rmtree_force(str(w)) and state(w) == before, "damaged record")
+            check("unreadable ownership refuses before deletion", bad_marker)
+
+            def interruption():
+                if os.name == "nt":
+                    return
+                done = threading.Event()
+                threads = [threading.Thread(target=done.wait) for _ in range(8)]
+                for t in threads:
+                    t.start()
+                before = set(temp.iterdir())
+                start = time.monotonic()
+                old = signal.signal(signal.SIGINT, signal.default_int_handler)
+                real = p._write_record_fd
+                try:
+                    def during(*args):
+                        os.kill(os.getpid(), signal.SIGINT)
+                        return real(*args)
+                    with patch.object(p, "_write_record_fd", during):
+                        for i in range(32):
+                            try:
+                                p.new_workdir("threaded")
+                            except KeyboardInterrupt:
+                                continue
+                            raise AssertionError("lost interrupt %d" % i)
+                finally:
+                    signal.signal(signal.SIGINT, old)
+                    done.set()
+                    for t in threads:
+                        t.join(2)
+                expect(time.monotonic() - start < 15 and set(temp.iterdir()) == before,
+                       "unbounded or incomplete cancellation")
+            check("SIGINT with eight live threads, 32 repetitions (POSIX)", interruption)
+
+            def dependency_order():
+                libs, restore = r8._env(p, ps)
+                try:
+                    top = r8._blend(str(root / "top.blend"), "top")
+                    r8._blend(str(root / "mid" / "mid.blend"), "mid")
+                    r8._blend(str(root / "leaf" / "leaf.blend"), "leaf")
+                    abs_in = str(root / "abs.mdd")
+                    missing = str(root / "abs" / "mesh.mdd")
+                    libs["leaf.blend"] = {"caches": [{"kind": "point", "disk": True}],
+                                          "inputs": [abs_in, missing]}
+                    libs["mid.blend"] = {"libraries": [{"filepath": "//../leaf/leaf.blend"}]}
+                    both = [{"filepath": "//leaf/leaf.blend"}, {"filepath": "//mid/mid.blend"}]
+                    folder = root / "mid" / "blendcache_mid"
+                    folder.mkdir()
+                    (folder / "frame.bphys").write_bytes(b"frame")
+                    for order in (both, both[::-1]):
+                        libs["top.blend"] = {"libraries": order}
+                        proj = ps.build(top, "blender", (5, 2, 3))
+                        try:
+                            expect(str(folder) in proj.tree_sigs, "intermediate omitted")
+                            expect(str(folder.with_name("blendcache_leaf")) in proj.cache_dests,
+                                   "alternate linked name omitted")
+                            expect(proj.changed() is None, "unexpected drift")
+                        finally:
+                            proj.cleanup()
+                        for dst in (folder / "manifest.json", Path(abs_in), Path(missing).parent):
+                            result = r8._scan_to(ps, top, str(dst))
+                            expect(result[0] == "refused" and not dst.exists(), result)
+                finally:
+                    restore()
+            check("shared dependency both orders, absolute inputs and missing parents", dependency_order)
+
+            def links():
+                if os.name == "nt":
+                    return
+                proj = root / "drive" / "deep" / "proj"
+                proj.mkdir(parents=True)
+                alias = root / "alias"
+                alias.symlink_to(proj)
+                (proj / "renders").symlink_to("../scratch/renders")
+                scratch = proj.parent / "scratch"
+                scratch.write_bytes(b"blocker")
+                expect(location.place_of(str(alias / "renders"))["kind"] == "file",
+                       "wrong relative parent")
+                (root / "jump").symlink_to(proj)
+                (root / "out").symlink_to("jump/../renders")
+                actual = proj.parent / "renders"
+                actual.mkdir()
+                actual.chmod(0o555)
+                try:
+                    place = location.place_of(str(root / "out"))
+                    expect(place == location.place_of(str(actual)) and place["anc"] == str(actual),
+                           place)
+                finally:
+                    actual.chmod(0o755)
+            check("relative links expand before parent traversal (POSIX)", links)
+
+            def volume():
+                import ctypes
+                import ntpath
+                from unittest.mock import Mock
+                k = Mock()
+                k.GetDriveTypeW.return_value = 3
+                def fs(_r, _a, _b, _c, _d, _e, buf, size):
+                    buf.value = "NTFS"
+                    return 1
+                k.GetVolumeInformationW.side_effect = fs
+                with patch.object(p, "_win", lambda: (ctypes, None, k, None, None)), \
+                        patch.object(os.path, "splitdrive", ntpath.splitdrive):
+                    for mode in (False, True, OSError("lookup failed")):
+                        k.GetVolumePathNameW.side_effect = [mode]
+                        expect(p._win_fs_kind("C:\\mnt\\out").startswith("unknown"), mode)
+                expect(not k.GetDriveTypeW.called, "used drive root")
+            check("failed, empty and exceptional volume lookup", volume)
+
+            def warnings():
+                with patch.object(tr, "stop_all", lambda: [{"cleanup_left": ["retained-copy"]}]):
+                    msg = io.StringIO()
+                    with contextlib.redirect_stderr(msg):
+                        handlers.failsafe_stop_test_renders(None)
+                    expect("retained-copy" in msg.getvalue(), msg.getvalue())
+                def earlier(*args):
+                    p._note_left("probe-left", "test")
+                from failsafe import scene_eval as se
+                with patch.object(p, "require", earlier), \
+                        patch.object(se, "snapshot_would_touch_project", lambda: ["fluid"]):
+                    msg = tr.user_message(tr.start_test_render())
+                    expect("probe-left" in msg, msg)
+            check("load/unregister and early cache refusal retain cleanup notices", warnings)
+
+            def standalone():
+                bpy.ops.wm.read_factory_settings(use_empty=True)
+                bpy.ops.mesh.primitive_cube_add()
+                obj = bpy.context.object
+                obj.modifiers.new("Waves", "OCEAN").filepath = "//ocean"
+                obj.modifiers.new("Mesh", "MESH_CACHE").filepath = str(root / "mesh.mdd")
+                bpy.ops.wm.save_as_mainfile(filepath=str(root / "scene.blend"), relative_remap=False)
+                (root / "ocean").mkdir(exist_ok=True)
+                before = state(root / "ocean")
+                m = manifest.build()
+                for dst in (root / "ocean" / "manifest.json", root / "mesh.mdd"):
+                    refused(lambda: manifest.write(m, str(dst)))
+                    expect(not dst.exists(), dst)
+                dst = root / "accepted.json"
+                manifest.write(m, str(dst))
+                expect(state(root / "ocean") == before and dst.is_file(), "control")
+                bpy.ops.wm.read_factory_settings(use_empty=True)
+            check("real Blender standalone Ocean and Mesh Cache export, positive control", standalone)
+
+            def policy():
+                bad = []
+                for f in Path(p.__file__).parent.glob("*.py"):
+                    tree = ast.parse(f.read_text(encoding="utf-8"))
+                    for node in ast.walk(tree):
+                        if not isinstance(node, ast.Call):
+                            continue
+                        name = ast.unparse(node.func)
+                        if name.endswith(("save_as_mainfile", "save_mainfile", "libraries.write")):
+                            bad.append((f.name, node.lineno, name))
+                        if f.name == "protect.py":
+                            continue
+                        if name in {"os.mkdir", "os.makedirs", "os.unlink", "os.remove",
+                                    "os.rmdir", "os.rename", "os.replace", "shutil.copy2",
+                                    "shutil.copyfile", "shutil.rmtree", "tempfile.mkdtemp"} or (
+                                name == "open" and len(node.args) > 1 and
+                                any(c in str(getattr(node.args[1], "value", "")) for c in "xwa+")):
+                            bad.append((f.name, node.lineno, name))
+                expect(not bad, bad)
+            check("central file access and no Blender session saves", policy)
+    return rows

@@ -149,11 +149,9 @@ def _cleanup_rows(protect, ps, tmp, add):
         tb = C._snapshot(tgt)
         C._mk_link(os.path.join(wd, "l"), tgt)
         gone = protect.rmtree_force(wd)
-        add("cleanup control: a link inside a throwaway folder is removed, not what "
-            "it leads to; the folder is gone",
-            gone and C._snapshot(tgt) == tb, {"gone": gone,
-                                              "target same": C._snapshot(tgt) == tb},
-            "gone, target same")
+        add("cleanup preserves an unowned link AND its target and reports the leftover",
+            not gone and os.path.lexists(os.path.join(wd, "l")) and C._snapshot(tgt) == tb
+            and any(wd in x for x in protect.CLEANUP_LEFT), gone, "kept")
 
         # (e) Linux: a project bind-mounted (same device) inside a genuine
         # abandoned throwaway folder, and inside a scan's folder.
@@ -165,7 +163,7 @@ def _cleanup_rows(protect, ps, tmp, add):
                     ("active", "cleanup: a project bind-mounted inside a scan's "
                                "throwaway folder is untouched"),
                     ("control", "cleanup control: the same abandoned folder without a "
-                                "mount IS swept")):
+                                "mount is preserved and reported")):
                 r = res.get(key) if isinstance(res, dict) else None
                 add(label, bool(r and r.get("ok")), r or res, "ok")
         else:
@@ -193,7 +191,7 @@ def _cleanup_rows(protect, ps, tmp, add):
         before_names = set(os.listdir(base))
         state, restore = C._scan_env(protect, ps)
         protect.open = full_open
-        if real_wr is not None and os.name != "nt":
+        if real_wr is not None:
             protect._write_record_fd = full_write
         try:
             d = os.path.join(tmp, "scan_f")
@@ -294,7 +292,7 @@ def _ns_child(repo, base, mode="cleanup"):
     C._project(os.path.join(ctl, "sub"))
     C._forge(protect, ctl, C._dead_pid(), 1)
     swept = protect.sweep_stale(min_age=0)
-    out["control"] = {"ok": os.path.basename(ctl) in swept and not os.path.lexists(ctl),
+    out["control"] = {"ok": os.path.basename(ctl) not in swept and os.path.isfile(os.path.join(ctl, "sub", "shot.blend")) and any(ctl in x for x in protect.CLEANUP_LEFT),
                       "swept": os.path.basename(ctl) in swept}
     print(json.dumps(out))
 

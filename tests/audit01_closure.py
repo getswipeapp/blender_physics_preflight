@@ -173,11 +173,10 @@ def _sweep_rows(protect, tmp, add):
             "is untouched", tgt_after == tgt_before,
             {"target left": tgt_after is not None, "same": tgt_after == tgt_before},
             "target left, same")
-        add("sweep control: a genuine throwaway folder of a dead Failsafe IS removed "
-            "(read-only file too)",
-            os.path.basename(dead) in swept and not os.path.lexists(dead),
-            {"swept": os.path.basename(dead) in swept, "left": os.path.lexists(dead)},
-            "swept, gone")
+        add("sweep control: a stale marker does not authorize removing user data",
+            os.path.basename(dead) not in swept and os.path.isfile(ro)
+            and any(dead in x for x in protect.CLEANUP_LEFT), swept, "reported")
+        protect.release_work(dead)
         add("sweep control: a genuine throwaway folder of a running Failsafe is kept",
             os.path.isdir(live) and os.path.basename(live) not in swept,
             os.path.isdir(live), True)
@@ -194,10 +193,10 @@ def _sweep_rows(protect, tmp, add):
     _mk_link(lk2, tgt2)
     protect.rmtree_force(lk2)
     a2 = _snapshot(tgt2) if os.path.isdir(tgt2) else None
-    add("cleanup given a link removes the link only; the project it leads to is "
-        "untouched", a2 == b2 and not os.path.lexists(lk2),
+    add("cleanup given an unowned link keeps it and the project it leads to is "
+        "untouched", a2 == b2 and os.path.lexists(lk2),
         {"target same": a2 == b2, "link left": os.path.lexists(lk2)},
-        "target same, link gone")
+        "target same, link retained")
 
     # macOS: a link whose removal fails must not have its TARGET's permissions
     # changed (the cleanup used to chmod through it).
@@ -245,10 +244,7 @@ def _scan_env(protect, ps):
                 "inputs": [], "path_props": [], "sha256": sha}
 
     def fake_run(argv, allow, timeout, env=None, oracle=None, **kw):
-        outdir = os.path.join(allow[0], "out")
-        with open(os.path.join(outdir, "manifest.json"), "w") as fh:
-            fh.write('{"manifest": true}\n')
-        body = json.dumps({"exit": 0, "out": "{}"})
+        body = json.dumps({"exit": 0, "out": "{}", "manifest": '{"manifest": true}\n'})
         return _Run((ps._START + body + ps._END).encode("ascii"))
 
     saved = (protect.require, protect.run, ps._run_inspect)

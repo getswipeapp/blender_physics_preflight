@@ -383,8 +383,7 @@ def m_equiv(d):
 
 
 def m_snap(d):
-    """Build every cache kind, save, then write the session copy as Failsafe does
-    (scene_eval.write_snapshot) and record what changed in each cache folder."""
+    """Build every cache kind, save, then exercise Blender's old save-copy as a control and record what changed in each cache folder."""
     from failsafe import scene_eval as se
     m_sim(d)
     blend = os.path.join(d, "sim.blend")
@@ -399,7 +398,8 @@ def m_snap(d):
     tmpd = os.path.join(os.path.dirname(d), "snapcopy")
     os.makedirs(tmpd, exist_ok=True)
     t = time.time()
-    se.write_snapshot(os.path.join(tmpd, "snapshot.blend"))
+    bpy.ops.wm.save_as_mainfile(filepath=os.path.join(tmpd, "snapshot.blend"), copy=True,
+                                relative_remap=True, compress=False, check_existing=False)
     after = walk(d)
     changed = sorted(k for k in set(before) | set(after) if before.get(k) != after.get(k))
     RES.update({"dirs": [os.path.relpath(x, d).replace(os.sep, "/") for x in dirs],
@@ -420,7 +420,8 @@ def m_snap(d):
     sc.frame_set(1)
     RES["would_touch_start"] = se.snapshot_would_touch_project()
     b2 = walk(d)
-    se.write_snapshot(os.path.join(tmpd, "snapshot_start.blend"))
+    bpy.ops.wm.save_as_mainfile(filepath=os.path.join(tmpd, "snapshot_start.blend"), copy=True,
+                                relative_remap=True, compress=False, check_existing=False)
     a2 = walk(d)
     RES["changed_start"] = sorted(k for k in set(b2) | set(a2)
                                   if b2.get(k) != a2.get(k))

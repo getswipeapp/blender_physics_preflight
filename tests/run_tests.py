@@ -30,6 +30,7 @@ from failsafe import engine  # noqa: E402
 from failsafe.engine import Status  # noqa: E402
 
 import fixtures  # noqa: E402
+from audit01_option_b import option_b_tests
 from audit01_tests import (audit01_unit_tests, audit01_runtime_tests,  # noqa: E402
                            audit01_scan_tests, audit01_snapshot_tests)
 
@@ -9362,12 +9363,13 @@ def followup_tripwire_tests():
     # Blender's "secure" driver evaluator); it appends it and switches every Python
     # driver off, so no embedded expression is ever executed.
     out.append(("POLICY GUARD-01: Failsafe never runs a file's scripts; the "
-                "isolated Blender runs with --factory-startup, auto-exec OFF, appends the "
-                "snapshot instead of opening it, and switches every Python driver off",
+                "isolated Blender runs with --factory-startup, auto-exec OFF, accepts "
+                "only transform data and loads no project scripts or drivers",
                 bool(argv0) and "--factory-startup" in argv0
                 and not ({"-y", "--enable-autoexec"} & set(argv0))
                 and not any(a.endswith(".blend") for a in argv0)
-                and "libraries.load" in _se._CHILD and "fc.mute = True" in _se._CHILD
+                and "open_mainfile" not in _se._CHILD and "libraries.load" not in _se._CHILD
+                and "-Y" in argv0 and "driver_add" not in _se._CHILD
                 and bool(getattr(_se, "R_PY_DRIVER", "")),
                 [a for a in argv0 if a.startswith("-")][:4], "no -y"))
     # GUARD-02: a failed isolated run (no Blender binary, snapshot/save refused,
@@ -12438,6 +12440,7 @@ EXPECTED_GROUP_COUNTS = {
     "audit01_runtime_tests": 11,
     "audit01_scan_tests": 35,
     "audit01_snapshot_tests": 32,
+    "option_b_tests": 12,
 }  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 1800
 
 
@@ -12599,6 +12602,7 @@ def main():
         ("audit01_runtime_tests", audit01_runtime_tests),
         ("audit01_scan_tests", audit01_scan_tests),
         ("audit01_snapshot_tests", audit01_snapshot_tests),
+        ("option_b_tests", option_b_tests),
     ]
     unit_results = []
     group_counts = {}

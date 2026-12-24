@@ -111,12 +111,11 @@ def _cleanup_rows(protect, ps, tmp, add):
         def run_then_swap(argv, allow, timeout, env=None, oracle=None, **kw):
             d = allow[0]
             payload = json.load(open(argv[-1], encoding="utf-8"))
-            with open(payload["out"], "w") as fh:
-                json.dump({"ok": True}, fh)
+            # Results now travel over the process pipe.
             os.rename(d, os.path.join(tmp, "parked_2"))
             C._project(d)
             box2["d"], box2["before"] = d, C._snapshot(d)
-            return C._Run(b"")
+            return C._Run(b'<<FAILSAFE_INSPECT>>{"ok":true}<<END_INSPECT>>')
         protect.run = run_then_swap
         try:
             try:
@@ -151,8 +150,8 @@ def _cleanup_rows(protect, ps, tmp, add):
         C._project(os.path.join(ctl, "sub"))
         C._forge(protect, ctl, C._dead_pid(), 1)
         swept = protect.sweep_stale(min_age=0)
-        add("cleanup control: a genuine abandoned throwaway folder is swept",
-            os.path.basename(ctl) in swept and not os.path.lexists(ctl),
+        add("cleanup control: a stale folder with unrecorded project data stays and is reported",
+            os.path.basename(ctl) not in swept and os.path.isfile(os.path.join(ctl, "sub", "shot.blend")) and any(ctl in x for x in protect.CLEANUP_LEFT),
             {"swept": os.path.basename(ctl) in swept}, "swept")
 
         # (5) control: an inspection folder is removed after a normal inspection.
@@ -160,9 +159,8 @@ def _cleanup_rows(protect, ps, tmp, add):
 
         def run_ok(argv, allow, timeout, env=None, oracle=None, **kw):
             payload = json.load(open(argv[-1], encoding="utf-8"))
-            with open(payload["out"], "w") as fh:
-                json.dump({"ok": True}, fh)
-            return C._Run(b"")
+            # Results now travel over the process pipe.
+            return C._Run(b'<<FAILSAFE_INSPECT>>{"ok":true}<<END_INSPECT>>')
         protect.run = run_ok
         try:
             res = ps._run_inspect("blender", os.path.join(src, "shot.blend"), work, 1,

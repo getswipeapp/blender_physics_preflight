@@ -270,6 +270,12 @@ def sec(out_json):
     # The marker is built at run time: Blender echoes a BLOCKED driver's expression
     # text in its log, so a literal marker would show up even when nothing ran.
     d.expression = ("print('FS_SEC_' + 'DRV_RAN', flush=True) or 0.0")
+    # The product consumes only saved bytes. Put the live fixture in a separate
+    # saved project, then load it with scripts off. The positive control is
+    # confined to this fixture harness, with no product auto-run switch.
+    armed = os.path.join(os.path.dirname(out_json), "armed.blend")
+    bpy.ops.wm.save_as_mainfile(filepath=armed, copy=True)
+    bpy.ops.wm.open_mainfile(filepath=armed, use_scripts=False)
     logs = []
     from failsafe import protect as _pr
     real_rm = _pr.rmtree_force
@@ -286,16 +292,13 @@ def sec(out_json):
         del logs[:]
         mk = os.path.join(os.path.dirname(out_json), "mk_" + name)
         os.environ["FS_MK"] = mk
-        # The product run uses the public call, exactly as the UI does. The control
-        # asks for scripts; code without that switch never blocked them, so it falls
-        # back to the plain call (a discriminating run against such code then fails
-        # on behaviour: the payload runs in the product run too).
         try:
             if allow:
-                try:
-                    r = tr.run_test_render(frame=1, _allow_scripts=True)
-                except TypeError:
-                    r = tr.run_test_render(frame=1)
+                import subprocess
+                ctrl = subprocess.run([bpy.app.binary_path, "-b", "-y", armed],
+                                      capture_output=True, timeout=120)
+                logs.append(ctrl.stdout.decode("utf-8", "replace"))
+                r = {"status": "fixture control"}
             else:
                 r = tr.run_test_render(frame=1)
         except Exception as exc:

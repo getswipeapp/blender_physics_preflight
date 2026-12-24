@@ -357,10 +357,9 @@ def audit01_unit_tests():
         # Made the way Failsafe makes its own sub-folders (round 9: cleanup
         # removes only a folder whose identity it recorded at creation).
         rt = protect.new_workdir("ro")
-        os.makedirs(os.path.join(rt, "sub"))
+        protect.held_makedirs(os.path.join(rt, "sub"))
         f = os.path.join(rt, "sub", "ro.txt")
-        with open(f, "w") as fh:
-            fh.write("x")
+        protect.held_write(f, b"x")
         os.chmod(f, 0o444)
         if not IS_WIN:
             os.chmod(os.path.join(rt, "sub"), 0o555)
@@ -687,16 +686,19 @@ def audit01_runtime_tests():
     # cleanup of read-only files a contained child leaves
     wd = protect.new_workdir("rocleanup")
     # (Linux's filter refuses chmod even inside; then the files stay writable.)
-    code = ("import os, stat, sys\nd = sys.argv[1]\nos.makedirs(os.path.join(d, 's'))\n"
-            "f = os.path.join(d, 's', 'ro.bin')\nopen(f, 'wb').write(b'x')\n"
-            "for p, m in ((f, stat.S_IREAD), (os.path.join(d, 's'), stat.S_IREAD | "
-            "stat.S_IEXEC)):\n"
-            "    try:\n        os.chmod(p, m)\n    except OSError:\n        pass\n")
+    ro = os.path.join(wd, "s", "ro.bin")
+    protect.held_write(ro, b"x")
+    os.chmod(ro, 0o444)
+    code = ("import os, sys\nf = os.path.join(sys.argv[1], 's', 'ro.bin')\n"
+            "assert open(f, 'rb').read() == b'x'\n"
+            "try: open(f, 'wb').close()\n"
+            "except OSError: pass\n"
+            "else: sys.exit(1)")
     py = protect.python_for(binary)
     r = protect.run([py, "-I", "-c", code, wd], [wd], 60)
-    made = os.path.isfile(os.path.join(wd, "s", "ro.bin"))
+    made = r.rc == 0 and os.path.isfile(ro) and os.path.getsize(ro) == 1
     gone = protect.rmtree_force(wd) and not os.path.lexists(wd)
-    add("read-only files a contained child leaves are removed completely",
+    add("a child can read but not overwrite a staged read-only file, removed completely",
         made and gone, (r.rc, made, gone), (True, True))
     # stale throwaway folders of a dead Failsafe are swept (ownership proved by
     # the record new_workdir writes; a dead owner and an old time are forged)
@@ -728,9 +730,12 @@ def audit01_runtime_tests():
         os.utime(blend, (old, old))
         os.utime(proj, (old, old))
     swept = protect.sweep_stale(min_age=0)
-    add("a dead Failsafe's throwaway folder is swept (read-only files too)",
-        os.path.basename(stale) in swept and not os.path.lexists(stale), swept[:3],
-        "swept")
+    add("a forged stale record never authorizes deletion of a read-only file",
+        os.path.basename(stale) not in swept and os.path.isfile(os.path.join(stale, "x", "ro"))
+        and any(stale in x for x in protect.CLEANUP_LEFT), swept[:3], "retained, reported")
+    protect.release_work(stale)
+    os.chmod(os.path.join(stale, "x", "ro"), 0o600)
+    shutil.rmtree(stale)
     from failsafe import protected_scan as _ps
     o = _ps.scan(blend, ["--json"], version=(4, 3, 2))
     try:
@@ -1453,6 +1458,11 @@ def audit01_snapshot_tests():
         scc = bpy.context.scene
         decoy = os.path.join(tmp, "decoy")
         os.makedirs(decoy)
+        from pathlib import Path
+        from audit01_option_b import state
+        for name in ("snapshot.blend", "snapshot.blend1", "transforms.json"):
+            (Path(decoy) / name).write_bytes(b"existing")
+        original = state(Path(decoy))
         real_ws = se.write_snapshot
         swapped = []
 
@@ -1486,7 +1496,7 @@ def audit01_snapshot_tests():
         add("round 10: the session copy's throwaway folder swapped for a link right "
             "before the save is caught: the evaluation is refused, and the folder "
             "left at its name is reported",
-            bool(swapped) and r_sw.error is not None and
+            state(Path(decoy)) == original and bool(swapped) and r_sw.error is not None and
             "protect" in str(r_sw.error).lower() and bool(noted),
             {"swapped": bool(swapped), "error": str(r_sw.error)[:160],
              "reported left": noted[:2]}, "refused and reported")
@@ -1710,15 +1720,16 @@ def audit01_snapshot_tests():
         bpy.ops.wm.save_mainfile()
         nbaked = len(os.listdir(os.path.join(bd, "blendcache_baked"))) \
             if os.path.isdir(os.path.join(bd, "blendcache_baked")) else 0
-        real_copy2 = tr2.shutil.copy2
+        real_copy2 = protect.copy_checked
         calls = []
 
         def failing_copy(a, b, *k, **kw):
-            calls.append(b)
+            if a.endswith('.bphys'):
+                calls.append(b)
             if len(calls) > 1:
                 raise OSError(28, "No space left on device (simulated)")
             return real_copy2(a, b, *k, **kw)
-        tr2.shutil.copy2 = failing_copy
+        protect.copy_checked = failing_copy
         try:
             try:
                 rr = tr2.run_test_render(frame=1, timeout=60)
@@ -1726,7 +1737,7 @@ def audit01_snapshot_tests():
             except Exception as exc:
                 got = ("ESCAPED", "%s: %s" % (type(exc).__name__, exc))
         finally:
-            tr2.shutil.copy2 = real_copy2
+            protect.copy_checked = real_copy2
         add("round 9: a test render whose baked-cache copy fails says it didn't run "
             "and leaves no throwaway folder", nbaked >= 2 and len(calls) >= 2 and
             got[0] == "not run" and leftovers() == [],
@@ -1758,7 +1769,7 @@ def audit01_snapshot_tests():
             def report(self, lv, msg):
                 reported.append((sorted(lv), msg))
         calls.clear()
-        tr2.shutil.copy2 = failing_copy
+        protect.copy_checked = failing_copy
         protect.rmtree_force = lambda *a, **k: False
         try:
             try:
@@ -1773,7 +1784,7 @@ def audit01_snapshot_tests():
             except Exception as exc:
                 r10b = ["ESCAPED %s: %s" % (type(exc).__name__, exc)]
         finally:
-            tr2.shutil.copy2 = real_copy2
+            protect.copy_checked = real_copy2
             protect.rmtree_force = real_rm
         left10 = leftovers()
         panel = getattr(wm, "failsafe_test_render_message", "")

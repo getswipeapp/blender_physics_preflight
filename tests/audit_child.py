@@ -161,9 +161,9 @@ def exp(p, op, out_json):
         if op == "none":
             pass
         elif op == "write_snapshot":
-            from failsafe import scene_eval
-            scene_eval.write_snapshot(os.path.join(os.path.dirname(out_json),
-                                                   "snap.blend"))
+            bpy.ops.wm.save_as_mainfile(filepath=os.path.join(os.path.dirname(out_json),
+                                                   "snap.blend"), copy=True,
+                                relative_remap=True, compress=False, check_existing=False)
         elif op == "libraries_write":
             bpy.data.libraries.write(os.path.join(os.path.dirname(out_json),
                                                   "lib.blend"),
@@ -198,9 +198,9 @@ def exp(p, op, out_json):
             old_pv = fp.file_preview_type
             fp.file_preview_type = "NONE"
             try:
-                from failsafe import scene_eval
-                scene_eval.write_snapshot(os.path.join(os.path.dirname(out_json),
-                                                       "snap.blend"))
+                bpy.ops.wm.save_as_mainfile(filepath=os.path.join(os.path.dirname(out_json),
+                                                       "snap.blend"), copy=True,
+                                relative_remap=True, compress=False, check_existing=False)
             finally:
                 fp.file_preview_type = old_pv
         elif op == "save_copy_plain":
