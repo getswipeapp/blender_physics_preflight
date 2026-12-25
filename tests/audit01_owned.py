@@ -36,6 +36,36 @@ def owned_tests():
         return "native exFAT rejected"
     check("mounted unsupported storage inside NTFS (Windows)", native)
 
+    def held_volume():
+        # A supported drive name alone must not override the open file.
+        from unittest.mock import Mock
+        import ctypes
+        import ntpath
+        k = Mock()
+        def location(path, buf, size):
+            buf.value = "C:\\"
+            return 1
+        def describe(fs, number):
+            def details(handle, label, n, serial, length, flags, name, size):
+                ctypes.cast(serial, ctypes.POINTER(ctypes.c_uint32))[0] = number
+                name.value = fs
+                return 1
+            return details
+        k.GetDriveTypeW.return_value = 3
+        k.GetVolumePathNameW.side_effect = location
+        k.GetVolumeInformationW.side_effect = describe("NTFS", 42)
+        with patch.object(p, "_win", lambda: (ctypes, None, k, None, None)), \
+                patch.object(os.path, "splitdrive", ntpath.splitdrive):
+            path = "C:\\work\\data"
+            k.GetVolumeInformationByHandleW.side_effect = describe("NTFS", 42)
+            expect(p._win_fs_kind(path, handle=123) == "fixed:NTFS", "valid volume")
+            for fn in (describe("exFAT", 42), describe("NTFS", 43),
+                       describe("", 42), lambda *a: 0, OSError("no information")):
+                k.GetVolumeInformationByHandleW.side_effect = fn
+                expect(p._win_fs_kind(path, handle=123).startswith("unknown"),
+                       "unverified open volume accepted")
+    check("open file and named volume must agree", held_volume)
+
     with tempfile.TemporaryDirectory(prefix="fs_lifetime_") as base:
         temp = Path(base).resolve()
         scratch = temp / "scratch"
