@@ -98,6 +98,9 @@ def owned_tests():
                         top.write_bytes(b"not opened")
                         snapshot = state(top)
                         with patch.dict(p._VERIFIED, clear=True):
+                            decision = p.verify(bpy.app.binary_path, force=True)["decision"]
+                            expect(decision.startswith("refuse:") and
+                                   "safe cleanup" in decision, decision)
                             try:
                                 protected_scan.build(str(top), bpy.app.binary_path,
                                                      tuple(bpy.app.version[:3]))
@@ -139,6 +142,22 @@ def owned_tests():
                         os.close(pin)
                 expect(state(base) == before, "changed a retained entry")
             check("an open descriptor alone never authorizes removal by name", no_name_removal)
+
+            def ordinary():
+                import bpy
+                import fixtures
+                from failsafe import engine, handlers
+                fixtures.build_01_fail()
+                before = state(scratch)
+                with patch.object(p, "new_workdir", wraps=p.new_workdir) as create:
+                    results = engine.run_all(bpy.context)
+                    report = handlers.run_render_check(bpy.context.scene, profile="default")
+                expect(any(r.check_id == 1 and r.status == engine.Status.WARNING
+                           for r in results), "lost the scale warning")
+                expect(report["warning"] and report["problem"] and not report["cleanup"],
+                       report)
+                expect(not create.called and state(scratch) == before, "used scratch storage")
+            check("open scene and pre-render checks still flag unapplied scale", ordinary)
 
             def final_window(kind):
                 if p.IS_WIN:

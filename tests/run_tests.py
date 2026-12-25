@@ -12444,8 +12444,8 @@ EXPECTED_GROUP_COUNTS = {
     "audit01_scan_tests": 35,
     "audit01_snapshot_tests": 32,
     "option_b_tests": 16,
-    "owned_tests": 9,
-}  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 1825
+    "owned_tests": 10,
+}  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 1826
 
 
 
