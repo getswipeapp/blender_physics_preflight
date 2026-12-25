@@ -31,6 +31,7 @@ from failsafe.engine import Status  # noqa: E402
 
 import fixtures  # noqa: E402
 from audit01_option_b import option_b_tests
+from audit01_owned import owned_tests
 from audit01_tests import (audit01_unit_tests, audit01_runtime_tests,  # noqa: E402
                            audit01_scan_tests, audit01_snapshot_tests)
 
@@ -12443,7 +12444,8 @@ EXPECTED_GROUP_COUNTS = {
     "audit01_scan_tests": 35,
     "audit01_snapshot_tests": 32,
     "option_b_tests": 16,
-}  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 1816
+    "owned_tests": 6,
+}  # EXPECTED_CASES + EXPECTED_CACHE_REGRESSION + sum(...) == 1822
 
 
 
@@ -12605,6 +12607,7 @@ def main():
         ("audit01_scan_tests", audit01_scan_tests),
         ("audit01_snapshot_tests", audit01_snapshot_tests),
         ("option_b_tests", option_b_tests),
+        ("owned_tests", owned_tests),
     ]
     unit_results = []
     group_counts = {}

@@ -1,0 +1,111 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""AUDIT-01. Test the last operation, including the root and interruption."""
+import os
+from pathlib import Path
+import stat
+import tempfile
+import traceback
+from unittest.mock import patch
+
+
+def owned_tests():
+    from failsafe import protect as p
+    from audit01_option_b import state
+    rows = []
+
+    def check(label, fn):
+        try:
+            detail = fn()
+        except Exception:
+            rows.append(("Disposal " + label, False, traceback.format_exc()[-750:], "safe"))
+        else:
+            rows.append(("Disposal " + label, True, detail or "safe", "safe"))
+
+    def expect(ok, reason):
+        if not ok:
+            raise AssertionError(reason)
+
+    def native():
+        if not p.IS_WIN:
+            return "Windows-only"
+        from audit01_volume import hosted_volume
+        # Leave the image in the ephemeral job directory for host teardown.
+        # Never recursively clean a potentially mounted fixture.
+        base = Path(tempfile.mkdtemp(dir=os.environ["RUNNER_TEMP"], prefix="fs-vhd-"))
+        hosted_volume(p, base.resolve())
+        return "native exFAT rejected"
+    check("mounted unsupported storage inside NTFS (Windows)", native)
+
+    with tempfile.TemporaryDirectory(prefix="fs_lifetime_") as base:
+        temp = Path(base).resolve()
+        scratch = temp / "scratch"
+        scratch.mkdir()
+        with patch.object(p, "work_base", lambda: str(scratch)):
+            def final_window(kind):
+                if p.IS_WIN:
+                    return "Windows uses disposition by handle"
+                # A real, unrelated entry with known identity, mode, contents
+                # and mtime. Interpose at the actual Python removal primitive,
+                # after any number of checks/renames, including a retired name.
+                project = temp / ("user-" + kind)
+                project.mkdir()
+                foreign = project / "unrelated.blend"
+                if kind == "file":
+                    foreign.write_bytes(b"BLENDER not scratch")
+                else:
+                    foreign.mkdir()
+                snapshot = state(foreign)
+                work = Path(p.new_workdir("last"))
+                dest = work / "inspect_1" / "copy.blend"
+                p.held_write(str(dest), b"owned")
+                mark = list(p.CLEANUP_LEFT)
+                which = {"file": dest, "child": dest.parent, "root": work}[kind]
+                old = which.stat()
+                name = "unlink" if kind == "file" else "rmdir"
+                remove = getattr(os, name)
+                injected = []
+
+                def interleave(path, *, dir_fd=None):
+                    if os.path.samestat(os.stat(path, dir_fd=dir_fd, follow_symlinks=False), old):
+                        os.rename(path, project / "saved", src_dir_fd=dir_fd)
+                        os.rename(foreign, path, dst_dir_fd=dir_fd)
+                        injected.append(True)
+                    return remove(path, dir_fd=dir_fd)
+
+                with patch.object(os, name, interleave):
+                    gone = p.rmtree_force(str(work))
+                if injected:
+                    survivors = [f for f in scratch.rglob("*")
+                                 if f.lstat().st_ino == snapshot["."][0]]
+                    expect(len(survivors) == 1 and state(survivors[0]) == snapshot,
+                           "removed or modified an unrelated " + kind)
+                    expect(not gone and p.left_since(mark), "failure not reported")
+                else:
+                    expect(gone and not work.exists() and state(foreign) == snapshot,
+                           "uncontended cleanup or preservation failed")
+            for kind in ("file", "child", "root"):
+                check("last operation preserves unrelated " + kind,
+                      lambda k=kind: final_window(k))
+
+            def positive():
+                before = set(scratch.iterdir())
+                path = p.new_workdir("owned")
+                item = os.path.join(path, "sub", "cache")
+                p.held_write(item, b"frame")
+                os.chmod(item, stat.S_IREAD)
+                with open(item, "rb") as f:
+                    expect(f.read() == b"frame", "control did not stage")
+                expect(p.rmtree_force(path) and not os.path.lexists(path) and
+                       set(scratch.iterdir()) == before, "left ordinary read-only work")
+            check("normal read-only cleanup remains functional", positive)
+
+            def probe():
+                if p.IS_WIN:
+                    return "POSIX-only"
+                import bpy
+                before = state(scratch)
+                outcome = p.verify(bpy.app.binary_path, force=True)
+                expect(outcome["decision"] == "protected" and state(scratch) == before,
+                       (outcome["decision"], "probe changed temporary storage"))
+            check("runtime probe needs no named POSIX canaries", probe)
+    return rows
