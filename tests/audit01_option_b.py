@@ -169,13 +169,14 @@ def option_b_tests():
                     return
                 done = threading.Event()
                 threads = [threading.Thread(target=done.wait) for _ in range(8)]
-                for t in threads:
-                    t.start()
                 before = set(temp.iterdir())
                 start = time.monotonic()
-                old = signal.signal(signal.SIGINT, signal.default_int_handler)
                 real = p._write_record_fd
+                old = signal.signal(signal.SIGINT, signal.default_int_handler)
                 try:
+                    for t in threads:
+                        t.start()
+
                     def during(*args):
                         os.kill(os.getpid(), signal.SIGINT)
                         return real(*args)
@@ -187,10 +188,16 @@ def option_b_tests():
                                 continue
                             raise AssertionError("lost interrupt %d" % i)
                 finally:
-                    signal.signal(signal.SIGINT, old)
-                    done.set()
-                    for t in threads:
-                        t.join(2)
+                    try:
+                        # Blender can supply a native handler (Python returns
+                        # None). Use the same fallback as the round 10 fixture.
+                        signal.signal(signal.SIGINT, signal.SIG_DFL if old is None else old)
+                    finally:
+                        done.set()
+                        for t in threads:
+                            if t.ident is not None:
+                                t.join(2)
+                        expect(not any(t.is_alive() for t in threads), "threads still waiting")
                 expect(time.monotonic() - start < 15 and set(temp.iterdir()) == before,
                        "unbounded or incomplete cancellation")
             check("SIGINT with eight live threads, 32 repetitions (POSIX)", interruption)

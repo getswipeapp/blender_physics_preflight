@@ -3,6 +3,11 @@
 > **DRAFT for independent review. Nothing here authorizes a merge, publication, or
 > spend.** Planning/reconciliation document, not a release.
 >
+> **Rev 36 (2026-12-25) · AUDIT-01 OPEN · POSIX functionality still blocked.**
+> C03 passed on Windows. After C04 diagnostics, C05 corrects test teardown
+> and separates the test project from scratch. Keep the requirements below.
+> Results must be checked on this exact source before any decision.
+>
 > **Rev 35 (2026-12-25) · AUDIT-01 OPEN · Safety hold, not ready for review.**
 > B04 is frozen. Its twelve successful jobs predated the final-removal checks.
 > The new Linux baseline reproduced loss of unrelated test entries. On the

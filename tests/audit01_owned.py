@@ -94,9 +94,11 @@ def owned_tests():
                         bpy.ops.mesh.primitive_cube_add()
                         scene = bpy.context.scene
                         obj = bpy.context.object
-                        top = temp / "untouched.blend"
+                        project = temp / "project"
+                        project.mkdir()
+                        top = project / "untouched.blend"
                         top.write_bytes(b"not opened")
-                        snapshot = state(top)
+                        snapshot = state(project)
                         with patch.dict(p._VERIFIED, clear=True):
                             decision = p.verify(bpy.app.binary_path, force=True)["decision"]
                             expect(decision.startswith("refuse:") and
@@ -114,7 +116,7 @@ def owned_tests():
                             result = scene_eval.evaluate({scene.name: [obj]})
                             expect("safe cleanup" in (result.error or "") and
                                    obj.name in result.unknown[scene.name], result.error)
-                        expect(state(top) == snapshot, "input changed")
+                        expect(state(project) == snapshot, "input changed")
                     expect(not create.called and not run.called and state(scratch) == before,
                            "made scratch files or started a worker before refusal")
             check("unsupported cleanup stops before setup", unsupported)
@@ -223,7 +225,7 @@ def owned_tests():
                 import bpy
                 before = state(scratch)
                 outcome = p.verify(bpy.app.binary_path, force=True)
-                expect(outcome["decision"] == "protected" and state(scratch) == before,
-                       (outcome["decision"], "probe changed temporary storage"))
+                expect(state(scratch) == before, "probe changed temporary storage")
+                expect(outcome["decision"] == "protected", outcome["decision"])
             check("runtime probe needs no named POSIX canaries", probe)
     return rows

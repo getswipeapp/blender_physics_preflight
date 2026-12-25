@@ -1363,3 +1363,28 @@ other processes under the same user throughout its lifetime, allow relative
 libraries and caches to resolve, and support safe disposal on interruption.
 No helper, new account or permissions have been provisioned. Exact run
 outcomes and tree identities belong in the external review ledger.
+
+### 2026-12-25 · CI diagnostics after C03
+
+The two C01 Mac jobs that ran (4.5.9 and 5.0.1) reproduced the same four
+failures as Linux. The other two did not obtain runners. All four Windows
+jobs succeeded on C02. C03 `9d40d82`, run 51742448473, and Windows trigger
+`7ea06e6`, run 51742456587, remain separate evidence. Windows passed
+1826/1826 per version, 147/147 and real batch on 5.2.3. Six C03 Linux
+and Mac jobs stayed in the headless step far beyond baseline durations.
+Mac 4.5.9 and 5.2.3 did not get runners.
+
+CI-only diagnostic `d511a4a`, run 51747350348, changed only the temporary
+workflow to observe the fixtures separately and print call stacks, with a
+17-minute step limit to preserve evidence. It has no certification credit.
+Linux showed the failed suite summary followed by an interpreter shutdown
+wait. The interruption fixture tried to restore a native handler represented
+by None. That raised before it could release its eight waiting threads.
+The unsupported-storage fixture also put the scratch folder below the
+project, so the existing overlap check refused first.
+
+C05 always releases and joins the threads, checks that none remain alive,
+and uses sibling folders for the refusal fixture. The probe must both
+leave storage unchanged and return protected. All 32 interruption attempts,
+time limits, functional requirements and the 1826-result inventory stand.
+The POSIX workspace hold remains a blocker even when the harness exits.
