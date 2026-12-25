@@ -1322,3 +1322,44 @@ exFAT volume mounted beneath NTFS has not been exercised. Holding one pin
 per entry can hit operating system limits on large projects. Refuse on
 lost proof and report leftovers. These limitations and the full inherited
 requirements remain in scope for the next decision.
+
+### 2026-12-25 · Option B disposal work · OPEN
+
+Codex (OpenAI) is the builder for all changes since the frozen transition
+baseline. B04 `a3877c85025adb15658b4e0e8fb1e84a453c5673` passed its earlier
+matrix (51638531215 after a hosted runner cancellation, 51638533986).
+The additional checks below were absent then. The cleanup branch starts
+at that commit. No previous candidate, certification threshold or original
+functional control has been replaced.
+
+* C01 `759f1d4979259094139669f633bc65191fc9c16b` adds regression fixtures
+  only. Linux job 159950481715 in run 51740637822 reported 1818/1822.
+  Unrelated test data disappeared in each of the file, subdirectory and
+  root cases. The protection probe changed temporary storage. The ordinary
+  read-only cleanup control passed. Windows trigger `993da46`, run
+  51740641294, passed on all four versions. Its hosted fixture uses a real
+  read-only exFAT filesystem on a disposable virtual disk beneath NTFS.
+  It does not exercise physical removable media.
+* C02 adds `6566085` tests then `33d1779` storage checks. Windows trigger
+  `3249cfa`, run 51741627467. Verify the filesystem and serial reported for
+  each open source, scratch base or destination against the named volume.
+  Unknown or conflicting information refuses. A serial is a consistency
+  check, not proof of file identity. Retain handle identity checks.
+* C03 adds refusal and ordinary scan tests (`b06d990`, `342d521`) before
+  `8199c43`. Only the Windows backend offers disposal through the verified
+  handle. On POSIX an open parent and a file descriptor do not bind a
+  later removal by name to the verified entry. Stop before creating a
+  workspace, including probe files. Never remove by name or change the
+  stored timestamps to conceal activity. No automatic cleanup of old
+  directories. Ordinary checks on the open scene still run.
+
+This is an interim safety hold. Protected file and batch scans, evaluation
+requiring a separate process and test renders cannot use this POSIX backend.
+These are missing functions. A refusal cannot pass their positive tests.
+The suite still requires 1826 results, including uncontended cleanup and
+a working probe. It also requires the 147 acceptance cases and real batch
+proof on each 5.2.3 platform. A future workspace must protect names from
+other processes under the same user throughout its lifetime, allow relative
+libraries and caches to resolve, and support safe disposal on interruption.
+No helper, new account or permissions have been provisioned. Exact run
+outcomes and tree identities belong in the external review ledger.

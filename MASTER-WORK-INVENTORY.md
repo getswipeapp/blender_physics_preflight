@@ -3,6 +3,17 @@
 > **DRAFT for independent review. Nothing here authorizes a merge, publication, or
 > spend.** Planning/reconciliation document, not a release.
 >
+> **Rev 35 (2026-12-25) · AUDIT-01 OPEN · Safety hold, not ready for review.**
+> B04 is frozen. Its twelve successful jobs predated the final-removal checks.
+> The new Linux baseline reproduced loss of unrelated test entries. On the
+> separate cleanup branch, Windows checks the volume of the open item as
+> well as the path. Linux and macOS refuse named temporary work before setup.
+> This blocks protected file and batch scans, off-scene evaluation and test
+> renders on those platforms. Normal open-scene checks must remain functional.
+> Keep every positive control. Next, establish a workspace that can support
+> those operations and prove safe disposal, full functionality, twelve exact
+> configuration passes and both independent verdicts. No closure credit.
+>
 > **Rev 34 (2026-12-24) · AUDIT-01 OPEN · Option B implementation, verification pending.**
 > The pre-transition work remains frozen. Rounds 7–12 ended respectively with no eligible clearance, NEEDS CHANGE, split verdicts, a known defect, two NEEDS CHANGE verdicts and two NEEDS CHANGE verdicts. No previous PASS transfers. The first Linux 5.2.3 attempt on aa7f514 timed out at one hour. The separate macOS 4.5.9 interrupt remains unexplained.
 > The current builder is Codex (OpenAI). The approved scope includes concurrent interference by processes under the same user. Regression and acceptance fixtures precede implementation. Next the builder must verify all twelve configurations, functional controls and outstanding findings. Two fresh, eligible, isolated Claude Code reviewers must then independently pass the same commit. No closure credit, release or other ticket. The historical percentages below do not establish current status.
