@@ -374,7 +374,7 @@ def new_workdir(tag):
             try:
                 if IS_WIN:
                     _win_id(parent)
-                    check_fs_bound(path, final_path=base)
+                    check_fs_bound(path, final_path=base, handle=parent[1])
                 else:
                     check_fs_bound(path, fd=parent)
                 _register_dir(path, parent)
@@ -765,10 +765,17 @@ def fs_kind(path):
     """The file-system kind holding ``path`` (its nearest existing ancestor):
     'ext4', 'apfs', 'fixed:NTFS', 'network (UNC)', ... or 'unknown'."""
     p = os.path.realpath(path)
-    while not os.path.exists(p):
+    while True:
+        try:
+            os.stat(p)
+            break
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            return "unknown (%s)" % _short(exc)
         q = os.path.dirname(p)
         if q == p:
-            break
+            return "unknown (no existing parent)"
         p = q
     try:
         if IS_WIN:
@@ -859,9 +866,11 @@ def check_fs_open(fd, path, what=None):
         k = _linux_fd_fs_kind(fd)
     elif IS_MAC:
         k = _mac_fd_fs_kind(fd)
+    elif IS_WIN:
+        import msvcrt
+        k = _win_fs_kind(os.path.realpath(path), handle=msvcrt.get_osfhandle(fd))
     else:
-        k = fs_kind(path)
-        k = None if k.startswith("unknown") else k
+        k = None
     if k is None:
         raise Refused(R_FS % (what, "its file system can't be established"))
     if k not in SUPPORTED_FS.get(platform_key(), ()):
@@ -872,7 +881,7 @@ def check_fs_open(fd, path, what=None):
 def check_fs_dir(path, what=None):
     """``check_fs_open`` for a folder (opened, links followed, as it is copied)."""
     if IS_WIN:
-        k = fs_kind(path)
+        k = _win_directory_kind(path)
         if k.startswith("unknown"):
             raise Refused(R_FS % (what or path, "its file system can't be established"))
         if k not in SUPPORTED_FS.get(platform_key(), ()):
@@ -886,19 +895,20 @@ def check_fs_dir(path, what=None):
         os.close(fd)
 
 
-def check_fs_bound(dst, fd=None, final_path=None):
+def check_fs_bound(dst, fd=None, final_path=None, *, handle=None):
     """The OPENED destination folder is on a supported file system, or raises
     Refused (before anything is created). Judged from the open folder itself, not
     only from its path: Linux reads the mount the descriptor was reached through;
-    macOS asks fstatfs about the descriptor; Windows judges the held folder's
-    final path."""
+    macOS asks fstatfs about the descriptor. Windows requires matching
+    volume and filesystem information on both the path and held directory."""
     what = "the output folder for %s" % dst
     if IS_LINUX and fd is not None:
         k = _linux_fd_fs_kind(fd)
     elif IS_MAC and fd is not None:
         k = _mac_fd_fs_kind(fd)
     elif IS_WIN and final_path:
-        k = fs_kind(final_path)
+        k = (_win_directory_kind(final_path) if handle is None else
+             _win_fs_kind(final_path, handle=handle))
     else:
         k = None
     if k is None:
@@ -1265,7 +1275,22 @@ def _win():
     return ctypes, W, k32, adv, ue
 
 
-def _win_fs_kind(p):
+def _win_directory_kind(path):
+    """Follow the directory as Blender would and identify the target volume."""
+    ctypes, W, k32, _, _ = _win()
+    k32.CreateFileW.restype = W.HANDLE
+    k32.CreateFileW.argtypes = [W.LPCWSTR, W.DWORD, W.DWORD, ctypes.c_void_p,
+                                W.DWORD, W.DWORD, W.HANDLE]
+    h = k32.CreateFileW(path, 0x80, 7, None, 3, 0x02000000, None)
+    if h in (None, W.HANDLE(-1).value):
+        return "unknown (cannot open directory)"
+    try:
+        return _win_fs_kind(os.path.realpath(path), handle=h)
+    finally:
+        k32.CloseHandle(h)
+
+
+def _win_fs_kind(p, *, handle=None):
     ctypes, W, k32, adv, ue = _win()
     if p.startswith("\\\\") and not p.startswith("\\\\?\\"):
         return "network (UNC)"
@@ -1284,9 +1309,23 @@ def _win_fs_kind(p):
         t, "unknown")
     if kind == "network":
         return "network (mapped drive)"
-    fsname = ctypes.create_unicode_buffer(64)
-    ok = k32.GetVolumeInformationW(root, None, 0, None, None, None, fsname, 64)
-    return "%s:%s" % (kind, fsname.value if ok else "?")
+    def describe(fn, obj):
+        fsname = ctypes.create_unicode_buffer(64)
+        serial = ctypes.c_uint32()
+        if not fn(obj, None, 0, ctypes.byref(serial), None, None, fsname, 64) or not fsname.value:
+            raise OSError("empty volume information")
+        return serial.value, fsname.value.upper()
+
+    try:
+        volume = describe(k32.GetVolumeInformationW, root)
+        if handle is not None:
+            # ctypes needs the full pointer width even for CRT-owned handles.
+            h = ctypes.c_void_p(handle) if isinstance(handle, int) else handle
+            if describe(k32.GetVolumeInformationByHandleW, h) != volume:
+                return "unknown (opened volume disagrees with the path)"
+        return "%s:%s" % (kind, volume[1])
+    except (OSError, AttributeError, ValueError, ctypes.ArgumentError):
+        return "unknown (volume information unavailable)"
 
 
 def _win_profile_create(name):
@@ -2930,14 +2969,14 @@ def _export_win(src, dst, guard):
     try:
         dpath = _win_final_path(k32, hd)
         _win_chain_check(dpath, guard, dst)
-        check_fs_bound(dst, final_path=dpath)
+        check_fs_bound(dst, final_path=dpath, handle=hd)
         d_ident = _ident(os.stat(dpath))
         guard.check_name(d_ident, name, dst)
         guard.check_absent_at(d_ident, name, dst)
         info = {"tmp": None, "fd": None}
         _hook("bound", dst, info)
         # The name is created right after the hook: judge it again first.
-        check_fs_bound(dst, final_path=dpath)
+        check_fs_bound(dst, final_path=dpath, handle=hd)
         guard.check_name(d_ident, name, dst)
         guard.check_absent_at(d_ident, name, dst)
         target = os.path.join(dpath, name)
