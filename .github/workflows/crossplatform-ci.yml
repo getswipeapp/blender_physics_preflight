@@ -109,14 +109,31 @@ jobs:
           echo "BLENDER=$exe" >> "$GITHUB_ENV"
           "$exe" --version
 
+      # Diagnostic worktree only. Observe the refusal controls independently.
+      # Never use these observations instead of the full certification gate.
+      - name: Report workspace observations before the full suite
+        timeout-minutes: 4
+        run: |
+          "$BLENDER" -b --factory-startup -Y --python-exit-code 1 --python-expr '
+          import os, sys, faulthandler
+          faulthandler.dump_traceback_later(60, repeat=True)
+          sys.path[:0] = [os.getcwd(), os.path.abspath("tests")]
+          from audit01_owned import owned_tests
+          rows = owned_tests()
+          for label, ok, got, want in rows:
+              print("OBSERVATION", label, ok, str(got)[-225:], flush=True)
+          faulthandler.cancel_dump_traceback_later()
+          print("OBSERVATIONS ONLY", len(rows), flush=True)'
+
       - name: Headless test suite on Blender ${{ matrix.version }}
+        timeout-minutes: 17
         run: |
           # Raw-byte capture (R54) and the certification gate, exactly as on Windows:
           # SUITE_DONE sentinel, zero failures, the declared inventory, the right
           # Blender version and no crash signature — never the exit code alone.
           set +e
           python3 tests/capture_raw.py --log "run_${{ matrix.kind }}_${{ matrix.version }}.log" -- \
-            "$BLENDER" -b --factory-startup -P tests/run_tests.py > /dev/null
+            "$BLENDER" -b --factory-startup --python-expr 'import faulthandler; faulthandler.dump_traceback_later(120, repeat=True)' -P tests/run_tests.py
           code=$?
           set -e
           echo "Suite exit code: $code"
