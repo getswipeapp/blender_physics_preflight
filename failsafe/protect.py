@@ -7,6 +7,8 @@ output. Linux uses Landlock and seccomp, macOS uses sandbox-exec and Windows
 uses a per-run AppContainer and a kill-on-close Job. The runtime check covers
 read access and prohibited writes in both a child and a grandchild.
 
+Named workspaces require deletion by verified handle. The current POSIX
+backend cannot do that, so features needing one refuse before allocation.
 The parent journals live handles to working files and directories, checks source
 and destination identities, and handles exports. Never adopt unknown contents.
 This module is also the launcher and probe, so it uses only the standard library.
@@ -329,7 +331,16 @@ def verify_held(path):
                                    "while in use (%s)" % (path, _short(exc)))) from exc
 
 
+def _require_safe_cleanup():
+    # A directory fd pins the parent, not the final name. On POSIX even
+    # retiring a name first leaves a gap between stat and unlink/rmdir.
+    # Do not create data we have no safe way to dispose of.
+    if not IS_WIN:
+        raise Refused(R_WORKDIR % "safe cleanup of temporary copies is unavailable on this platform")
+
+
 def _register_dir(path, parent_fd):
+    _require_safe_cleanup()
     if path in _RETIRED or path in _HELD or path in _PENDING:
         raise Refused(R_WORKDIR % ("already used: " + path))
     name = os.path.basename(path)
@@ -364,6 +375,7 @@ def _write_record_fd(path, text):
 
 
 def new_workdir(tag):
+    _require_safe_cleanup()
     base = os.path.realpath(work_base())
     if not tag or not all(c.isalnum() or c in "_-" for c in tag):
         raise Refused(R_WORKDIR % "invalid purpose")
@@ -617,67 +629,22 @@ _DIR_FLAGS = (os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) |
 
 
 def _remove_one(path, pin, directory):
-    """Remove one journal entry, never descendants discovered on disk."""
+    """Remove only through a verified handle. Never fall back to a name."""
+    _require_safe_cleanup()
     _check_entry(path, pin, directory)
-    if IS_WIN:
-        import ctypes
-        held = _win_open(path, access=0x10000 | 0x80, share=7)
-        try:
-            if _win_id(held) != _win_id(pin):
-                raise OSError("replacement at " + path)
-            # FILE_DISPOSITION_INFO_EX: DELETE | POSIX_SEMANTICS |
-            # IGNORE_READONLY_ATTRIBUTE. Never chmod or retry by name.
-            flags = ctypes.c_uint32(0x13)
-            if not held[0].SetFileInformationByHandle(held[1], 21,
-                                                      ctypes.byref(flags), 4):
-                raise ctypes.WinError(ctypes.get_last_error())
-        finally:
-            _close_pin(held)
-        return
-    parent, name = os.path.split(path)
-    owned_parent = parent in _HELD
-    dfd = _HELD[parent] if owned_parent else os.open(parent, _DIR_FLAGS)
+    import ctypes
+    held = _win_open(path, access=0x10000 | 0x80, share=7)
     try:
-        if owned_parent and not os.fstat(dfd).st_mode & stat.S_IWUSR:
-            os.fchmod(dfd, 0o700)
-        want = _ident(os.fstat(pin))
-        if _ident(os.stat(name, dir_fd=dfd, follow_symlinks=False)) != want:
-            raise OSError("entry changed: " + path)
-        # Retire the public name first. A late replacement at that name is
-        # never unlinked. Re-check the moved object against the still-live pin.
-        retired = _rand_name(".failsafe-retired-")
-        _rename_noreplace(dfd, name, retired)
-        try:
-            st = os.stat(retired, dir_fd=dfd, follow_symlinks=False)
-            if _ident(st) != want or (not directory and st.st_nlink != 1):
-                raise OSError("entry replaced during removal: " + path)
-            (os.rmdir if directory else os.unlink)(retired, dir_fd=dfd)
-        except BaseException:
-            try:
-                _rename_noreplace(dfd, retired, name)
-            except (OSError, Refused):
-                _note_left(os.path.join(parent, retired), "could not restore its former name")
-            raise
-        # APFS directory link counts include the directory's own entries,
-        # even for an open, removed directory. Check both names through the
-        # parent and look for a reachable, relocated pin instead.
-        for leaf in (name, retired):
-            try:
-                os.stat(leaf, dir_fd=dfd, follow_symlinks=False)
-            except FileNotFoundError:
-                continue
-            raise OSError("name occupied after cleanup: " + leaf)
-        if IS_MAC and directory:
-            where = _fd_path(pin)
-            if where and os.path.lexists(where) and _ident(os.lstat(where)) == want:
-                raise OSError("working directory moved to " + where)
-        elif os.fstat(pin).st_nlink:
-            raise OSError("entry still linked: " + path)
-        if os.path.lexists(path):
-            raise OSError("name occupied after cleanup: " + path)
+        if _win_id(held) != _win_id(pin):
+            raise OSError("replacement at " + path)
+        # FILE_DISPOSITION_INFO_EX: DELETE | POSIX_SEMANTICS |
+        # IGNORE_READONLY_ATTRIBUTE. Never chmod or retry by name.
+        flags = ctypes.c_uint32(0x13)
+        if not held[0].SetFileInformationByHandle(held[1], 21,
+                                                  ctypes.byref(flags), 4):
+            raise ctypes.WinError(ctypes.get_last_error())
     finally:
-        if not owned_parent:
-            os.close(dfd)
+        _close_pin(held)
 
 
 def rmtree_force(path, ident=None, record=None):
@@ -2121,6 +2088,7 @@ def verify(blender_binary, spec=None, force=False, hole=False):
     rec = {"mechanism": None}
     work = None
     try:
+        _require_safe_cleanup()
         rec["mechanism"] = mechanism()
         if already_contained():
             rec["decision"] = "protected"
@@ -2175,6 +2143,7 @@ def require(blender_binary, version):
     """Everything needed before a protected run, or raises Refused: a measured
     Blender version, a measured containment mechanism, and a passing probe."""
     check_version(version)
+    _require_safe_cleanup()
     if already_contained():
         # Inside a protected scan: children inherit its containment (proved by the
         # outer probe's grandchild test). Not used on Windows.
