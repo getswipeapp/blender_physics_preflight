@@ -71,6 +71,75 @@ def owned_tests():
         scratch = temp / "scratch"
         scratch.mkdir()
         with patch.object(p, "work_base", lambda: str(scratch)):
+            def unsupported():
+                import bpy
+                from failsafe import protected_scan, scene_eval, test_render
+                # Model lack of an identity-safe disposal primitive on Windows
+                # too. Do not substitute the workspace or its cleanup.
+                with patch.object(p, "IS_WIN", False), \
+                        patch.object(p, "_register_dir", wraps=p._register_dir) as create, \
+                        patch.object(p, "run", side_effect=AssertionError("worker launched")) as run:
+                    before = state(scratch)
+                    for tag in ("probe", "scan", "testrender", "eval"):
+                        try:
+                            p.new_workdir(tag)
+                        except p.Refused as exc:
+                            expect("safe cleanup" in exc.reason, exc.reason)
+                        else:
+                            raise AssertionError("allocated unsupported workspace: " + tag)
+                    # Exercise the real POSIX feature entry points. Windows
+                    # containment itself cannot run under the simulated flag.
+                    if os.name == "posix":
+                        bpy.ops.wm.read_factory_settings(use_empty=True)
+                        bpy.ops.mesh.primitive_cube_add()
+                        scene = bpy.context.scene
+                        obj = bpy.context.object
+                        top = temp / "untouched.blend"
+                        top.write_bytes(b"not opened")
+                        snapshot = state(top)
+                        with patch.dict(p._VERIFIED, clear=True):
+                            try:
+                                protected_scan.build(str(top), bpy.app.binary_path,
+                                                     tuple(bpy.app.version[:3]))
+                            except p.Refused as exc:
+                                expect("safe cleanup" in exc.reason, exc.reason)
+                            else:
+                                raise AssertionError("unsupported scan started")
+                            render = test_render.start_test_render()
+                            expect(render["status"] == "not run" and
+                                   "safe cleanup" in render["message"], render)
+                            result = scene_eval.evaluate({scene.name: [obj]})
+                            expect("safe cleanup" in (result.error or "") and
+                                   obj.name in result.unknown[scene.name], result.error)
+                        expect(state(top) == snapshot, "input changed")
+                    expect(not create.called and not run.called and state(scratch) == before,
+                           "made scratch files or started a worker before refusal")
+            check("unsupported cleanup stops before setup", unsupported)
+
+            def no_name_removal():
+                if p.IS_WIN:
+                    return "Windows uses disposition by handle"
+                base = temp / "retained"
+                base.mkdir()
+                child = base / "folder"
+                child.mkdir()
+                item = base / "item"
+                item.write_bytes(b"keep")
+                before = state(base)
+                for target in (item, child):
+                    pin = os.open(target, os.O_RDONLY)
+                    try:
+                        try:
+                            p._remove_one(str(target), pin, target == child)
+                        except p.Refused as exc:
+                            expect("safe cleanup" in exc.reason, exc.reason)
+                        else:
+                            raise AssertionError("used a name for deletion")
+                    finally:
+                        os.close(pin)
+                expect(state(base) == before, "changed a retained entry")
+            check("an open descriptor alone never authorizes removal by name", no_name_removal)
+
             def final_window(kind):
                 if p.IS_WIN:
                     return "Windows uses disposition by handle"
