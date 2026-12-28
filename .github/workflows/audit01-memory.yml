@@ -1,0 +1,86 @@
+name: AUDIT-01 memory experiment only
+on:
+  push:
+    branches: [fs-ci-a01-memory-01]
+permissions:
+  contents: read
+jobs:
+  linked-scene:
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os_label: Linux, runner: ubuntu-24.04, kind: linux, sha256: 78486c018b4443efe5e75ab54c290ed8c15abafd249b862c2c9ce2530a918eec, version: "5.2.3",
+              url: "https://download.blender.org/release/Blender5.2/blender-5.2.3-linux-x64.tar.xz" }
+          - { os_label: macOS, runner: macos-15, kind: macos, sha256: acc05374485a272342d4b323c15ac01953e7f697da2f1bad8af9c3bf087267a4, version: "5.2.3",
+              url: "https://download.blender.org/release/Blender5.2/blender-5.2.3-macos-arm64.dmg" }
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Linux Blender runtime libraries
+        if: matrix.kind == 'linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libgl1 libegl1 libxi6 libxkbcommon0 \
+            libxkbcommon-x11-0 libsm6 libice6 libxrender1 libxfixes3 libxxf86vm1 \
+            libxrandr2 libxinerama1 libxcursor1 libx11-6 libxext6 \
+            libwayland-client0 libwayland-cursor0 libwayland-egl1
+
+      - name: Restore the Blender archive (keyed by its pinned SHA-256)
+        uses: actions/cache/restore@v4
+        with:
+          path: blender_pkg
+          key: blender-${{ matrix.sha256 }}
+
+      - name: Download (primary, then official mirrors), verify SHA-256, extract
+        run: |
+          # download.blender.org has refused GitHub runners with HTTP 403 for minutes
+          # at a time, so: a cached archive first, then the primary, then official
+          # mirrors. Whatever the source, the archive must match the SHA-256 pinned
+          # here from Blender's own published checksum file, so a mirror can never
+          # substitute a different build.
+          set -euo pipefail
+          url="${{ matrix.url }}"
+          rel="${url#https://download.blender.org/release/}"
+          verify() { python3 -c "import hashlib,sys; h=hashlib.sha256(open('blender_pkg','rb').read()).hexdigest(); print('sha256', h); sys.exit(0 if h=='${{ matrix.sha256 }}' else 1)"; }
+          if [ -f blender_pkg ] && verify; then
+            echo "Using cached archive"
+          else
+            ok=0
+            for base in https://download.blender.org/release \
+                        https://mirrors.ocf.berkeley.edu/blender/release \
+                        https://ftp.halifax.rwth-aachen.de/blender/release \
+                        https://mirror.clarkson.edu/blender/release; do
+              echo "Trying $base/$rel"
+              if curl -fsSL --retry 3 --retry-all-errors --retry-delay 10 -o blender_pkg "$base/$rel" && verify; then
+                ok=1; break
+              fi
+            done
+            [ "$ok" = 1 ] || { echo "No source delivered the pinned Blender archive"; exit 1; }
+          fi
+          mkdir -p blender_bin
+          if [ "${{ matrix.kind }}" = "linux" ]; then
+            tar -xJf blender_pkg -C blender_bin
+            exe="$(find blender_bin -maxdepth 2 -type f -name blender | head -n1)"
+          else
+            mnt="$(mktemp -d)"
+            hdiutil attach -nobrowse -readonly -mountpoint "$mnt" blender_pkg
+            cp -R "$mnt/Blender.app" blender_bin/
+            hdiutil detach "$mnt"
+            exe="$PWD/blender_bin/Blender.app/Contents/MacOS/Blender"
+          fi
+          [ -x "$exe" ] || { echo "Blender executable not found"; exit 1; }
+          exe="$(cd "$(dirname "$exe")" && pwd)/$(basename "$exe")"
+          echo "BLENDER=$exe" >> "$GITHUB_ENV"
+          "$exe" --version
+
+      - name: Check one linked scene and one frame
+        run: |
+          mkdir "$RUNNER_TEMP/memory-experiment"
+          cd "$RUNNER_TEMP/memory-experiment"
+          python3 "$GITHUB_WORKSPACE/tests/investigations/audit01_memory.py"
