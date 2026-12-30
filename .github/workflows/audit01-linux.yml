@@ -1,0 +1,51 @@
+name: AUDIT-01 Experiment 1 Linux workspace only
+on:
+  push:
+    branches: [fs-ci-a01-linux-01]
+permissions:
+  contents: read
+jobs:
+  workspace:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-22.04, ubuntu-24.04]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 12
+    env:
+      PIN: 78486c018b4443efe5e75ab54c290ed8c15abafd249b862c2c9ce2530a918eec
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Record host conditions without changing them
+        run: |
+          uname -srmo
+          id -u
+          unshare --version
+          for f in /proc/sys/kernel/{apparmor_restrict_unprivileged_userns,unprivileged_userns_clone} /proc/sys/user/max_user_namespaces; do
+            if test -r "$f"; then echo "$f $(cat "$f")"; fi
+          done
+      - uses: actions/cache/restore@v4
+        with:
+          path: blender_pkg
+          key: blender-${{ env.PIN }}
+      - name: Verify the project-pinned Linux Blender build
+        run: |
+          set -euo pipefail
+          verify_archive() { echo "$PIN  blender_pkg" | sha256sum -c -; }
+          if ! test -f blender_pkg || ! verify_archive; then
+            for base in https://download.blender.org/release https://mirrors.ocf.berkeley.edu/blender/release https://ftp.halifax.rwth-aachen.de/blender/release https://mirror.clarkson.edu/blender/release; do
+              if curl -fsSL --max-time 90 --retry 1 -o blender_pkg "$base/Blender5.2/blender-5.2.3-linux-x64.tar.xz" && verify_archive; then break; fi
+            done
+          fi
+          verify_archive
+          sha256sum blender_pkg
+          mkdir "$RUNNER_TEMP/blender"
+          tar -xJf blender_pkg -C "$RUNNER_TEMP/blender" --strip-components=1
+          echo "BLENDER=$RUNNER_TEMP/blender/blender" >> "$GITHUB_ENV"
+      - name: Synthetic project, session temp and automatic reclamation
+        run: |
+          mkdir "$RUNNER_TEMP/a01-linux"
+          cd "$RUNNER_TEMP/a01-linux"
+          python3 -B "$GITHUB_WORKSPACE/tests/investigations/audit01_linux.py"
